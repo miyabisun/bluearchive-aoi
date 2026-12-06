@@ -16,7 +16,7 @@ use super::{
 use crate::{
     android::Link,
     broadcast::Cast,
-    settings::{CursorChoice, Feed, ThemeChoice, WORK_FOLLOW},
+    settings::{CursorChoice, Feed, OVERLAY, ThemeChoice, WORK_FOLLOW},
 };
 
 /// A group's choices side by side, wrapping where the window is narrow.
@@ -201,6 +201,24 @@ impl Aoi {
                 }))
             }),
         ));
+        let overlay = self.overlay_shown.then(|| {
+            group(theme, "ゲーム画面のオーバーレイ").child(row().children(OVERLAY.into_iter().map(
+                |(on, name)| {
+                    choice(
+                        theme,
+                        &format!("overlay-{name}"),
+                        name,
+                        self.settings.overlay == on,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.overlay = on;
+                        this.keep_settings();
+                        this.overlay_shown = this.core.set_overlay(on);
+                        cx.notify();
+                    }))
+                },
+            )))
+        });
         let cursors = self.cursor_shown.then(|| {
             group(theme, "マウスカーソル変更").child(row().children(
                 CursorChoice::ALL.into_iter().map(|(cursor, name)| {
@@ -336,6 +354,7 @@ impl Aoi {
             .child(feeds)
             .child(themes)
             .child(follow)
+            .children(overlay)
             .children(cursors)
             .child(data)
             .into_any_element()

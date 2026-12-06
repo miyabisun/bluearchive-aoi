@@ -63,9 +63,13 @@ pub(crate) fn client_area(window: isize) -> Option<ClientArea> {
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-            WindowsAndMessaging::GetClientRect,
+            WindowsAndMessaging::{GetClientRect, IsIconic},
         },
     };
+    // SAFETY: `IsIconic` only inspects window style bits for the given HWND.
+    if unsafe { IsIconic(window as _) } != 0 {
+        return None;
+    }
     let empty = RECT {
         left: 0,
         top: 0,
@@ -343,6 +347,7 @@ pub(super) fn look(board: &Board, latest: &Arc<Latest>, live: &LiveState, frames
                     session = Some((window, control));
                     latest.dropped.store(0, Ordering::Relaxed);
                     let area = client_area(hwnd);
+                    live.set_game_window_hwnd(Some(hwnd));
                     live.note_source_found(
                         CaptureSource::Window,
                         area.map(|a| a.origin),

@@ -252,6 +252,7 @@ pub struct SetReservedArgs {
 pub struct SetSettingArgs {
     pub theme: Option<ThemeChoice>,
     pub follow_work: Option<bool>,
+    pub overlay: Option<bool>,
     pub cursor: Option<CursorChoice>,
     pub feed: Option<Feed>,
 }
@@ -1062,6 +1063,7 @@ fn parse_set_setting_args(args: &Map<String, Value>) -> Result<SetSettingArgs, V
     };
 
     let follow_work = parse_optional_bool(args, "follow_work")?;
+    let overlay = parse_optional_bool(args, "overlay")?;
 
     let cursor = match args.get("cursor") {
         None | Some(Value::Null) => None,
@@ -1107,16 +1109,22 @@ fn parse_set_setting_args(args: &Map<String, Value>) -> Result<SetSettingArgs, V
         }
     };
 
-    if theme.is_none() && follow_work.is_none() && cursor.is_none() && feed.is_none() {
+    if theme.is_none()
+        && follow_work.is_none()
+        && overlay.is_none()
+        && cursor.is_none()
+        && feed.is_none()
+    {
         return Err(error_json(
             "invalid_arguments",
-            "theme / follow_work / cursor / feed のいずれか 1 つ以上を指定してください",
+            "theme / follow_work / overlay / cursor / feed のいずれか 1 つ以上を指定してください",
         ));
     }
 
     Ok(SetSettingArgs {
         theme,
         follow_work,
+        overlay,
         cursor,
         feed,
     })
@@ -1679,6 +1687,8 @@ impl Aoi {
             "theme": theme_to_str(self.settings.theme),
             "effective_theme": effective_theme,
             "follow_work": self.settings.work_follow,
+            "overlay": self.settings.overlay,
+            "overlay_supported": self.overlay_shown,
             "cursor": cursor_to_str(self.settings.cursor),
             "cursor_supported": self.cursor_shown,
             "feed": feed_to_str(self.feed()),
@@ -2122,6 +2132,12 @@ impl Aoi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, Value> {
+        if args.overlay.is_some() && !self.overlay_shown {
+            return Err(error_json(
+                "unsupported_setting",
+                "この環境ではゲーム画面のオーバーレイは利用できません",
+            ));
+        }
         if args.cursor.is_some() && !self.cursor_shown {
             return Err(error_json(
                 "unsupported_setting",
@@ -2135,6 +2151,9 @@ impl Aoi {
         }
         if let Some(follow) = args.follow_work {
             self.settings.work_follow = follow;
+        }
+        if let Some(overlay) = args.overlay {
+            self.settings.overlay = overlay;
         }
         if let Some(cursor) = args.cursor {
             self.settings.cursor = cursor;
@@ -2153,6 +2172,9 @@ impl Aoi {
 
         if args.theme.is_some() {
             self.apply_theme(window, cx);
+        }
+        if let Some(overlay) = args.overlay {
+            self.overlay_shown = self.core.set_overlay(overlay);
         }
         if let Some(cursor) = args.cursor {
             self.cursor_shown = self.core.set_cursor(cursor.palette());
@@ -2466,7 +2488,7 @@ impl ToolProvider for UiTools {
             }),
             json!({
                 "name": "set_setting",
-                "description": "テーマ（system/light/dark）・お仕事自動開閉（follow_work）・マウスカーソル強調（cursor）・配信方法（feed）を変更し、設定ファイルへ保存して実行中ウィンドウへ即時反映する（保存失敗時はロールバック）。",
+                "description": "テーマ（system/light/dark）・お仕事自動開閉（follow_work）・ゲーム画面のオーバーレイ（overlay）・マウスカーソル強調（cursor）・配信方法（feed）を変更し、設定ファイルへ保存して実行中ウィンドウへ即時反映する（保存失敗時はロールバック）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2478,6 +2500,10 @@ impl ToolProvider for UiTools {
                         "follow_work": {
                             "type": "boolean",
                             "description": "お仕事タブのゲーム画面連動自動開閉",
+                        },
+                        "overlay": {
+                            "type": "boolean",
+                            "description": "PC 版ゲームウィンドウ上の透明オーバーレイ表示（Windows のみ）",
                         },
                         "cursor": {
                             "type": "string",
@@ -2979,6 +3005,7 @@ mod tests {
             (json!({}), "invalid_arguments"),
             (json!({ "theme": "sepia" }), "invalid_theme"),
             (json!({ "follow_work": "yes" }), "invalid_arguments"),
+            (json!({ "overlay": "yes" }), "invalid_arguments"),
             (json!({ "cursor": "purple" }), "invalid_cursor"),
             (json!({ "feed": "tv" }), "invalid_feed"),
         ] {
@@ -3350,9 +3377,21 @@ mod tests {
         assert_eq!(resumed["paused"], false, "resumed response false");
         assert!(!core.is_paused(), "Core reports running");
 
-        // set_setting updates theme, follow_work, and cursor (on Windows) and persists.
+        // set_setting updates theme, follow_work, overlay, and cursor (on Windows) and persists.
+        let (is_err, before_state) = gpui_call_tool(vcx, &bridge, "get_app_state", &json!({}));
+        assert!(!is_err, "get_app_state succeeds: {before_state}");
+        assert_eq!(
+            before_state["settings"]["overlay"], true,
+            "overlay defaults to true in get_app_state"
+        );
+        assert_eq!(
+            before_state["settings"]["overlay_supported"],
+            cfg!(windows),
+            "overlay_supported matches Windows platform"
+        );
+
         let setting_req = if cfg!(windows) {
-            json!({ "theme": "light", "follow_work": false, "cursor": "red" })
+            json!({ "theme": "light", "follow_work": false, "overlay": false, "cursor": "red" })
         } else {
             json!({ "theme": "light", "follow_work": false })
         };
@@ -3372,7 +3411,27 @@ mod tests {
         assert_eq!(disk.theme, ThemeChoice::Light, "theme persisted");
         assert!(!disk.work_follow, "follow_work persisted");
         if cfg!(windows) {
+            assert_eq!(updated["settings"]["overlay"], false, "overlay is false");
+            assert!(!core.overlay_enabled(), "Core overlay_enabled updated");
+            assert!(!disk.overlay, "overlay persisted");
             assert_eq!(disk.cursor, CursorChoice::Red, "cursor persisted");
+
+            let (is_err, reenabled) =
+                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": true }));
+            assert!(!is_err, "re-enabling overlay succeeds: {reenabled}");
+            assert_eq!(reenabled["settings"]["overlay"], true, "overlay back on");
+            assert!(core.overlay_enabled(), "Core overlay_enabled back on");
+            assert!(
+                Settings::load(&core.places.settings).overlay,
+                "re-enabled overlay persisted"
+            );
+        } else {
+            let (is_err, unsupported) =
+                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": false }));
+            assert!(
+                is_err && unsupported["error"] == "unsupported_setting",
+                "non-Windows rejects overlay toggle: {unsupported}"
+            );
         }
 
         // Rollback when settings.json cannot be saved (replace file with a directory).

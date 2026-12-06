@@ -45,9 +45,11 @@ fn the_settings_page_lists_its_groups_in_order(cx: &mut TestAppContext) {
         "choice-theme-ライト",
         "choice-theme-ダーク",
         "choice-follow-する",
-        "save",
-        "restore",
     ]);
+    if cfg!(windows) {
+        down.extend(["choice-overlay-表示する", "choice-cursor-なし"]);
+    }
+    down.extend(["save", "restore"]);
     let tops: Vec<gpui::Pixels> = down
         .iter()
         .map(|selector| {
@@ -98,6 +100,32 @@ fn the_settings_choose_the_theme_kept_for_the_next_start(cx: &mut TestAppContext
     click(vcx, "choice-theme-ダーク");
     assert!(vcx.update(|_, cx| Theme::get(cx).dark), "dark now");
     assert_eq!(kept_settings(&core).theme, ThemeChoice::Dark, "kept");
+}
+
+#[gpui::test]
+fn the_settings_toggle_the_overlay_kept_for_the_next_start(cx: &mut TestAppContext) {
+    let (_, core, vcx) = open(cx, &Kept::default());
+    click(vcx, "settings-button");
+    if cfg!(windows) {
+        assert!(core.overlay_enabled(), "overlay starts enabled by default");
+        click(vcx, "choice-overlay-表示しない");
+        assert!(
+            !core.overlay_enabled(),
+            "disabling updates Core immediately"
+        );
+        assert!(!kept_settings(&core).overlay, "overlay choice kept");
+        click(vcx, "choice-overlay-表示する");
+        assert!(
+            core.overlay_enabled(),
+            "re-enabling updates Core immediately"
+        );
+        assert!(kept_settings(&core).overlay, "re-enabled choice kept");
+    } else {
+        assert!(
+            !has(vcx, "choice-overlay-表示しない"),
+            "overlay toggle is offered on Windows alone"
+        );
+    }
 }
 
 #[gpui::test]

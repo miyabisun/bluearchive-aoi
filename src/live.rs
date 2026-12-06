@@ -74,6 +74,7 @@ pub struct WindowRect {
 pub struct GameWindowState {
     pub found: bool,
     pub source: Option<CaptureSource>,
+    pub hwnd: Option<isize>,
     pub origin: Option<(i32, i32)>,
     pub size: Option<(u32, u32)>,
     pub in_front: bool,
@@ -388,6 +389,11 @@ impl LiveState {
         self.update(|obs| obs.counts = counts);
     }
 
+    /// Records the native `HWND` of the captured Windows game window, or `None` when absent.
+    pub fn set_game_window_hwnd(&self, hwnd: Option<isize>) {
+        self.update(|obs| obs.window.hwnd = hwnd);
+    }
+
     /// Records that a capture source became active (optionally with initial window geometry).
     pub fn note_source_found(
         &self,
@@ -399,6 +405,9 @@ impl LiveState {
         self.update(|obs| {
             obs.window.found = true;
             obs.window.source = Some(source);
+            if source != CaptureSource::Window {
+                obs.window.hwnd = None;
+            }
             obs.window.origin = origin;
             if size.is_some() {
                 obs.window.size = size;
@@ -435,6 +444,7 @@ impl LiveState {
             }
             obs.window.found = false;
             obs.window.source = None;
+            obs.window.hwnd = None;
             obs.window.origin = None;
             obs.window.size = None;
             obs.window.in_front = false;

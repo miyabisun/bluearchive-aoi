@@ -7,7 +7,7 @@
 #[cfg(windows)]
 pub mod gpu;
 #[cfg(windows)]
-mod window;
+pub(crate) mod window;
 
 use std::{
     collections::{BTreeMap, HashMap},

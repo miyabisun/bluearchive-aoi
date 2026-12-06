@@ -1,0 +1,2654 @@
+//! GPU-resident `DirectComposition` transparent game overlay for Windows (`BlueArchive.exe`).
+//!
+//! Renders Tactical HUD `guide::Mark` primitives directly on the GPU via Direct3D 11, DXGI
+//! composition swapchain (`DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`),
+//! `DirectComposition` (`WS_EX_NOREDIRECTIONBITMAP`, zero GDI redirection surface), Direct2D, and
+//! DirectWrite.
+//!
+//! The exact same Direct2D + DirectWrite renderer also powers on-demand offscreen rendering for
+//! MCP `capture_screenshot(target = "overlay")` and unit tests so live overlays and captured
+//! overlay screenshots are pixel-identical.
+
+use std::{
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use image::RgbImage;
+use serde_json::json;
+
+use crate::{
+    guide::{Mark, Viewport},
+    live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
+};
+
+/// Active polling cadence (60 fps) while tracking the live Windows game window.
+pub const ACTIVE_POLL: Duration = Duration::from_millis(16);
+
+/// Relaxed polling cadence while idle (paused, disabled, non-Windows source, or no game window).
+pub const IDLE_POLL: Duration = Duration::from_millis(200);
+
+/// Continuous hidden duration after which temporary hides release GPU buffers and icon caches.
+pub const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5);
+
+/// Physical-pixel screen placement of the transparent overlay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Runtime OS platform used by the overlay visibility state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    Windows,
+    Other,
+}
+
+/// Live presence and focus state of the captured PC game window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPresence {
+    /// No PC game window is currently attached.
+    Absent,
+    /// Game window is minimized (`IsIconic`).
+    Minimized,
+    /// Game window exists and is not minimized, but another window is in the foreground.
+    Background,
+    /// Game window is in the foreground at the given physical-pixel client rectangle.
+    Foreground(OverlayPlacement),
+}
+
+/// Snapshot of runtime inputs that decide whether the transparent overlay should be visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibilityInput {
+    pub platform: TargetPlatform,
+    pub enabled: bool,
+    pub paused: bool,
+    pub source: Option<CaptureSource>,
+    pub window: WindowPresence,
+    pub mark_count: usize,
+}
+
+/// Computes the overlay placement when all visibility invariants hold, or `None` when the
+/// overlay must stay hidden.
+pub fn evaluate_visibility(input: &VisibilityInput) -> Option<OverlayPlacement> {
+    if input.platform != TargetPlatform::Windows
+        || !input.enabled
+        || input.paused
+        || input.source != Some(CaptureSource::Window)
+        || input.mark_count == 0
+    {
+        return None;
+    }
+    let WindowPresence::Foreground(rect) = input.window else {
+        return None;
+    };
+    Viewport::new(rect.width, rect.height)?;
+    Some(rect)
+}
+
+/// Returns whether the current state warrants immediately releasing GPU buffers and caches
+/// rather than keeping them warm across short hides.
+pub fn should_release_immediately(input: &VisibilityInput) -> bool {
+    input.platform != TargetPlatform::Windows
+        || !input.enabled
+        || input.paused
+        || input.source != Some(CaptureSource::Window)
+        || matches!(input.window, WindowPresence::Absent)
+}
+
+/// Action emitted by `BufferLifecycle` on each overlay host tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferAction {
+    /// Show/position the overlay at `placement` and render when dirty or resized.
+    Show(OverlayPlacement),
+    /// Hide the overlay window immediately without destroying GPU resources or caches.
+    HideOnly,
+    /// Hide the overlay window and release all GPU swapchain, D2D, `DComp`, and icon buffers.
+    HideAndRelease,
+}
+
+/// Separates cheap `hide()` transitions from GPU `release_buffers()` teardown so rapid
+/// scrolling or brief Alt-Tab transitions never thrash swapchain or icon allocations, while
+/// sustained inactivity or pause/disable/exit drops idle GPU memory to zero.
+#[derive(Debug, Clone)]
+pub struct BufferLifecycle {
+    idle_release_after: Duration,
+    hidden_since: Option<Instant>,
+    buffers_released: bool,
+}
+
+impl Default for BufferLifecycle {
+    fn default() -> Self {
+        Self::new(IDLE_RELEASE_AFTER)
+    }
+}
+
+impl BufferLifecycle {
+    /// Creates a lifecycle state machine with the given idle release threshold.
+    pub fn new(idle_release_after: Duration) -> Self {
+        Self {
+            idle_release_after,
+            hidden_since: None,
+            buffers_released: true,
+        }
+    }
+
+    /// Evaluates the next lifecycle action for `input` at timestamp `now`.
+    pub fn step(&mut self, input: &VisibilityInput, now: Instant) -> BufferAction {
+        if let Some(placement) = evaluate_visibility(input) {
+            self.hidden_since = None;
+            self.buffers_released = false;
+            return BufferAction::Show(placement);
+        }
+
+        if should_release_immediately(input) {
+            self.hidden_since = None;
+            self.buffers_released = true;
+            return BufferAction::HideAndRelease;
+        }
+
+        if self.buffers_released {
+            return BufferAction::HideAndRelease;
+        }
+
+        let since = *self.hidden_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.idle_release_after {
+            self.buffers_released = true;
+            self.hidden_since = None;
+            BufferAction::HideAndRelease
+        } else {
+            BufferAction::HideOnly
+        }
+    }
+
+    /// Marks GPU buffers as released (e.g. after device-lost recovery).
+    pub fn mark_released(&mut self) {
+        self.buffers_released = true;
+        self.hidden_since = None;
+    }
+
+    /// Whether GPU buffers are currently expected to be released.
+    pub fn is_released(&self) -> bool {
+        self.buffers_released
+    }
+}
+
+/// Thread-safe overlay configuration and active Tactical HUD marks shared across `Core`,
+/// the Windows `DirectComposition` host thread, and MCP screenshot composition.
+pub struct OverlayState {
+    enabled: AtomicBool,
+    generation: AtomicU64,
+    marks: Mutex<Arc<Vec<Mark>>>,
+    wake_lock: Mutex<u64>,
+    wake_cond: Condvar,
+}
+
+impl OverlayState {
+    /// Creates a new shared overlay state with initial `enabled` toggle and no marks.
+    pub fn new(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: AtomicBool::new(enabled),
+            generation: AtomicU64::new(1),
+            marks: Mutex::new(Arc::new(Vec::new())),
+            wake_lock: Mutex::new(0),
+            wake_cond: Condvar::new(),
+        })
+    }
+
+    /// Whether the user has enabled the Windows transparent game overlay.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables the transparent overlay and wakes the host thread immediately.
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.bump_and_wake();
+        }
+    }
+
+    /// Replaces the currently registered Tactical HUD marks and wakes the host thread.
+    pub fn set_marks(&self, marks: Vec<Mark>) {
+        let mut guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        if **guard == marks {
+            return;
+        }
+        *guard = Arc::new(marks);
+        drop(guard);
+        self.bump_and_wake();
+    }
+
+    /// Clears all active overlay marks.
+    pub fn clear(&self) {
+        self.set_marks(Vec::new());
+    }
+
+    /// Returns a cloned vector of the currently active Tactical HUD marks.
+    pub fn marks(&self) -> Vec<Mark> {
+        let guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        (**guard).clone()
+    }
+
+    /// Returns a cheap `Arc` snapshot of the currently active marks without cloning them.
+    pub fn marks_arc(&self) -> Arc<Vec<Mark>> {
+        let guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard)
+    }
+
+    /// Returns whether any marks are currently registered.
+    pub fn has_marks(&self) -> bool {
+        let guard = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        !guard.is_empty()
+    }
+
+    /// Monotonically increasing revision counter bumped whenever marks or settings change.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Wakes the overlay host thread without altering marks (e.g. when reading is paused).
+    pub fn notify(&self) {
+        let mut seq = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *seq = seq.wrapping_add(1);
+        self.wake_cond.notify_all();
+    }
+
+    fn bump_and_wake(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify();
+    }
+
+    #[cfg(windows)]
+    fn wait_for_change(&self, last_seq: &mut u64, timeout: Duration) {
+        let guard = self
+            .wake_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *guard != *last_seq {
+            *last_seq = *guard;
+            return;
+        }
+        let (guard, _) = self
+            .wake_cond
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
+        *last_seq = *guard;
+    }
+
+    /// Builds an `OverlayCompositor` backed by this `OverlayState` for `LiveState` and MCP.
+    pub fn compositor(self: &Arc<Self>) -> Arc<dyn OverlayCompositor> {
+        Arc::new(SharedOverlayCompositor {
+            state: Arc::clone(self),
+        })
+    }
+}
+
+struct SharedOverlayCompositor {
+    state: Arc<OverlayState>,
+}
+
+impl OverlayCompositor for SharedOverlayCompositor {
+    fn is_active(&self) -> bool {
+        self.state.enabled() && self.state.has_marks()
+    }
+
+    fn composite(&self, base: &RgbImage, obs: &LiveObservation) -> OverlayComposition {
+        let unsupported_source = obs
+            .window
+            .source
+            .is_some_and(|src| src != CaptureSource::Window);
+        let marks = self.state.marks_arc();
+        if !self.state.enabled() || obs.paused || unsupported_source || marks.is_empty() {
+            return OverlayComposition {
+                image: base.clone(),
+                overlay_active: false,
+                overlay_meta: None,
+            };
+        }
+        let Some(vp) = Viewport::new(base.width(), base.height()) else {
+            return OverlayComposition {
+                image: base.clone(),
+                overlay_active: false,
+                overlay_meta: None,
+            };
+        };
+
+        let kinds: Vec<&'static str> = marks.iter().map(Mark::kind_name).collect();
+        let composed = composite_marks_onto_image(base, &vp, &marks);
+        let (image, renderer_name) = match composed {
+            Ok((img, renderer)) => (img, renderer),
+            Err(_) => (base.clone(), "fallback"),
+        };
+
+        OverlayComposition {
+            image,
+            overlay_active: true,
+            overlay_meta: Some(json!({
+                "mark_count": marks.len(),
+                "kinds": kinds,
+                "renderer": renderer_name,
+            })),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn composite_marks_onto_image(
+    base: &RgbImage,
+    vp: &Viewport,
+    marks: &[Mark],
+) -> Result<(RgbImage, &'static str), String> {
+    let bgra = win::render_offscreen_bgra(vp, marks)?;
+    let mut out = base.clone();
+    blend_premultiplied_bgra(&mut out, &bgra);
+    Ok((out, "direct2d"))
+}
+
+#[cfg(not(windows))]
+fn composite_marks_onto_image(
+    base: &RgbImage,
+    _vp: &Viewport,
+    _marks: &[Mark],
+) -> Result<(RgbImage, &'static str), String> {
+    Ok((base.clone(), "stub"))
+}
+
+/// Blends a premultiplied BGRA8 buffer onto an opaque `RgbImage` in place (`source-over`).
+pub fn blend_premultiplied_bgra(dst: &mut RgbImage, src_bgra: &[u8]) {
+    let dst_raw = dst.as_mut();
+    let pixels = (dst_raw.len() / 3).min(src_bgra.len() / 4);
+    for idx in 0..pixels {
+        let s = idx * 4;
+        let a = src_bgra[s + 3];
+        if a == 0 {
+            continue;
+        }
+        let d = idx * 3;
+        if a == 255 {
+            dst_raw[d] = src_bgra[s + 2];
+            dst_raw[d + 1] = src_bgra[s + 1];
+            dst_raw[d + 2] = src_bgra[s];
+            continue;
+        }
+        let inv = u16::from(255 - a);
+        dst_raw[d] =
+            src_bgra[s + 2].saturating_add(((u16::from(dst_raw[d]) * inv + 127) / 255) as u8);
+        dst_raw[d + 1] =
+            src_bgra[s + 1].saturating_add(((u16::from(dst_raw[d + 1]) * inv + 127) / 255) as u8);
+        dst_raw[d + 2] =
+            src_bgra[s].saturating_add(((u16::from(dst_raw[d + 2]) * inv + 127) / 255) as u8);
+    }
+}
+
+/// Background host managing the Windows `DirectComposition` transparent overlay window.
+///
+/// On non-Windows platforms this is a zero-cost no-op handle.
+pub struct OverlayHost {
+    #[cfg(windows)]
+    stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    state: Arc<OverlayState>,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OverlayHost {
+    /// Starts the dedicated overlay thread on Windows (no-op on other platforms).
+    pub fn start(state: Arc<OverlayState>, live: LiveState) -> Self {
+        #[cfg(windows)]
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread_state = Arc::clone(&state);
+            let thread = std::thread::Builder::new()
+                .name("aoi-overlay".to_owned())
+                .spawn(move || win::run_host_loop(&thread_state, &live, &thread_stop))
+                .ok();
+            Self {
+                stop,
+                state,
+                thread,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (state, live);
+            Self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OverlayHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.state.notify();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::{
+        collections::HashMap,
+        ffi::c_void,
+        mem::ManuallyDrop,
+        ptr::{null, null_mut},
+        sync::{
+            OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Instant,
+    };
+
+    use windows::{
+        Win32::{
+            Foundation::{HMODULE, HWND},
+            Graphics::{
+                Direct2D::{
+                    Common::{
+                        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                        D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                    },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+                    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+                    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+                    ID2D1PathGeometry1, ID2D1SolidColorBrush,
+                },
+                Direct3D::{
+                    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
+                    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_11_1,
+                },
+                Direct3D11::{
+                    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                    ID3D11Texture2D,
+                },
+                DirectComposition::{
+                    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                    IDCompositionVisual,
+                },
+                DirectWrite::{
+                    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+                    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+                },
+                Dxgi::{
+                    Common::{
+                        DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                    },
+                    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2,
+                    IDXGISurface, IDXGISwapChain1,
+                },
+            },
+        },
+        core::{BOOL, Interface, PCWSTR},
+    };
+    use windows_numerics::{Matrix3x2, Vector2};
+    use windows_sys::Win32::{
+        Foundation::{HWND as SYS_HWND, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::{
+                CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
+                PeekMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SetWindowPos, ShowWindow, TranslateMessage, WM_MOUSEACTIVATE, WM_NCHITTEST,
+                WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            },
+        },
+    };
+
+    use super::{
+        ACTIVE_POLL, BufferAction, BufferLifecycle, IDLE_POLL, OverlayPlacement, OverlayState,
+        TargetPlatform, VisibilityInput, WindowPresence,
+    };
+    use crate::{
+        guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
+        live::{CaptureSource, LiveState},
+        watch::window as game_window,
+    };
+
+    /// Tangent of the 10-degree Blue Archive card slant angle (`tan(10 deg)`).
+    const TAN_10_DEG: f32 = 0.176_326_98;
+
+    /// Preferred Windows UI font family supporting crisp Japanese and tabular numeric glyphs.
+    const FONT_FAMILY_UTF16: &[u16] = &[
+        b'Y' as u16,
+        b'u' as u16,
+        b' ' as u16,
+        b'G' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'h' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b' ' as u16,
+        b'U' as u16,
+        b'I' as u16,
+        0,
+    ];
+    const LOCALE_JA_JP_UTF16: &[u16] = &[
+        b'j' as u16,
+        b'a' as u16,
+        b'-' as u16,
+        b'J' as u16,
+        b'P' as u16,
+        0,
+    ];
+    const WINDOW_CLASS_UTF16: &[u16] = &[
+        b'A' as u16,
+        b'o' as u16,
+        b'i' as u16,
+        b'D' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'm' as u16,
+        b'p' as u16,
+        b'O' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'l' as u16,
+        b'a' as u16,
+        b'y' as u16,
+        0,
+    ];
+
+    /// Dark tactical navy glass background `(R, G, B)` in linear-like sRGB float `[0, 1]`.
+    const DARK_GLASS_RGB: (f32, f32, f32) = (11.0 / 255.0, 20.0 / 255.0, 36.0 / 255.0);
+    /// Deep contrast rim color around glowing Tactical HUD borders.
+    const CONTRAST_RIM_RGB: (f32, f32, f32) = (8.0 / 255.0, 14.0 / 255.0, 26.0 / 255.0);
+    /// Crisp off-white text color for high legibility on dark glass.
+    const TEXT_WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
+        r: 244.0 / 255.0,
+        g: 248.0 / 255.0,
+        b: 1.0,
+        a: 0.98,
+    };
+
+    const fn role_rgb(role: Role) -> (f32, f32, f32) {
+        match role {
+            Role::Recommend => (0.0, 212.0 / 255.0, 1.0),
+            Role::Pick => (1.0, 77.0 / 255.0, 148.0 / 255.0),
+            Role::Urgent => (1.0, 59.0 / 255.0, 78.0 / 255.0),
+            Role::Warn => (1.0, 196.0 / 255.0, 46.0 / 255.0),
+            Role::Good => (56.0 / 255.0, 224.0 / 255.0, 123.0 / 255.0),
+            Role::Neutral => (127.0 / 255.0, 168.0 / 255.0, 214.0 / 255.0),
+        }
+    }
+
+    const fn rgba((r, g, b): (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r, g, b, a }
+    }
+
+    /// Builds a 10-degree forward-leaning horizontal skew matrix centered at `center_y`.
+    const fn skew_10_deg(center_y: f32) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: -TAN_10_DEG,
+            M22: 1.0,
+            M31: center_y * TAN_10_DEG,
+            M32: 0.0,
+        }
+    }
+
+    /// Creates a D3D11 device with `D3D11_CREATE_DEVICE_BGRA_SUPPORT` (hardware first, WARP fallback).
+    fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+        let levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let mut device = None;
+            let mut context = None;
+            let mut level = D3D_FEATURE_LEVEL::default();
+            // SAFETY: Output pointers are valid local options; flags enable BGRA for Direct2D.
+            let hr = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&raw mut device),
+                    Some(&raw mut level),
+                    Some(&raw mut context),
+                )
+            };
+            if hr.is_ok()
+                && let (Some(dev), Some(ctx)) = (device, context)
+            {
+                return Ok((dev, ctx));
+            }
+        }
+        Err("D3D11CreateDevice failed for both hardware and WARP adapters".to_owned())
+    }
+
+    #[derive(Clone, Copy)]
+    struct PlateSpec<'a> {
+        pos: (f32, f32),
+        height: f32,
+        align: Align,
+        role: Role,
+        icon_name: Option<&'a str>,
+        text: &'a str,
+    }
+
+    /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
+    /// `DirectComposition` swapchain and the offscreen MCP/test render target.
+    pub(crate) struct D2DRenderer {
+        d2d_factory: ID2D1Factory1,
+        _d2d_device: ID2D1Device,
+        d2d_context: ID2D1DeviceContext,
+        dwrite_factory: IDWriteFactory,
+        brush: ID2D1SolidColorBrush,
+        format_cache: HashMap<(u32, bool, u8), IDWriteTextFormat>,
+        icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
+    }
+
+    impl D2DRenderer {
+        pub(crate) fn new(dxgi_device: &IDXGIDevice) -> Result<Self, String> {
+            // SAFETY: Single-threaded D2D1 factory creation with no custom options.
+            let d2d_factory: ID2D1Factory1 =
+                unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                    .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+            // SAFETY: `dxgi_device` was created with `D3D11_CREATE_DEVICE_BGRA_SUPPORT`.
+            let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(dxgi_device) }
+                .map_err(|e| format!("ID2D1Factory1::CreateDevice failed: {e}"))?;
+            // SAFETY: Device is valid; default single-threaded context options.
+            let d2d_context =
+                unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+                    .map_err(|e| format!("ID2D1Device::CreateDeviceContext failed: {e}"))?;
+            // SAFETY: Setting 96 DPI (1 DIP == 1 physical pixel) and grayscale text AA for
+            // transparent premultiplied surfaces.
+            unsafe {
+                d2d_context.SetDpi(96.0, 96.0);
+                d2d_context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            }
+            // SAFETY: Shared DirectWrite factory is thread-safe and standard for text layout.
+            let dwrite_factory: IDWriteFactory =
+                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                    .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+            // SAFETY: Creating one reusable solid-color brush on `d2d_context`.
+            let brush = unsafe { d2d_context.CreateSolidColorBrush(&TEXT_WHITE, None) }
+                .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
+
+            Ok(Self {
+                d2d_factory,
+                _d2d_device: d2d_device,
+                d2d_context,
+                dwrite_factory,
+                brush,
+                format_cache: HashMap::new(),
+                icon_cache: HashMap::new(),
+            })
+        }
+
+        pub(crate) fn context(&self) -> &ID2D1DeviceContext {
+            &self.d2d_context
+        }
+
+        fn set_color(&self, color: D2D1_COLOR_F) {
+            // SAFETY: `self.brush` is a valid D2D1 solid-color brush.
+            unsafe { self.brush.SetColor(&raw const color) };
+        }
+
+        fn text_format(
+            &mut self,
+            font_size: f32,
+            bold: bool,
+            align_code: u8,
+        ) -> Result<IDWriteTextFormat, String> {
+            let clamped = font_size.clamp(8.0, 120.0);
+            let key = ((clamped * 10.0).round() as u32, bold, align_code);
+            if let Some(existing) = self.format_cache.get(&key) {
+                return Ok(existing.clone());
+            }
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            };
+            // SAFETY: Static null-terminated UTF-16 family and locale strings outlive the call.
+            let format = unsafe {
+                self.dwrite_factory.CreateTextFormat(
+                    PCWSTR(FONT_FAMILY_UTF16.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    clamped,
+                    PCWSTR(LOCALE_JA_JP_UTF16.as_ptr()),
+                )
+            }
+            .map_err(|e| format!("CreateTextFormat failed: {e}"))?;
+            let text_align = match align_code {
+                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            };
+            // SAFETY: `format` is freshly created; configuring alignment, single-line wrap, and
+            // character ellipsis trimming.
+            unsafe {
+                let _ = format.SetTextAlignment(text_align);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if let Ok(ellipsis) = self.dwrite_factory.CreateEllipsisTrimmingSign(&format) {
+                    let trimming = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = format.SetTrimming(&raw const trimming, &ellipsis);
+                }
+            }
+            self.format_cache.insert(key, format.clone());
+            Ok(format)
+        }
+
+        fn create_layout(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            bold: bool,
+            align_code: u8,
+            max_width: f32,
+            max_height: f32,
+        ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS), String> {
+            let format = self.text_format(font_size, bold, align_code)?;
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: `wide` slice and `format` are valid for the duration of `CreateTextLayout`.
+            let layout = unsafe {
+                self.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &format,
+                    max_width.max(1.0),
+                    max_height.max(1.0),
+                )
+            }
+            .map_err(|e| format!("CreateTextLayout failed: {e}"))?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: `metrics` is a valid mutable local struct.
+            unsafe { layout.GetMetrics(&raw mut metrics) }
+                .map_err(|e| format!("GetMetrics failed: {e}"))?;
+            Ok((layout, metrics))
+        }
+
+        fn draw_text_with_shadow(
+            &self,
+            layout: &IDWriteTextLayout,
+            x: f32,
+            y: f32,
+            color: D2D1_COLOR_F,
+            scale: f32,
+        ) {
+            let shadow_offset = (1.1 * scale).max(1.0);
+            self.set_color(rgba(CONTRAST_RIM_RGB, 0.85));
+            // SAFETY: `layout` and `self.brush` are valid on `self.d2d_context`.
+            unsafe {
+                self.d2d_context.DrawTextLayout(
+                    Vector2::new(x, y + shadow_offset),
+                    layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+            self.set_color(color);
+            // SAFETY: `layout` and `self.brush` are valid on `self.d2d_context`.
+            unsafe {
+                self.d2d_context.DrawTextLayout(
+                    Vector2::new(x, y),
+                    layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+        }
+
+        fn icon_bitmap(&mut self, name: &str) -> Option<ID2D1Bitmap1> {
+            if let Some(cached) = self.icon_cache.get(name) {
+                return cached.clone();
+            }
+            let decoded = crate::icon(name)
+                .and_then(|(bytes, _)| image::load_from_memory(bytes).ok())
+                .map(|img| img.to_rgba8())
+                .and_then(|rgba_img| {
+                    let (width, height) = rgba_img.dimensions();
+                    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+                    for px in rgba_img.pixels() {
+                        let [r, g, b, a] = px.0;
+                        let a16 = u16::from(a);
+                        let rp = ((u16::from(r) * a16 + 127) / 255) as u8;
+                        let gp = ((u16::from(g) * a16 + 127) / 255) as u8;
+                        let bp = ((u16::from(b) * a16 + 127) / 255) as u8;
+                        bgra.extend_from_slice(&[bp, gp, rp, a]);
+                    }
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: ManuallyDrop::new(None),
+                    };
+                    // SAFETY: `bgra` holds `width * height * 4` bytes matching pitch and outlives call.
+                    unsafe {
+                        self.d2d_context.CreateBitmap(
+                            D2D_SIZE_U { width, height },
+                            Some(bgra.as_ptr().cast::<c_void>()),
+                            width * 4,
+                            &raw const props,
+                        )
+                    }
+                    .ok()
+                });
+            self.icon_cache.insert(name.to_owned(), decoded.clone());
+            decoded
+        }
+
+        /// Renders all `marks` onto the currently bound D2D1 render target between `BeginDraw`
+        /// and `EndDraw`.
+        pub(crate) fn render_marks(&mut self, vp: &Viewport, marks: &[Mark]) {
+            for mark in marks {
+                match mark {
+                    Mark::Frame {
+                        area,
+                        shape,
+                        role,
+                        rank,
+                        tag,
+                        anchor,
+                    } => {
+                        let rect = vp.area(*area, *anchor);
+                        self.draw_frame(rect, *shape, *role, *rank, tag.as_deref(), vp.scale);
+                    }
+                    Mark::Plate {
+                        at,
+                        height,
+                        align,
+                        role,
+                        icon,
+                        text,
+                        anchor,
+                    } => {
+                        let pos = vp.point(*at, *anchor);
+                        self.draw_plate(
+                            PlateSpec {
+                                pos,
+                                height: *height * vp.scale,
+                                align: *align,
+                                role: *role,
+                                icon_name: icon.as_deref(),
+                                text,
+                            },
+                            vp.scale,
+                        );
+                    }
+                    Mark::List {
+                        at,
+                        width,
+                        title,
+                        role,
+                        items,
+                        anchor,
+                    } => {
+                        let pos = vp.point(*at, *anchor);
+                        self.draw_list(pos, *width * vp.scale, title, *role, items, vp.scale);
+                    }
+                    Mark::Arrow {
+                        at,
+                        size,
+                        direction,
+                        role,
+                        label,
+                        anchor,
+                    } => {
+                        let pos = vp.point(*at, *anchor);
+                        self.draw_arrow(
+                            pos,
+                            *size * vp.scale,
+                            *direction,
+                            *role,
+                            label.as_deref(),
+                            vp.scale,
+                        );
+                    }
+                }
+            }
+            // SAFETY: Reset transform to identity after rendering marks.
+            unsafe { self.d2d_context.SetTransform(&Matrix3x2::identity()) };
+        }
+
+        fn draw_frame(
+            &mut self,
+            (x0, y0, x1, y1): (f32, f32, f32, f32),
+            shape: Shape,
+            role: Role,
+            rank: Option<u8>,
+            tag: Option<&str>,
+            scale: f32,
+        ) {
+            let width = x1 - x0;
+            let height = y1 - y0;
+            if width <= 2.0 || height <= 2.0 {
+                return;
+            }
+            let radius = (8.0 * scale).min(width * 0.25).min(height * 0.25);
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x0,
+                    top: y0,
+                    right: x1,
+                    bottom: y1,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let cy = f32::midpoint(y0, y1);
+            let transform = match shape {
+                Shape::Slanted => skew_10_deg(cy),
+                Shape::Rounded => Matrix3x2::identity(),
+            };
+            let rgb = role_rgb(role);
+
+            // Multi-pass Tactical HUD stroke (transparent interior): outer glow, dark contrast
+            // rim, saturated role core, and crisp white inner highlight.
+            let passes = [
+                (rgba(rgb, 0.16), 14.0 * scale),
+                (rgba(rgb, 0.34), 8.5 * scale),
+                (rgba(CONTRAST_RIM_RGB, 0.88), 5.6 * scale),
+                (rgba(rgb, 0.98), 3.2 * scale),
+                (rgba((1.0, 1.0, 1.0), 0.85), 1.1 * scale),
+            ];
+            // SAFETY: `self.d2d_context` and `self.brush` are valid inside `BeginDraw`.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const transform);
+                for (color, stroke_w) in passes {
+                    self.brush.SetColor(&raw const color);
+                    self.d2d_context.DrawRoundedRectangle(
+                        &raw const rounded,
+                        &self.brush,
+                        stroke_w.max(1.0),
+                        None,
+                    );
+                }
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+            }
+
+            let badge_text = match (rank, tag) {
+                (Some(r), Some(t)) if !t.is_empty() => Some(format!("#{r} {t}")),
+                (Some(r), _) => Some(format!("#{r}")),
+                (None, Some(t)) if !t.is_empty() => Some(t.to_owned()),
+                _ => None,
+            };
+            if let Some(label) = badge_text {
+                let overhang = match shape {
+                    Shape::Slanted => (height * 0.5) * TAN_10_DEG,
+                    Shape::Rounded => 0.0,
+                };
+                self.draw_rank_badge(
+                    x0 + overhang + 2.0 * scale,
+                    y0 - 10.0 * scale,
+                    role,
+                    &label,
+                    scale,
+                );
+            }
+        }
+
+        fn draw_rank_badge(&mut self, x: f32, y: f32, role: Role, label: &str, scale: f32) {
+            let h = (28.0 * scale).max(18.0);
+            let font_size = (h * 0.56).max(10.0);
+            let Ok((layout, metrics)) = self.create_layout(label, font_size, true, 1, 320.0, h)
+            else {
+                return;
+            };
+            let pad_x = (10.0 * scale).max(6.0);
+            let w = (metrics.widthIncludingTrailingWhitespace + pad_x * 2.0).max(h * 1.15);
+            let radius = (5.0 * scale).max(3.0);
+            let rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let rgb = role_rgb(role);
+            let skew = skew_10_deg(y + h * 0.5);
+            // SAFETY: Drawing badge background and border on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const skew);
+                self.brush.SetColor(&rgba(rgb, 0.30));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const rect,
+                    &self.brush,
+                    (6.0 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(rgb, 0.96));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const rect, &self.brush);
+                self.brush.SetColor(&rgba((1.0, 1.0, 1.0), 0.75));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const rect,
+                    &self.brush,
+                    (1.2 * scale).max(1.0),
+                    None,
+                );
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+            }
+
+            // Re-layout centered inside the exact badge width so the text sits dead center.
+            if let Ok((centered, _)) = self.create_layout(label, font_size, true, 1, w, h) {
+                // Dark navy text on bright roles (Recommend/Warn/Good), crisp white on Pick/Urgent.
+                let ink = match role {
+                    Role::Recommend | Role::Warn | Role::Good => rgba(CONTRAST_RIM_RGB, 0.96),
+                    Role::Pick | Role::Urgent | Role::Neutral => TEXT_WHITE,
+                };
+                self.set_color(ink);
+                // SAFETY: `centered` layout and `self.brush` are valid on `self.d2d_context`.
+                unsafe {
+                    self.d2d_context.DrawTextLayout(
+                        Vector2::new(x, y),
+                        &centered,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            } else {
+                self.draw_text_with_shadow(&layout, x + pad_x, y, TEXT_WHITE, scale);
+            }
+        }
+
+        fn draw_plate(&mut self, spec: PlateSpec<'_>, scale: f32) {
+            let PlateSpec {
+                pos: (ax, ay),
+                height,
+                align,
+                role,
+                icon_name,
+                text,
+            } = spec;
+            let h = height.max(18.0);
+            let font_size = (h * 0.50).max(10.0);
+            let icon = icon_name.and_then(|name| self.icon_bitmap(name));
+            let icon_size = if icon.is_some() { h * 0.68 } else { 0.0 };
+            let icon_gap = if icon.is_some() { 6.0 * scale } else { 0.0 };
+            let accent_w = (4.5 * scale).max(3.0);
+            let pad_left = (12.0 * scale).max(8.0);
+            let pad_right = (14.0 * scale).max(8.0);
+
+            let Ok((layout, metrics)) = self.create_layout(text, font_size, true, 0, 1200.0, h)
+            else {
+                return;
+            };
+            let text_w = metrics.widthIncludingTrailingWhitespace;
+            let w = (pad_left + accent_w + icon_size + icon_gap + text_w + pad_right).max(h * 1.4);
+            let overhang = h * 0.5 * TAN_10_DEG;
+            let left = match align {
+                Align::Left => ax + overhang,
+                Align::Center => ax - w * 0.5,
+                Align::Right => ax - w - overhang,
+            };
+            let top = ay - h * 0.5;
+            let radius = (6.0 * scale).max(3.0);
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + w,
+                    bottom: top + h,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let bar_inset = (3.5 * scale).max(2.0);
+            let accent_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: left + (4.0 * scale).max(2.0),
+                    top: top + bar_inset,
+                    right: left + (4.0 * scale).max(2.0) + accent_w,
+                    bottom: top + h - bar_inset,
+                },
+                radiusX: accent_w * 0.4,
+                radiusY: accent_w * 0.4,
+            };
+            let rgb = role_rgb(role);
+            let skew = skew_10_deg(ay);
+
+            // SAFETY: Drawing slanted dark-glass plate, glow, accent bar, and rim on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const skew);
+                self.brush.SetColor(&rgba(rgb, 0.24));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (6.5 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.90));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const body, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.96));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const accent_rect, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.92));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (1.8 * scale).max(1.0),
+                    None,
+                );
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+            }
+
+            let mut cursor_x = left + pad_left + accent_w;
+            if let Some(bmp) = icon {
+                let iy = top + (h - icon_size) * 0.5;
+                let dst = D2D_RECT_F {
+                    left: cursor_x,
+                    top: iy,
+                    right: cursor_x + icon_size,
+                    bottom: iy + icon_size,
+                };
+                // SAFETY: `bmp` was created on `self.d2d_context`.
+                unsafe {
+                    self.d2d_context.DrawBitmap(
+                        &bmp,
+                        Some(&raw const dst),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+                cursor_x += icon_size + icon_gap;
+            }
+            self.draw_text_with_shadow(&layout, cursor_x, top, TEXT_WHITE, scale);
+        }
+
+        fn draw_list(
+            &mut self,
+            (x, y): (f32, f32),
+            width: f32,
+            title: &str,
+            role: Role,
+            items: &[ListItem],
+            scale: f32,
+        ) {
+            let w = width.max(120.0);
+            let header_h = (34.0 * scale).max(22.0);
+            let row_h = (30.0 * scale).max(20.0);
+            let pad_bottom = (6.0 * scale).max(4.0);
+            let total_h = header_h + (items.len() as f32) * row_h + pad_bottom;
+            let radius = (8.0 * scale).max(4.0);
+            let rgb = role_rgb(role);
+
+            let panel = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + total_h,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let header_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x + 1.0,
+                    top: y + 1.0,
+                    right: x + w - 1.0,
+                    bottom: y + header_h,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let bar_w = (4.0 * scale).max(2.5);
+            let header_bar = D2D_RECT_F {
+                left: x + (6.0 * scale).max(4.0),
+                top: y + (7.0 * scale).max(4.0),
+                right: x + (6.0 * scale).max(4.0) + bar_w,
+                bottom: y + header_h - (7.0 * scale).max(4.0),
+            };
+
+            // SAFETY: Drawing upright dark-glass list panel on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+                self.brush.SetColor(&rgba(rgb, 0.22));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (7.0 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.90));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const panel, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.16));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const header_rect, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.96));
+                self.d2d_context
+                    .FillRectangle(&raw const header_bar, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.35));
+                self.d2d_context.DrawLine(
+                    Vector2::new(x + 2.0, y + header_h),
+                    Vector2::new(x + w - 2.0, y + header_h),
+                    &self.brush,
+                    (1.0 * scale).max(1.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(rgb, 0.90));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (1.8 * scale).max(1.0),
+                    None,
+                );
+            }
+
+            let title_x = x + (14.0 * scale).max(10.0) + bar_w;
+            let title_w = (w - (title_x - x) - 10.0 * scale).max(20.0);
+            if let Ok((title_layout, _)) =
+                self.create_layout(title, (15.5 * scale).max(11.0), true, 0, title_w, header_h)
+            {
+                self.draw_text_with_shadow(&title_layout, title_x, y, TEXT_WHITE, scale);
+            }
+
+            for (idx, item) in items.iter().enumerate() {
+                let row_y = y + header_h + (idx as f32) * row_h;
+                self.draw_list_row(x, row_y, w, row_h, item, scale);
+            }
+        }
+
+        fn draw_list_row(
+            &mut self,
+            x: f32,
+            y: f32,
+            width: f32,
+            row_h: f32,
+            item: &ListItem,
+            scale: f32,
+        ) {
+            let item_rgb = role_rgb(item.role);
+            let bar_x = x + (8.0 * scale).max(5.0);
+            let bar_w = (3.2 * scale).max(2.0);
+            let bar = D2D_RECT_F {
+                left: bar_x,
+                top: y + (5.0 * scale).max(3.0),
+                right: bar_x + bar_w,
+                bottom: y + row_h - (5.0 * scale).max(3.0),
+            };
+            self.set_color(rgba(item_rgb, 0.94));
+            // SAFETY: Drawing row accent bar on active D2D1 context.
+            unsafe {
+                self.d2d_context.FillRectangle(&raw const bar, &self.brush);
+            }
+
+            let mut cursor_x = bar_x + bar_w + (7.0 * scale).max(4.0);
+            if let Some(icon_name) = item.icon.as_deref()
+                && let Some(bmp) = self.icon_bitmap(icon_name)
+            {
+                let icon_size = row_h * 0.72;
+                let iy = y + (row_h - icon_size) * 0.5;
+                let dst = D2D_RECT_F {
+                    left: cursor_x,
+                    top: iy,
+                    right: cursor_x + icon_size,
+                    bottom: iy + icon_size,
+                };
+                // SAFETY: `bmp` was created on `self.d2d_context`.
+                unsafe {
+                    self.d2d_context.DrawBitmap(
+                        &bmp,
+                        Some(&raw const dst),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+                cursor_x += icon_size + (6.0 * scale).max(4.0);
+            }
+
+            let right_pad = (10.0 * scale).max(6.0);
+            let font_size = (14.0 * scale).max(10.0);
+            let mut detail_w = 0.0f32;
+            if let Some(detail) = item.detail.as_deref()
+                && !detail.is_empty()
+                && let Ok((detail_layout, metrics)) =
+                    self.create_layout(detail, font_size, true, 2, width * 0.45, row_h)
+            {
+                let max_detail_w =
+                    (metrics.widthIncludingTrailingWhitespace + 4.0 * scale).min(width * 0.45);
+                detail_w = max_detail_w + (6.0 * scale).max(4.0);
+                let dx = x + width - right_pad - width * 0.45;
+                self.draw_text_with_shadow(&detail_layout, dx, y, rgba(item_rgb, 0.98), scale);
+            }
+
+            let label_w = (x + width - right_pad - detail_w - cursor_x).max(16.0);
+            if let Ok((label_layout, _)) =
+                self.create_layout(&item.label, font_size, false, 0, label_w, row_h)
+            {
+                self.draw_text_with_shadow(&label_layout, cursor_x, y, TEXT_WHITE, scale);
+            }
+        }
+
+        fn create_chevron_geometry(
+            &self,
+            cx: f32,
+            cy: f32,
+            size: f32,
+            direction: Direction,
+        ) -> Result<ID2D1PathGeometry1, String> {
+            // Canonical right-pointing chevron in [-0.5, 0.5] normalized box, then rotated.
+            let raw_pts: [(f32, f32); 6] = [
+                (-0.32, -0.46),
+                (0.04, -0.46),
+                (0.46, 0.0),
+                (0.04, 0.46),
+                (-0.32, 0.46),
+                (0.10, 0.0),
+            ];
+            let rot = |(px, py): (f32, f32)| -> Vector2 {
+                let (rx, ry) = match direction {
+                    Direction::Right => (px, py),
+                    Direction::Left => (-px, py),
+                    Direction::Down => (-py, px),
+                    Direction::Up => (py, -px),
+                };
+                Vector2::new(cx + rx * size, cy + ry * size)
+            };
+            // SAFETY: Creating a local D2D1 path geometry and populating its closed polygon sink.
+            unsafe {
+                let geom = self
+                    .d2d_factory
+                    .CreatePathGeometry()
+                    .map_err(|e| format!("CreatePathGeometry failed: {e}"))?;
+                let sink = geom
+                    .Open()
+                    .map_err(|e| format!("ID2D1PathGeometry::Open failed: {e}"))?;
+                sink.BeginFigure(rot(raw_pts[0]), D2D1_FIGURE_BEGIN_FILLED);
+                let tail: [Vector2; 5] = [
+                    rot(raw_pts[1]),
+                    rot(raw_pts[2]),
+                    rot(raw_pts[3]),
+                    rot(raw_pts[4]),
+                    rot(raw_pts[5]),
+                ];
+                sink.AddLines(&tail);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()
+                    .map_err(|e| format!("ID2D1GeometrySink::Close failed: {e}"))?;
+                Ok(geom)
+            }
+        }
+
+        fn draw_arrow(
+            &mut self,
+            (cx, cy): (f32, f32),
+            size: f32,
+            direction: Direction,
+            role: Role,
+            label: Option<&str>,
+            scale: f32,
+        ) {
+            let sz = size.max(20.0);
+            let rgb = role_rgb(role);
+            if let Ok(geom) = self.create_chevron_geometry(cx, cy, sz, direction) {
+                // SAFETY: Drawing layered tactical chevron geometry on active D2D1 context.
+                unsafe {
+                    self.d2d_context.SetTransform(&Matrix3x2::identity());
+                    self.brush.SetColor(&rgba(rgb, 0.25));
+                    self.d2d_context.DrawGeometry(
+                        &geom,
+                        &self.brush,
+                        (10.0 * scale).max(3.0),
+                        None,
+                    );
+                    self.brush.SetColor(&rgba(CONTRAST_RIM_RGB, 0.88));
+                    self.d2d_context
+                        .DrawGeometry(&geom, &self.brush, (4.5 * scale).max(2.0), None);
+                    self.brush.SetColor(&rgba(rgb, 0.96));
+                    self.d2d_context.FillGeometry(&geom, &self.brush, None);
+                    self.brush.SetColor(&rgba((1.0, 1.0, 1.0), 0.85));
+                    self.d2d_context
+                        .DrawGeometry(&geom, &self.brush, (1.4 * scale).max(1.0), None);
+                }
+            }
+
+            if let Some(text) = label
+                && !text.is_empty()
+            {
+                let plate_h = (32.0 * scale).max(20.0);
+                let (px, py, align) = match direction {
+                    Direction::Left | Direction::Right => {
+                        (cx, cy + sz * 0.56 + plate_h * 0.5, Align::Center)
+                    }
+                    Direction::Up => (cx, cy + sz * 0.56 + plate_h * 0.5, Align::Center),
+                    Direction::Down => (cx, cy - sz * 0.56 - plate_h * 0.5, Align::Center),
+                };
+                self.draw_plate(
+                    PlateSpec {
+                        pos: (px, py),
+                        height: plate_h,
+                        align,
+                        role,
+                        icon_name: None,
+                        text,
+                    },
+                    scale,
+                );
+            }
+        }
+    }
+
+    /// Click-through topmost transparent overlay window created with `WS_EX_NOREDIRECTIONBITMAP`
+    /// (zero GDI redirection surface, zero `WS_EX_LAYERED`).
+    pub(crate) struct OverlayWindow {
+        hwnd: SYS_HWND,
+        visible: bool,
+        placement: Option<OverlayPlacement>,
+    }
+
+    unsafe extern "system" fn overlay_wnd_proc(
+        hwnd: SYS_HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            // SAFETY: Forwarding unhandled messages to Windows' default window procedure.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn ensure_window_class() -> Result<(), String> {
+        static CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+        CLASS_REGISTERED
+            .get_or_init(|| {
+                // SAFETY: `GetModuleHandleW(null)` returns the current executable module handle.
+                let hinstance = unsafe { GetModuleHandleW(null()) };
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(overlay_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: WINDOW_CLASS_UTF16.as_ptr(),
+                    hIconSm: null_mut(),
+                };
+                // SAFETY: `wc` is fully initialized with static class name and valid WndProc.
+                let atom = unsafe { RegisterClassExW(&raw const wc) };
+                if atom == 0 {
+                    let err = std::io::Error::last_os_error();
+                    // ERROR_CLASS_ALREADY_EXISTS (1410) is benign across tests in the same process.
+                    if err.raw_os_error() != Some(1410) {
+                        return Err(format!("RegisterClassExW failed: {err}"));
+                    }
+                }
+                Ok(())
+            })
+            .clone()
+    }
+
+    impl OverlayWindow {
+        pub(crate) fn create() -> Result<Self, String> {
+            ensure_window_class()?;
+            // SAFETY: Per-monitor DPI awareness ensures physical-pixel coordinates match WGC.
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            // SAFETY: `GetModuleHandleW(null)` returns the current module handle.
+            let hinstance = unsafe { GetModuleHandleW(null()) };
+            let ex_style = WS_EX_TOPMOST
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOREDIRECTIONBITMAP;
+            // SAFETY: Creating a popup DirectComposition host window without GDI redirection.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    WINDOW_CLASS_UTF16.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    hinstance,
+                    null(),
+                )
+            };
+            if hwnd.is_null() {
+                return Err(format!(
+                    "CreateWindowExW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self {
+                hwnd,
+                visible: false,
+                placement: None,
+            })
+        }
+
+        pub(crate) fn hwnd(&self) -> HWND {
+            HWND(self.hwnd)
+        }
+
+        pub(crate) fn is_visible(&self) -> bool {
+            self.visible
+        }
+
+        pub(crate) fn show_at(&mut self, placement: OverlayPlacement) {
+            let needs_pos = !self.visible || self.placement != Some(placement);
+            if needs_pos {
+                // SAFETY: `self.hwnd` is a live window owned by this thread.
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        placement.x,
+                        placement.y,
+                        placement.width as i32,
+                        placement.height as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                self.visible = true;
+                self.placement = Some(placement);
+            }
+        }
+
+        /// Immediately hides the overlay window without releasing GPU resources.
+        pub(crate) fn hide(&mut self) {
+            if self.visible {
+                // SAFETY: `self.hwnd` is a live window owned by this thread.
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+        }
+
+        pub(crate) fn pump_messages(&self) {
+            let mut msg = MSG::default();
+            // SAFETY: Draining queued Win32 messages for this thread's overlay HWND without blocking.
+            unsafe {
+                while PeekMessageW(&raw mut msg, self.hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+        }
+    }
+
+    impl Drop for OverlayWindow {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                // SAFETY: Destroying the HWND owned by this struct on its creator thread.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = null_mut();
+            }
+        }
+    }
+
+    /// GPU-resident `DirectComposition` + DXGI `SwapChain` + Direct2D + DirectWrite presentation stack.
+    pub(crate) struct DirectCompositionPipeline {
+        _d3d_device: ID3D11Device,
+        _d3d_context: ID3D11DeviceContext,
+        dcomp_device: IDCompositionDevice,
+        _dcomp_target: IDCompositionTarget,
+        _dcomp_visual: IDCompositionVisual,
+        swap_chain: IDXGISwapChain1,
+        renderer: D2DRenderer,
+        target_bitmap: Option<ID2D1Bitmap1>,
+        width: u32,
+        height: u32,
+    }
+
+    fn create_swapchain_target_bitmap(
+        d2d_context: &ID2D1DeviceContext,
+        swap_chain: &IDXGISwapChain1,
+    ) -> Result<ID2D1Bitmap1, String> {
+        // SAFETY: Acquiring backbuffer 0 as an `IDXGISurface`.
+        let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0) }
+            .map_err(|e| format!("IDXGISwapChain1::GetBuffer(0) failed: {e}"))?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: ManuallyDrop::new(None),
+        };
+        // SAFETY: `surface` matches `DXGI_FORMAT_B8G8R8A8_UNORM` premultiplied format.
+        unsafe { d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&raw const props)) }
+            .map_err(|e| format!("CreateBitmapFromDxgiSurface failed: {e}"))
+    }
+
+    impl DirectCompositionPipeline {
+        pub(crate) fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+            let (d3d_device, d3d_context) = create_d3d11_device()?;
+            let dxgi_device: IDXGIDevice = d3d_device
+                .cast()
+                .map_err(|e| format!("cast to IDXGIDevice failed: {e}"))?;
+            // SAFETY: Querying DXGI adapter and factory from the valid DXGI device.
+            let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
+                .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?;
+            // SAFETY: Adapter's parent is the `IDXGIFactory2`.
+            let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
+                .map_err(|e| format!("IDXGIAdapter::GetParent failed: {e}"))?;
+
+            let renderer = D2DRenderer::new(&dxgi_device)?;
+
+            // SAFETY: Creating DirectComposition device bound to our DXGI device.
+            let dcomp_device: IDCompositionDevice =
+                unsafe { DCompositionCreateDevice(&dxgi_device) }
+                    .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+            // SAFETY: Binding DirectComposition topmost target to our `WS_EX_NOREDIRECTIONBITMAP` HWND.
+            let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+            // SAFETY: Creating root visual node for the swapchain.
+            let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width.max(1),
+                Height: height.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: BOOL(0),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            // SAFETY: Creating composition swapchain for DirectComposition presentation.
+            let swap_chain = unsafe {
+                dxgi_factory.CreateSwapChainForComposition(&d3d_device, &raw const desc, None)
+            }
+            .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+
+            // SAFETY: Binding swapchain to visual -> target root -> commit.
+            unsafe {
+                dcomp_visual
+                    .SetContent(&swap_chain)
+                    .map_err(|e| format!("IDCompositionVisual::SetContent failed: {e}"))?;
+                dcomp_target
+                    .SetRoot(&dcomp_visual)
+                    .map_err(|e| format!("IDCompositionTarget::SetRoot failed: {e}"))?;
+                dcomp_device
+                    .Commit()
+                    .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
+            }
+
+            let target_bitmap = create_swapchain_target_bitmap(renderer.context(), &swap_chain)?;
+            Ok(Self {
+                _d3d_device: d3d_device,
+                _d3d_context: d3d_context,
+                dcomp_device,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
+                swap_chain,
+                renderer,
+                target_bitmap: Some(target_bitmap),
+                width: width.max(1),
+                height: height.max(1),
+            })
+        }
+
+        pub(crate) fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        /// Resizes the DXGI swapchain buffers and recreates the D2D target bitmap only when
+        /// `(width, height)` actually changes.
+        pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+            let (w, h) = (width.max(1), height.max(1));
+            if (self.width, self.height) == (w, h) {
+                return Ok(());
+            }
+            // Release all references to swapchain backbuffers before `ResizeBuffers`.
+            // SAFETY: Clearing D2D target before dropping `target_bitmap`.
+            unsafe { self.renderer.context().SetTarget(None) };
+            self.target_bitmap = None;
+            // SAFETY: All backbuffer references have been released; resizing flip-sequential chain.
+            unsafe {
+                self.swap_chain
+                    .ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+            }
+            .map_err(|e| format!("IDXGISwapChain1::ResizeBuffers({w}x{h}) failed: {e}"))?;
+            let bmp = create_swapchain_target_bitmap(self.renderer.context(), &self.swap_chain)?;
+            self.target_bitmap = Some(bmp);
+            self.width = w;
+            self.height = h;
+            // SAFETY: Committing composition update after resize.
+            unsafe { self.dcomp_device.Commit() }
+                .map_err(|e| format!("IDCompositionDevice::Commit after resize failed: {e}"))?;
+            Ok(())
+        }
+
+        /// Renders `marks` onto the swapchain backbuffer via Direct2D/DirectWrite and presents it.
+        pub(crate) fn render_and_present(&mut self, marks: &[Mark]) -> Result<(), String> {
+            let Some(vp) = Viewport::new(self.width, self.height) else {
+                return Err(format!(
+                    "viewport {}x{} is invalid for overlay rendering",
+                    self.width, self.height
+                ));
+            };
+            let Some(target) = self.target_bitmap.as_ref() else {
+                return Err("swapchain D2D target bitmap is missing".to_owned());
+            };
+            let clear_transparent = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            };
+            // SAFETY: Binding target bitmap, beginning D2D draw pass, and clearing transparent.
+            unsafe {
+                self.renderer.context().SetTarget(target);
+                self.renderer.context().BeginDraw();
+                self.renderer.context().SetTransform(&Matrix3x2::identity());
+                self.renderer
+                    .context()
+                    .Clear(Some(&raw const clear_transparent));
+            }
+            self.renderer.render_marks(&vp, marks);
+            // SAFETY: Ending D2D draw pass and unbinding target.
+            let end_res = unsafe { self.renderer.context().EndDraw(None, None) };
+            // SAFETY: Unbinding swapchain target after draw pass.
+            unsafe { self.renderer.context().SetTarget(None) };
+            end_res.map_err(|e| format!("ID2D1DeviceContext::EndDraw failed: {e}"))?;
+            // SAFETY: Presenting swapchain frame immediately (`sync_interval = 0`).
+            unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
+                .ok()
+                .map_err(|e| format!("IDXGISwapChain1::Present failed: {e}"))?;
+            Ok(())
+        }
+    }
+
+    impl Drop for DirectCompositionPipeline {
+        fn drop(&mut self) {
+            // SAFETY: Unbinding D2D target before releasing swapchain and D3D resources.
+            unsafe { self.renderer.context().SetTarget(None) };
+            self.target_bitmap = None;
+        }
+    }
+
+    /// Offscreen GPU Direct2D + DirectWrite renderer producing premultiplied BGRA8 pixels
+    /// identical to the live `DirectComposition` overlay (used by MCP `capture_screenshot` and tests).
+    pub(crate) struct OffscreenRenderer {
+        d3d_device: ID3D11Device,
+        d3d_context: ID3D11DeviceContext,
+        renderer: D2DRenderer,
+    }
+
+    impl OffscreenRenderer {
+        pub(crate) fn new() -> Result<Self, String> {
+            let (d3d_device, d3d_context) = create_d3d11_device()?;
+            let dxgi_device: IDXGIDevice = d3d_device
+                .cast()
+                .map_err(|e| format!("cast to IDXGIDevice failed: {e}"))?;
+            let renderer = D2DRenderer::new(&dxgi_device)?;
+            Ok(Self {
+                d3d_device,
+                d3d_context,
+                renderer,
+            })
+        }
+
+        fn create_textures(
+            &self,
+            width: u32,
+            height: u32,
+        ) -> Result<(ID3D11Texture2D, ID3D11Texture2D), String> {
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid descriptor and output pointer for default GPU render-target texture.
+            unsafe {
+                self.d3d_device
+                    .CreateTexture2D(&raw const rt_desc, None, Some(&raw mut rt_tex))
+            }
+            .map_err(|e| format!("CreateTexture2D(RT) failed: {e}"))?;
+            let rt_tex = rt_tex.ok_or_else(|| "CreateTexture2D(RT) returned null".to_owned())?;
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..rt_desc
+            };
+            let mut staging_tex: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid descriptor and output pointer for CPU-readable staging texture.
+            unsafe {
+                self.d3d_device.CreateTexture2D(
+                    &raw const staging_desc,
+                    None,
+                    Some(&raw mut staging_tex),
+                )
+            }
+            .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
+            let staging_tex =
+                staging_tex.ok_or_else(|| "CreateTexture2D(staging) returned null".to_owned())?;
+            Ok((rt_tex, staging_tex))
+        }
+
+        /// Renders `marks` onto a fresh offscreen BGRA8 GPU texture, reads it back to CPU,
+        /// and drops the temporary GPU textures before returning.
+        pub(crate) fn render_bgra(
+            &mut self,
+            vp: &Viewport,
+            marks: &[Mark],
+        ) -> Result<Vec<u8>, String> {
+            let (w, h) = (vp.width, vp.height);
+            let (rt_tex, staging_tex) = self.create_textures(w, h)?;
+            let surface: IDXGISurface = rt_tex
+                .cast()
+                .map_err(|e| format!("cast RT texture to IDXGISurface failed: {e}"))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            // SAFETY: Wrapping BGRA8 DXGI surface as D2D1 render target bitmap.
+            let target = unsafe {
+                self.renderer
+                    .context()
+                    .CreateBitmapFromDxgiSurface(&surface, Some(&raw const props))
+            }
+            .map_err(|e| format!("CreateBitmapFromDxgiSurface(offscreen) failed: {e}"))?;
+
+            let clear_transparent = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            };
+            // SAFETY: Binding offscreen target, clearing transparent, drawing marks, and ending draw.
+            unsafe {
+                self.renderer.context().SetTarget(&target);
+                self.renderer.context().BeginDraw();
+                self.renderer.context().SetTransform(&Matrix3x2::identity());
+                self.renderer
+                    .context()
+                    .Clear(Some(&raw const clear_transparent));
+            }
+            self.renderer.render_marks(vp, marks);
+            // SAFETY: Ending draw pass and detaching target bitmap.
+            let end_res = unsafe { self.renderer.context().EndDraw(None, None) };
+            // SAFETY: Unbinding offscreen target before reading back GPU texture.
+            unsafe { self.renderer.context().SetTarget(None) };
+            end_res.map_err(|e| format!("ID2D1DeviceContext::EndDraw(offscreen) failed: {e}"))?;
+
+            // SAFETY: Copying GPU render target to CPU-readable staging texture and mapping row 0.
+            unsafe {
+                self.d3d_context.CopyResource(&staging_tex, &rt_tex);
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: `staging_tex` has `D3D11_USAGE_STAGING` and `D3D11_CPU_ACCESS_READ`.
+            unsafe {
+                self.d3d_context
+                    .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+            }
+            .map_err(|e| format!("ID3D11DeviceContext::Map(READ) failed: {e}"))?;
+
+            let row_bytes = (w * 4) as usize;
+            let pitch = mapped.RowPitch as usize;
+            let mut out = vec![0u8; row_bytes * (h as usize)];
+            if !mapped.pData.is_null() {
+                // SAFETY: `mapped.pData` is valid for `h` rows of stride `pitch` bytes until `Unmap`.
+                unsafe {
+                    let src_base = mapped.pData.cast::<u8>();
+                    for y in 0..(h as usize) {
+                        std::ptr::copy_nonoverlapping(
+                            src_base.add(y * pitch),
+                            out.as_mut_ptr().add(y * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            // SAFETY: Matching `Unmap` for the earlier `Map(READ)`.
+            unsafe {
+                self.d3d_context.Unmap(&staging_tex, 0);
+            }
+            Ok(out)
+        }
+    }
+
+    /// On-demand offscreen Direct2D render returning premultiplied BGRA8 pixels; drops all
+    /// temporary GPU resources before returning so idle MCP memory remains zero.
+    pub(crate) fn render_offscreen_bgra(vp: &Viewport, marks: &[Mark]) -> Result<Vec<u8>, String> {
+        let mut renderer = OffscreenRenderer::new()?;
+        renderer.render_bgra(vp, marks)
+    }
+
+    /// Queries the live physical-pixel client rectangle and foreground state of the Windows
+    /// game window, updating `VisibilityInput` at 60 fps.
+    fn sample_visibility(state: &OverlayState, live: &LiveState) -> VisibilityInput {
+        let obs = live.snapshot();
+        let enabled = state.enabled();
+        let mark_count = state.marks_arc().len();
+        let window = if !obs.window.found || obs.window.source != Some(CaptureSource::Window) {
+            WindowPresence::Absent
+        } else if let Some(hwnd) = obs.window.hwnd {
+            if let Some(area) = game_window::client_area(hwnd) {
+                if area.in_front {
+                    WindowPresence::Foreground(OverlayPlacement {
+                        x: area.origin.0,
+                        y: area.origin.1,
+                        width: area.size.0,
+                        height: area.size.1,
+                    })
+                } else {
+                    WindowPresence::Background
+                }
+            } else {
+                // `client_area` returns `None` when the game window is minimized (`IsIconic`)
+                // or no longer valid.
+                WindowPresence::Minimized
+            }
+        } else if !obs.window.in_front {
+            WindowPresence::Background
+        } else if let (Some((x, y)), Some((width, height))) = (obs.window.origin, obs.window.size) {
+            WindowPresence::Foreground(OverlayPlacement {
+                x,
+                y,
+                width,
+                height,
+            })
+        } else {
+            WindowPresence::Absent
+        };
+
+        VisibilityInput {
+            platform: TargetPlatform::Windows,
+            enabled,
+            paused: obs.paused,
+            source: obs.window.source,
+            window,
+            mark_count,
+        }
+    }
+
+    /// Dedicated Windows overlay host loop: tracks the game window at 60 fps (`ACTIVE_POLL`),
+    /// keeps GPU buffers warm across brief `hide()` transitions, and tears down all GPU buffers
+    /// on pause/disable/window-close/idle timeout (`release_buffers()`).
+    pub(crate) fn run_host_loop(state: &OverlayState, live: &LiveState, stop: &AtomicBool) {
+        // SAFETY: Physical-pixel coordinates for `SetWindowPos` and `client_area`.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let mut window: Option<OverlayWindow> = None;
+        let mut pipeline: Option<DirectCompositionPipeline> = None;
+        let mut lifecycle = BufferLifecycle::default();
+        let mut last_rendered_gen: u64 = 0;
+        let mut last_seq: u64 = 0;
+
+        while !stop.load(Ordering::Acquire) {
+            if let Some(win) = window.as_ref() {
+                win.pump_messages();
+            }
+
+            let now = Instant::now();
+            let input = sample_visibility(state, live);
+            let action = lifecycle.step(&input, now);
+
+            let poll_delay = match action {
+                BufferAction::Show(placement) => {
+                    let marks = state.marks_arc();
+                    let current_gen = state.generation();
+
+                    if window.is_none() {
+                        window = OverlayWindow::create().ok();
+                    }
+                    if let Some(win) = window.as_mut() {
+                        let was_visible = win.is_visible();
+                        let created = if pipeline.is_none() {
+                            pipeline = DirectCompositionPipeline::new(
+                                win.hwnd(),
+                                placement.width,
+                                placement.height,
+                            )
+                            .ok();
+                            true
+                        } else {
+                            false
+                        };
+
+                        if let Some(pipe) = pipeline.as_mut() {
+                            let size_changed =
+                                pipe.dimensions() != (placement.width, placement.height);
+                            let mut ok = true;
+                            if size_changed
+                                && pipe.resize(placement.width, placement.height).is_err()
+                            {
+                                ok = false;
+                            }
+                            let needs_render = created
+                                || size_changed
+                                || !was_visible
+                                || current_gen != last_rendered_gen;
+                            if ok && needs_render {
+                                if pipe.render_and_present(&marks).is_ok() {
+                                    last_rendered_gen = current_gen;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if ok {
+                                win.show_at(placement);
+                            } else {
+                                // Recover cleanly on device lost / recreate-target errors.
+                                win.hide();
+                                pipeline = None;
+                                lifecycle.mark_released();
+                                last_rendered_gen = 0;
+                            }
+                        }
+                    }
+                    ACTIVE_POLL
+                }
+                BufferAction::HideOnly => {
+                    if let Some(win) = window.as_mut() {
+                        win.hide();
+                    }
+                    ACTIVE_POLL
+                }
+                BufferAction::HideAndRelease => {
+                    if let Some(win) = window.as_mut() {
+                        win.hide();
+                    }
+                    if pipeline.is_some() {
+                        pipeline = None;
+                        last_rendered_gen = 0;
+                    }
+                    if !matches!(input.window, WindowPresence::Absent)
+                        && input.source == Some(CaptureSource::Window)
+                        && input.enabled
+                        && !input.paused
+                    {
+                        ACTIVE_POLL
+                    } else {
+                        IDLE_POLL
+                    }
+                }
+            };
+
+            state.wait_for_change(&mut last_seq, poll_delay);
+        }
+
+        // Clean shutdown: hide window, release GPU pipeline, and destroy HWND on this thread.
+        if let Some(win) = window.as_mut() {
+            win.hide();
+        }
+        drop(pipeline);
+        drop(window);
+    }
+
+    /// Helper exported for unit tests on Windows to verify `OverlayWindow` style flags directly.
+    #[cfg(test)]
+    pub(crate) fn window_ex_style(win: &OverlayWindow) -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW};
+        // SAFETY: Reading extended window style bits of a live test HWND.
+        unsafe { GetWindowLongPtrW(win.hwnd, GWL_EXSTYLE) as u32 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expected_no_redirection_flag() -> u32 {
+        WS_EX_NOREDIRECTIONBITMAP
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forbidden_layered_flag() -> u32 {
+        windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rect_size_of_hwnd(win: &OverlayWindow) -> Option<(u32, u32)> {
+        use windows_sys::Win32::{
+            Foundation::RECT as SYS_RECT, UI::WindowsAndMessaging::GetClientRect,
+        };
+        let mut r = SYS_RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `r` is a valid local struct and `win.hwnd` is live.
+        let ok = unsafe { GetClientRect(win.hwnd, &raw mut r) } != 0;
+        ok.then(|| ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use image::{Rgb, RgbImage};
+
+    use super::*;
+    #[cfg(windows)]
+    use crate::guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport};
+
+    const SAMPLE_RECT: OverlayPlacement = OverlayPlacement {
+        x: 100,
+        y: 50,
+        width: 1920,
+        height: 1080,
+    };
+
+    fn valid_input() -> VisibilityInput {
+        VisibilityInput {
+            platform: TargetPlatform::Windows,
+            enabled: true,
+            paused: false,
+            source: Some(CaptureSource::Window),
+            window: WindowPresence::Foreground(SAMPLE_RECT),
+            mark_count: 2,
+        }
+    }
+
+    #[test]
+    fn visibility_state_machine_enforces_windows_only_and_focus_rules() {
+        let base = valid_input();
+        assert_eq!(
+            evaluate_visibility(&base),
+            Some(SAMPLE_RECT),
+            "visible when all Windows game-window conditions hold"
+        );
+
+        let mut non_win = base;
+        non_win.platform = TargetPlatform::Other;
+        assert_eq!(evaluate_visibility(&non_win), None, "hidden on non-Windows");
+
+        for source in [None, Some(CaptureSource::Phone), Some(CaptureSource::Cast)] {
+            let mut other = base;
+            other.source = source;
+            assert_eq!(
+                evaluate_visibility(&other),
+                None,
+                "hidden for non-Window source {source:?}"
+            );
+        }
+
+        let mut paused = base;
+        paused.paused = true;
+        assert_eq!(evaluate_visibility(&paused), None, "hidden while paused");
+
+        let mut minimized = base;
+        minimized.window = WindowPresence::Minimized;
+        assert_eq!(
+            evaluate_visibility(&minimized),
+            None,
+            "hidden while minimized"
+        );
+
+        let mut behind = base;
+        behind.window = WindowPresence::Background;
+        assert_eq!(
+            evaluate_visibility(&behind),
+            None,
+            "hidden when game is not in front"
+        );
+
+        let mut disabled = base;
+        disabled.enabled = false;
+        assert_eq!(
+            evaluate_visibility(&disabled),
+            None,
+            "hidden when overlay setting is false"
+        );
+
+        let mut empty = base;
+        empty.mark_count = 0;
+        assert_eq!(
+            evaluate_visibility(&empty),
+            None,
+            "hidden when no marks are active"
+        );
+
+        let mut gone = base;
+        gone.window = WindowPresence::Absent;
+        assert_eq!(
+            evaluate_visibility(&gone),
+            None,
+            "hidden when game window is closed"
+        );
+
+        let mut tiny = base;
+        tiny.window = WindowPresence::Foreground(OverlayPlacement {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 60,
+        });
+        assert_eq!(
+            evaluate_visibility(&tiny),
+            None,
+            "hidden for degenerate tiny window"
+        );
+    }
+
+    #[test]
+    fn buffer_lifecycle_separates_hide_from_idle_and_immediate_release() {
+        let mut lc = BufferLifecycle::new(Duration::from_secs(5));
+        let t0 = Instant::now();
+        let active = valid_input();
+
+        // 1. First show allocates GPU buffers.
+        assert_eq!(
+            lc.step(&active, t0),
+            BufferAction::Show(SAMPLE_RECT),
+            "initial active state shows overlay"
+        );
+        assert!(!lc.is_released(), "buffers marked allocated when shown");
+
+        // 2. Brief hide (e.g. rapid scrolling empties marks or short Alt-Tab) hides WITHOUT
+        //    releasing GPU buffers.
+        let mut brief_hide = active;
+        brief_hide.mark_count = 0;
+        assert_eq!(
+            lc.step(&brief_hide, t0 + Duration::from_millis(500)),
+            BufferAction::HideOnly,
+            "brief empty marks keeps GPU buffers warm"
+        );
+        assert!(
+            !lc.is_released(),
+            "buffers stay warm before idle threshold elapses"
+        );
+
+        // 3. Returning to visible before 5s reuses existing GPU buffers without teardown.
+        assert_eq!(
+            lc.step(&active, t0 + Duration::from_secs(3)),
+            BufferAction::Show(SAMPLE_RECT),
+            "returning before idle threshold shows immediately"
+        );
+
+        // 4. Staying hidden continuously for >= 5s triggers `HideAndRelease`.
+        let mut alt_tab = active;
+        alt_tab.window = WindowPresence::Background;
+        let hide_start = t0 + Duration::from_secs(4);
+        assert_eq!(
+            lc.step(&alt_tab, hide_start),
+            BufferAction::HideOnly,
+            "Alt-Tab starts idle timer with HideOnly"
+        );
+        assert_eq!(
+            lc.step(&alt_tab, hide_start + Duration::from_secs(4)),
+            BufferAction::HideOnly,
+            "still HideOnly at 4s (< 5s)"
+        );
+        assert_eq!(
+            lc.step(&alt_tab, hide_start + Duration::from_secs(5)),
+            BufferAction::HideAndRelease,
+            "releases GPU buffers after 5s continuous hide"
+        );
+        assert!(
+            lc.is_released(),
+            "buffers marked released after idle timeout"
+        );
+
+        // 5. Re-showing allocates again, then pause / disable / window-close / Phone release IMMEDIATELY.
+        for (label, mutate) in [
+            (
+                "paused",
+                (|i: &mut VisibilityInput| i.paused = true) as fn(&mut VisibilityInput),
+            ),
+            ("disabled", |i| i.enabled = false),
+            ("window_closed", |i| i.window = WindowPresence::Absent),
+            ("phone_source", |i| i.source = Some(CaptureSource::Phone)),
+            ("cast_source", |i| i.source = Some(CaptureSource::Cast)),
+        ] {
+            assert_eq!(
+                lc.step(&active, t0 + Duration::from_secs(20)),
+                BufferAction::Show(SAMPLE_RECT),
+                "re-show before testing immediate release for {label}"
+            );
+            let mut next = active;
+            mutate(&mut next);
+            assert_eq!(
+                lc.step(&next, t0 + Duration::from_secs(20)),
+                BufferAction::HideAndRelease,
+                "{label} triggers immediate HideAndRelease without waiting 5s"
+            );
+            assert!(lc.is_released(), "{label} marks buffers released");
+        }
+    }
+
+    #[test]
+    fn premultiplied_bgra_blending_composites_accurately_over_rgb() {
+        let mut img = RgbImage::from_pixel(2, 1, Rgb([100, 100, 100]));
+        // Pixel 0: transparent (alpha=0) -> unchanged.
+        // Pixel 1: 50% red premultiplied BGRA (B=0, G=0, R=128, A=128) over (100, 100, 100).
+        let src = [0u8, 0, 0, 0, 0, 0, 128, 128];
+        blend_premultiplied_bgra(&mut img, &src);
+        assert_eq!(
+            img.get_pixel(0, 0).0,
+            [100, 100, 100],
+            "transparent pixel leaves base untouched"
+        );
+        let [r, g, b] = img.get_pixel(1, 0).0;
+        assert!(
+            r > 170 && g < 60 && b < 60,
+            "50% premultiplied red blends properly over grey, got [{r}, {g}, {b}]"
+        );
+    }
+
+    #[cfg(windows)]
+    fn sample_eight_marks() -> Vec<Mark> {
+        vec![
+            Mark::ranked_frame(
+                (180.0, 220.0, 420.0, 460.0),
+                Shape::Slanted,
+                Role::Urgent,
+                1,
+            ),
+            Mark::ranked_frame((460.0, 220.0, 700.0, 460.0), Shape::Slanted, Role::Pick, 2),
+            Mark::frame(
+                (740.0, 220.0, 980.0, 460.0),
+                Shape::Rounded,
+                Role::Recommend,
+            ),
+            Mark::icon_plate(
+                (300.0, 520.0),
+                44.0,
+                Align::Center,
+                Role::Recommend,
+                "item_icon_credit",
+                "12.5人分",
+            ),
+            Mark::plate(
+                (620.0, 520.0),
+                40.0,
+                Align::Left,
+                Role::Warn,
+                "あと 3 回購入",
+            ),
+            Mark::plate((1180.0, 520.0), 40.0, Align::Right, Role::Good, "在庫十分"),
+            Mark::list(
+                (40.0, 620.0),
+                320.0,
+                "予約リスト",
+                Role::Recommend,
+                vec![
+                    ListItem::new("秘伝ノート", Role::Pick)
+                        .with_icon("item_icon_secrettech")
+                        .with_detail("x1"),
+                    ListItem::new("最上級レポート", Role::Urgent).with_detail("残り5回"),
+                    ListItem::new("クレジット", Role::Good).with_detail("済"),
+                ],
+            ),
+            Mark::arrow(
+                (1760.0, 540.0),
+                68.0,
+                Direction::Right,
+                Role::Recommend,
+                Some("Area 24 (2件)".to_owned()),
+            ),
+        ]
+    }
+
+    #[cfg(windows)]
+    fn alpha_in_region(bgra: &[u8], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> (u8, usize) {
+        let mut max_a = 0u8;
+        let mut non_zero = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = bgra[((y * width + x) * 4 + 3) as usize];
+                if a > 0 {
+                    non_zero += 1;
+                    max_a = max_a.max(a);
+                }
+            }
+        }
+        (max_a, non_zero)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directcomposition_live_pipeline_renders_multiple_frames_and_resizes_cleanly() {
+        let mut win = win::OverlayWindow::create().expect("DirectComposition overlay HWND creates");
+        let ex_style = win::window_ex_style(&win);
+        assert_ne!(
+            ex_style & win::expected_no_redirection_flag(),
+            0,
+            "overlay HWND uses WS_EX_NOREDIRECTIONBITMAP"
+        );
+        assert_eq!(
+            ex_style & win::forbidden_layered_flag(),
+            0,
+            "overlay HWND must NOT use WS_EX_LAYERED"
+        );
+
+        let mut pipe = win::DirectCompositionPipeline::new(win.hwnd(), 1280, 720)
+            .expect("DirectComposition + DXGI SwapChain + D2D + DWrite initializes");
+
+        let marks_f1 = vec![Mark::ranked_frame(
+            (200.0, 200.0, 500.0, 450.0),
+            Shape::Slanted,
+            Role::Urgent,
+            1,
+        )];
+        let marks_f2 = vec![Mark::icon_plate(
+            (960.0, 540.0),
+            44.0,
+            Align::Center,
+            Role::Recommend,
+            "item_icon_credit",
+            "8.2人分",
+        )];
+        let marks_f3 = sample_eight_marks();
+
+        pipe.render_and_present(&marks_f1)
+            .expect("frame 1 render + Present succeeds");
+        pipe.render_and_present(&marks_f2)
+            .expect("frame 2 render + Present succeeds");
+        pipe.render_and_present(&marks_f3)
+            .expect("frame 3 render + Present succeeds");
+
+        // Resize to 1920x1080 and render again without tearing down the pipeline.
+        pipe.resize(1920, 1080)
+            .expect("swapchain ResizeBuffers to 1920x1080 succeeds");
+        assert_eq!(
+            pipe.dimensions(),
+            (1920, 1080),
+            "pipeline dimensions updated after resize"
+        );
+        pipe.render_and_present(&marks_f3)
+            .expect("post-resize render + Present succeeds");
+
+        // No-op resize with identical dimensions succeeds cleanly.
+        pipe.resize(1920, 1080).expect("idempotent resize succeeds");
+
+        // Ensure window remains hidden in test (we never called show_at) and cleans up cleanly.
+        assert!(!win.is_visible(), "test overlay window stayed hidden");
+        assert!(
+            win::rect_size_of_hwnd(&win).is_some(),
+            "overlay HWND remains valid until drop"
+        );
+        win.hide();
+        drop(pipe);
+        drop(win);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_renderer_paints_all_tactical_hud_primitives_with_transparent_interior() {
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let marks = sample_eight_marks();
+        let bgra =
+            win::render_offscreen_bgra(&vp, &marks).expect("offscreen Direct2D render succeeds");
+        assert_eq!(
+            bgra.len(),
+            1920 * 1080 * 4,
+            "offscreen buffer matches 1920x1080 BGRA8 size"
+        );
+
+        // 1. Frame #1 (180..420, 220..460): glowing border is painted while center interior is 100% transparent.
+        let (border_a, border_px) = alpha_in_region(&bgra, 1920, 240, 212, 360, 228);
+        assert!(
+            border_a > 200 && border_px > 200,
+            "frame top border glow is strongly visible (max_a={border_a}, px={border_px})"
+        );
+        let (interior_a, interior_px) = alpha_in_region(&bgra, 1920, 240, 280, 360, 400);
+        assert_eq!(
+            (interior_a, interior_px),
+            (0, 0),
+            "frame interior must remain 100% transparent"
+        );
+
+        // 2. Rank badge `#1` near top-left corner of Frame #1 (slanted top edge shifted right by ~21px).
+        let (badge_a, badge_px) = alpha_in_region(&bgra, 1920, 195, 205, 260, 240);
+        assert!(
+            badge_a > 220 && badge_px > 200,
+            "rank badge #1 painted at top-left corner (max_a={badge_a}, px={badge_px})"
+        );
+
+        // 3. Icon + Japanese text plate at (300, 520).
+        let (plate_a, plate_px) = alpha_in_region(&bgra, 1920, 220, 498, 380, 542);
+        assert!(
+            plate_a > 210 && plate_px > 1000,
+            "plate with icon and Japanese text painted (max_a={plate_a}, px={plate_px})"
+        );
+
+        // 4. Vertical list panel at (40, 620), width 320.
+        let (list_a, list_px) = alpha_in_region(&bgra, 1920, 44, 624, 356, 740);
+        assert!(
+            list_a > 210 && list_px > 10_000,
+            "vertical list panel painted (max_a={list_a}, px={list_px})"
+        );
+
+        // 5. Directional arrow + guidance plate at (1760, 540).
+        let (arrow_a, arrow_px) = alpha_in_region(&bgra, 1920, 1720, 505, 1800, 575);
+        assert!(
+            arrow_a > 210 && arrow_px > 400,
+            "directional chevron arrow painted (max_a={arrow_a}, px={arrow_px})"
+        );
+        let (arrow_label_a, arrow_label_px) = alpha_in_region(&bgra, 1920, 1690, 580, 1830, 616);
+        assert!(
+            arrow_label_a > 200 && arrow_label_px > 500,
+            "arrow guidance label plate painted (max_a={arrow_label_a}, px={arrow_label_px})"
+        );
+
+        // 6. Empty corner of screen stays completely transparent.
+        let (corner_a, corner_px) = alpha_in_region(&bgra, 1920, 1800, 10, 1900, 110);
+        assert_eq!(
+            (corner_a, corner_px),
+            (0, 0),
+            "unmarked region remains completely transparent"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn benchmark_eight_mark_gpu_direct2d_render_and_present_latency() {
+        const ITERATIONS: u32 = 60;
+        let win = win::OverlayWindow::create().expect("benchmark overlay HWND creates");
+        let mut pipe = win::DirectCompositionPipeline::new(win.hwnd(), 1920, 1080)
+            .expect("benchmark DirectComposition pipeline creates");
+        let marks = sample_eight_marks();
+
+        // Warm up shader pipelines, DirectWrite glyph cache, and icon bitmap cache.
+        for _ in 0..5 {
+            pipe.render_and_present(&marks)
+                .expect("warmup render + Present succeeds");
+        }
+
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            pipe.render_and_present(&marks)
+                .expect("measured render + Present succeeds");
+        }
+        let elapsed = started.elapsed();
+        let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / f64::from(ITERATIONS);
+        eprintln!(
+            "[overlay-bench] 8-mark 1920x1080 Direct2D+DWrite+DXGI Present: {ms_per_frame:.3} ms/frame ({ITERATIONS} frames in {:.2} ms)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            ms_per_frame < 16.6,
+            "8-mark GPU Direct2D frame render + Present should stay comfortably under 60fps budget (16.6 ms), got {ms_per_frame:.3} ms/frame"
+        );
+    }
+}

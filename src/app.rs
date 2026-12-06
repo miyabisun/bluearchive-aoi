@@ -18,9 +18,11 @@ use crate::{
     cursor::{Highlight, Palette},
     export,
     ground::{Behind, Ground},
+    guide::Mark,
     keep::{self, Kept, ReadAt, now},
     kinds::Kinds,
     live::{DataCounts, LiveState},
+    overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
@@ -390,6 +392,9 @@ pub struct Core {
     latest: Mutex<Arc<Snapshot>>,
     live: Mutex<Live>,
     live_state: LiveState,
+    overlay_state: Arc<OverlayState>,
+    /// Dedicated Windows overlay host thread; none in headless unit tests.
+    overlay_host: Option<OverlayHost>,
     recognizer: Arc<Recognizer>,
     pub places: Places,
     /// Windows' arrow cursor in the colour chosen; none where it is left alone (the tests).
@@ -400,7 +405,8 @@ pub struct Core {
 
 impl Core {
     /// The window's data as it starts from what was `kept` (and why it could not be, if so);
-    /// with `cursor`, the menu's cursor is put in for Windows' own.
+    /// with `cursor`, desktop integrations (Windows cursor highlight and transparent overlay
+    /// host) are enabled.
     pub fn new(
         recognizer: Arc<Recognizer>,
         places: Places,
@@ -413,10 +419,16 @@ impl Core {
         let live = Live::from_snapshot(&starting);
         let live_state = LiveState::new();
         live_state.set_counts(counts_from_snapshot(&starting));
+        let overlay_state = OverlayState::new(true);
+        live_state.set_overlay_compositor(Some(overlay_state.compositor()));
+        let overlay_host =
+            cursor.then(|| OverlayHost::start(Arc::clone(&overlay_state), live_state.clone()));
         Self {
             latest: Mutex::new(Arc::new(starting)),
             live: Mutex::new(live),
             live_state,
+            overlay_state,
+            overlay_host,
             recognizer,
             places,
             highlight: cursor.then(Highlight::start),
@@ -428,6 +440,11 @@ impl Core {
     /// Shared live observation handle for on-demand MCP state and screenshot queries.
     pub fn live_state(&self) -> LiveState {
         self.live_state.clone()
+    }
+
+    /// Shared overlay state handle for screen guide producers to publish or clear marks.
+    pub fn overlay_state(&self) -> Arc<OverlayState> {
+        Arc::clone(&self.overlay_state)
     }
 
     /// Starts reading the game (its phone's key and the phone paired sit beside what is kept).
@@ -628,6 +645,7 @@ impl Core {
     /// Pauses reading the game, or resumes it; the status tells which.
     pub fn set_paused(&self, paused: bool) {
         self.live_state.set_paused(paused);
+        self.overlay_state.notify();
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if paused {
@@ -690,11 +708,34 @@ impl Core {
         }
         cfg!(windows)
     }
+
+    /// Enables or disables the Windows transparent game overlay immediately; returns whether
+    /// the overlay is supported on this platform (Windows only).
+    pub fn set_overlay(&self, enabled: bool) -> bool {
+        self.overlay_state.set_enabled(enabled);
+        cfg!(windows)
+    }
+
+    /// Whether the transparent overlay setting is currently enabled.
+    pub fn overlay_enabled(&self) -> bool {
+        self.overlay_state.enabled()
+    }
+
+    /// Replaces the currently displayed Tactical HUD overlay marks.
+    pub fn set_overlay_marks(&self, marks: Vec<Mark>) {
+        self.overlay_state.set_marks(marks);
+    }
+
+    /// Returns a copy of the currently registered Tactical HUD overlay marks.
+    pub fn overlay_marks(&self) -> Vec<Mark> {
+        self.overlay_state.marks()
+    }
 }
 
 impl Drop for Core {
-    /// Windows' own cursor back as the app ends: it is changed only while the app runs.
+    /// Windows' own cursor back and overlay hidden as the app ends.
     fn drop(&mut self) {
+        self.overlay_host = None;
         if let Some(highlight) = &self.highlight {
             highlight.set(None);
         }
@@ -807,5 +848,118 @@ mod tests {
             false,
             "resuming clears paused flag"
         );
+    }
+
+    #[test]
+    fn core_registers_overlay_compositor_and_syncs_toggle_and_marks() {
+        use crate::{
+            guide::{Align, Role, Shape},
+            http_mcp::{LiveTools, McpRouter},
+            live::{CaptureSource, FrameSource},
+        };
+        use image::{Rgb, RgbImage};
+        use serde_json::json;
+
+        struct FixedFrame(RgbImage);
+        impl FrameSource for FixedFrame {
+            fn capture_game(&self) -> Result<Option<RgbImage>, String> {
+                Ok(Some(self.0.clone()))
+            }
+
+            fn has_frame(&self) -> bool {
+                true
+            }
+        }
+
+        let recognizer = Arc::new(Recognizer::embedded().expect("embedded data loads"));
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let dir = std::env::temp_dir().join(format!("aoi-app-overlay-test-{}", std::process::id()));
+        let places = Places {
+            state: dir.join("state.json"),
+            latest: dir.join("aoi.yaml"),
+            settings: dir.join("settings.json"),
+            exports: dir,
+        };
+        let core = Core::new(recognizer, places, &Kept::default(), None, tx, false);
+        let live = core.live_state();
+        let base = RgbImage::from_pixel(1920, 1080, Rgb([10, 20, 30]));
+        live.set_frame_source(Some(Arc::new(FixedFrame(base.clone()))));
+        live.note_source_found(
+            CaptureSource::Window,
+            Some((0, 0)),
+            Some((1920, 1080)),
+            true,
+        );
+
+        assert!(core.overlay_enabled(), "overlay enabled by default");
+        assert!(!live.overlay_active(), "inactive while marks are empty");
+
+        core.set_overlay_marks(vec![
+            Mark::ranked_frame(
+                (400.0, 300.0, 620.0, 480.0),
+                Shape::Slanted,
+                Role::Urgent,
+                1,
+            ),
+            Mark::plate(
+                (700.0, 350.0),
+                40.0,
+                Align::Left,
+                Role::Recommend,
+                "5.0人分",
+            ),
+        ]);
+        assert!(live.overlay_active(), "active once marks are registered");
+        assert_eq!(core.overlay_marks().len(), 2, "two marks retained");
+
+        // Verify end-to-end MCP `capture_screenshot(target="overlay")` returns overlay_active: true.
+        let router = McpRouter::new().with_provider(Arc::new(LiveTools::new(live.clone())));
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_screenshot",
+                "arguments": { "target": "overlay", "output": "inline", "format": "png" }
+            }
+        });
+        let resp = router.handle_json_rpc(req.to_string().as_bytes());
+        assert_eq!(resp.status, 200, "MCP capture_screenshot succeeds");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&resp.body).expect("valid MCP JSON response");
+        let meta_str = parsed["result"]["content"][1]["text"]
+            .as_str()
+            .expect("meta text block present");
+        let meta: serde_json::Value = serde_json::from_str(meta_str).expect("valid meta JSON");
+        assert_eq!(meta["overlay_active"], true, "MCP reports active overlay");
+        assert_eq!(
+            meta["overlay"]["mark_count"], 2,
+            "MCP metadata carries rendered mark count"
+        );
+
+        // Verify compositing actually painted pixels onto the base frame on Windows.
+        let composed = live.composite_overlay(base.clone(), &live.snapshot());
+        assert!(composed.overlay_active, "direct composite reports active");
+        if cfg!(windows) {
+            assert_ne!(
+                composed.image, base,
+                "Direct2D offscreen composite alters pixels where marks are drawn"
+            );
+        }
+
+        // Toggling overlay OFF deactivates composition immediately.
+        assert_eq!(
+            core.set_overlay(false),
+            cfg!(windows),
+            "set_overlay reports Windows platform support"
+        );
+        assert!(!core.overlay_enabled(), "overlay disabled");
+        assert!(
+            !live.overlay_active(),
+            "live overlay inactive when disabled"
+        );
+        let off = live.composite_overlay(base.clone(), &live.snapshot());
+        assert!(!off.overlay_active, "composition skipped when OFF");
+        assert_eq!(off.image, base, "base frame returned unchanged when OFF");
     }
 }

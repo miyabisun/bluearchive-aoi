@@ -179,6 +179,8 @@ pub struct Aoi {
     restore_error: Option<String>,
     /// The window's own focus, where it starts (the search field is not focused at start).
     root_focus: FocusHandle,
+    /// Whether the transparent game overlay is offered here (Windows only).
+    overlay_shown: bool,
     /// Whether the cursor can be changed here (Windows), so the menu offers it.
     cursor_shown: bool,
     query: Entity<TextInput>,
@@ -227,6 +229,7 @@ impl Aoi {
         let shown = core.snapshot();
         let live = core.live();
         let image_cache = BoundedImageCache::new(MAX_CACHED_IMAGES, cx);
+        let overlay_shown = core.set_overlay(settings.overlay);
         let cursor_shown = core.set_cursor(settings.cursor.palette());
         let changes = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while changes.next().await.is_some() {
@@ -259,6 +262,7 @@ impl Aoi {
             restoring: None,
             restore_error: None,
             root_focus: cx.focus_handle(),
+            overlay_shown,
             cursor_shown,
             query,
             sort_by: students::Column::Level,
