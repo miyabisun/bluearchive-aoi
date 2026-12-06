@@ -66,6 +66,13 @@ const NAME: Span = (-0.215, -0.145);
 const PRICE: Span = (0.012, 0.048);
 const COIN: Span = (0.02, 0.065);
 const DIGITS: Span = (0.085, -0.045);
+/// The clickable cyan purchase button below a card's bar (wrapping both the price strip and the
+/// "購入" label), measured in screen units relative to the bar on `souryokusen-2-eval.png`.
+const BUY_INSET_X: f32 = 0.008;
+const BUY_TOP: f32 = 0.009;
+const BUY_BOTTOM: f32 = 0.092;
+/// Bottom clip of the shop card scroll viewport in screen units from `Anchor::Bottom` origin.
+const BUY_VIEW_BOTTOM: f32 = 0.89;
 /// The shop's coins over the cards: the centres of their icons from the right
 /// edge, left one first (a shop with one coin shows only the right one). In a
 /// shop with two, a card's coin is told by its icon's colour.
@@ -157,13 +164,25 @@ pub struct Offer {
     pub price: Option<u32>,
 }
 
-/// What a frame of the shop screen shows: the shop, its offers, and how many
-/// of each of its coins are held (left one first; `None` not read).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A currently visible shop card with its matched offer identity, remaining count, and clickable
+/// purchase button area in 1920x1080 reference coordinates (`Anchor::Top`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleCard {
+    pub id: i64,
+    pub coin: String,
+    pub left: u32,
+    pub buy_area: crate::guide::Area,
+}
+
+/// What a frame of the shop screen shows: the shop, its offers, how many
+/// of each of its coins are held (left one first; `None` not read), and the
+/// currently visible cards with their purchase button rectangles.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
     pub shop: &'static str,
     pub offers: Vec<Offer>,
     pub held: Vec<Option<u64>>,
+    pub cards: Vec<VisibleCard>,
 }
 
 /// Where the shop screen is read besides its cards (`card_area`): the menu and
@@ -410,29 +429,45 @@ impl Goods {
         let looks: Vec<crate::icon::Look> = prepped.iter().map(|p| p.look.clone()).collect();
         let all: Vec<usize> = (0..self.drawn.len()).collect();
         let matched = self.matcher.identify_looks(&looks, &all);
-        let offers = prepped
-            .into_iter()
-            .zip(matched)
-            .filter_map(|(p, icon)| {
-                let sold_at = |id| {
-                    p.shown.is_some()
-                        && prices.find(shop, id, p.coin, None).map(|pr| pr.price) == p.shown
-                };
-                let id = decide(icon, &self.drawn, sold_at)?;
-                Some(Offer {
+        let coin_names = prices.coins(shop);
+        let mut offers = Vec::new();
+        let mut cards = Vec::new();
+        for (p, icon) in prepped.into_iter().zip(matched) {
+            let sold_at = |id| {
+                p.shown.is_some()
+                    && prices.find(shop, id, p.coin, None).map(|pr| pr.price) == p.shown
+            };
+            let Some(id) = decide(icon, &self.drawn, sold_at) else {
+                continue;
+            };
+            offers.push(Offer {
+                id,
+                coin: p.coin,
+                left: p.times,
+                price: p.price,
+            });
+            if let (Some(coin_name), Some(buy_area)) =
+                (coin_names.get(usize::from(p.coin)), p.buy_area)
+            {
+                cards.push(VisibleCard {
                     id,
-                    coin: p.coin,
+                    coin: coin_name.clone(),
                     left: p.times,
-                    price: p.price,
-                })
-            })
-            .collect();
+                    buy_area,
+                });
+            }
+        }
         // A shop with one coin shows it where a shop with two shows the right one.
-        let held = coins_at(prices.coins(shop).len())
+        let held = coins_at(coin_names.len())
             .iter()
             .map(|&at| held(image, fonts, at))
             .collect();
-        Some(Seen { shop, offers, held })
+        Some(Seen {
+            shop,
+            offers,
+            held,
+            cards,
+        })
     }
 
     /// Reads the non-icon fields and prepares the icon `Look` for a single shop card.
@@ -465,12 +500,14 @@ impl Goods {
         };
         let shown = price.or_else(shown);
         let look = Self::icon_look(image, bar)?;
+        let buy_area = buy_area(image, bar);
         Some(PreppedOffer {
             times,
             price,
             shown,
             coin,
             look,
+            buy_area,
         })
     }
 
@@ -507,6 +544,7 @@ struct PreppedOffer {
     shown: Option<u32>,
     coin: u8,
     look: crate::icon::Look,
+    buy_area: Option<crate::guide::Area>,
 }
 
 /// What the card over `bar` is read from, `(x0, y0, x1, y1)`: from its name to
@@ -517,6 +555,24 @@ pub fn card_area(image: &RgbImage, bar: &Bar) -> Option<(f32, f32, f32, f32)> {
     let bottom = bar.bottom as f32 + PRICE.1 * u;
     let (first, last) = rows(image, VIEW);
     (top >= first && bottom <= last).then_some((bar.left as f32, top, bar.right as f32, bottom))
+}
+
+/// The clickable purchase button rectangle below `bar` (price strip and "購入" label),
+/// projected into 1920x1080 reference coordinates (`Anchor::Top`).
+pub fn buy_area(image: &RgbImage, bar: &Bar) -> Option<crate::guide::Area> {
+    let vp = crate::guide::Viewport::new(image.width(), image.height())?;
+    let u = unit(image);
+    let left = bar.left as f32 + BUY_INSET_X * u;
+    let right = bar.right as f32 - BUY_INSET_X * u;
+    let top = bar.bottom as f32 + BUY_TOP * u;
+    let view_bottom = Anchor::Bottom.origin(image.height(), u) + BUY_VIEW_BOTTOM * u;
+    let bottom = (bar.bottom as f32 + BUY_BOTTOM * u).min(view_bottom);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let (x0, y0) = vp.unproject((left, top), Anchor::Top);
+    let (x1, y1) = vp.unproject((right, bottom), Anchor::Top);
+    Some((x0, y0, x1, y1))
 }
 
 /// The letters of the chosen menu entry, when the menu shows one.
@@ -1253,6 +1309,7 @@ mod tests {
             shop,
             offers: offers.to_vec(),
             held: Vec::new(),
+            cards: Vec::new(),
         }
     }
 
@@ -1263,6 +1320,7 @@ mod tests {
             shop: "総力戦",
             offers: Vec::new(),
             held: counts.to_vec(),
+            cards: Vec::new(),
         };
         // A misread frame between restarts the count.
         for counts in [[Some(530), None], [Some(580), None], [Some(530), None]] {
@@ -1291,6 +1349,7 @@ mod tests {
             shop: "大決戦",
             offers: Vec::new(),
             held: vec![Some(7)],
+            cards: Vec::new(),
         };
         shelves.observe(&other, NOW);
         assert_eq!(shelves.held_now(), []);
@@ -1389,6 +1448,7 @@ mod tests {
             shop: "総力戦",
             offers: Vec::new(),
             held: counts.to_vec(),
+            cards: Vec::new(),
         };
         // Coins held alike change nothing, not even the time.
         for _ in 0..CONFIRM {

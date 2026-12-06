@@ -48,6 +48,13 @@ fn main() {
                     );
                 }
                 Some(aoi::watch::Update::Place(place)) => println!("{at:6.1}s place {place:?}"),
+                Some(aoi::watch::Update::ShopView(view)) => {
+                    println!(
+                        "{at:6.1}s shop_view {} cards={}",
+                        view.shop,
+                        view.cards.len()
+                    );
+                }
                 Some(aoi::watch::Update::Cast(Cast::Waiting { url, problem, .. })) => {
                     println!("{at:6.1}s waiting at {url} {problem:?}");
                 }

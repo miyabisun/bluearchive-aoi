@@ -2621,6 +2621,179 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn proj_top_box(vp: &Viewport, (x0, y0, x1, y1): (f32, f32, f32, f32)) -> (u32, u32, u32, u32) {
+        let (px0, py0) = vp.point((x0, y0), crate::screen::Anchor::Top);
+        let (px1, py1) = vp.point((x1, y1), crate::screen::Anchor::Top);
+        (
+            (px0.floor().max(0.0) as u32).min(vp.width),
+            (py0.floor().max(0.0) as u32).min(vp.height),
+            (px1.ceil().max(0.0) as u32).min(vp.width),
+            (py1.ceil().max(0.0) as u32).min(vp.height),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_composites_normal_shop_fixture() {
+        use std::path::Path;
+
+        use crate::{Recognizer, guide};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let recognizer = Recognizer::embedded().expect("embedded recognizer loads");
+        let normal_img = image::open(root.join("tests/fixtures/titles/shop-normal.png"))
+            .expect("shop-normal fixture loads")
+            .to_rgb8();
+        let (nw, nh) = normal_img.dimensions();
+        let nvp = Viewport::new(nw, nh).expect("normal shop viewport valid");
+        let work = recognizer.work_rows(&[], &[], Some(50_000_000));
+        let kinds = recognizer.kinds(&[], &[]);
+        let orbs = kinds.enhancements.iter().find(|e| e.category == "Exp");
+        let normal_marks = guide::for_normal_shop(&work.commissions, orbs);
+        assert_eq!(normal_marks.len(), 2, "normal shop emits 2 plates");
+
+        let normal_bgra = win::render_offscreen_bgra(&nvp, &normal_marks)
+            .expect("offscreen render on shop-normal succeeds");
+        let mut normal_comp = normal_img.clone();
+        blend_premultiplied_bgra(&mut normal_comp, &normal_bgra);
+        assert_ne!(
+            normal_comp, normal_img,
+            "composited shop-normal fixture differs from raw fixture"
+        );
+
+        let (cx0, cy0, cx1, cy1) = proj_top_box(&nvp, (960.0, 106.0, 1118.0, 154.0));
+        let (ca, cpx) = alpha_in_region(&normal_bgra, nw, cx0, cy0, cx1, cy1);
+        assert!(
+            ca > 200 && cpx > 500,
+            "credit plate painted cleanly left of split (max_a={ca}, px={cpx})"
+        );
+        let (ox0, oy0, ox1, oy1) = proj_top_box(&nvp, (1134.0, 106.0, 1320.0, 154.0));
+        let (oa, opx) = alpha_in_region(&normal_bgra, nw, ox0, oy0, ox1, oy1);
+        assert!(
+            oa > 200 && opx > 500,
+            "orb plate painted cleanly left of filter button (max_a={oa}, px={opx})"
+        );
+        let (fx0, fy0, fx1, fy1) = proj_top_box(&nvp, (1346.0, 100.0, 1560.0, 165.0));
+        let (fa, fpx) = alpha_in_region(&normal_bgra, nw, fx0, fy0, fx1, fy1);
+        assert_eq!(
+            (fa, fpx),
+            (0, 0),
+            "filter button region remains completely unobstructed"
+        );
+    }
+
+    #[cfg(windows)]
+    fn verify_month_end_fixture(
+        recognizer: &crate::Recognizer,
+        fixture_rel: &str,
+        expected_shop: &str,
+    ) {
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+        use std::path::Path;
+
+        use crate::{guide, shop::Shelf, strategy::Reserve};
+
+        let img = image::open(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture_rel))
+            .expect("month-end shop fixture loads")
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        let vp = Viewport::new(w, h).expect("month-end shop viewport valid");
+        let seen = recognizer
+            .read_shop(&img)
+            .expect("recognizer reads month-end shop fixture");
+        assert_eq!(seen.shop, expected_shop, "{fixture_rel}: expected shop");
+        assert!(seen.cards.len() >= 3, "{fixture_rel}: >= 3 visible cards");
+
+        let shelves = BTreeMap::from([(
+            seen.shop.to_owned(),
+            Shelf {
+                read_at: "2026-12-06 10:00:00".to_owned(),
+                offers: seen.offers.clone(),
+                held: seen.held.clone(),
+            },
+        )]);
+        let shop_rows = recognizer.shop_rows(&shelves, &HashMap::new());
+        let reserved_cards = [&seen.cards[0], &seen.cards[1]];
+        let reserved: BTreeSet<Reserve> = reserved_cards
+            .iter()
+            .map(|c| Reserve {
+                shop: seen.shop.to_owned(),
+                id: c.id,
+                coin: c.coin.clone(),
+            })
+            .collect();
+        let plan_shops = recognizer.month_end(&shop_rows, &[], |_| None, &reserved);
+        let marks =
+            guide::for_month_end_shop(seen.shop, &plan_shops, &shop_rows, &reserved, &seen.cards);
+        assert_eq!(marks.len(), 3, "{fixture_rel}: 1 list + 2 buy frames");
+        if let Mark::List { items, .. } = &marks[0] {
+            for item in items {
+                assert!(
+                    item.icon.is_some() && !item.label.ends_with("コイン"),
+                    "{fixture_rel}: list row '{}' has resolved icon and item name",
+                    item.label
+                );
+            }
+        }
+
+        let bgra = win::render_offscreen_bgra(&vp, &marks)
+            .expect("offscreen Direct2D render on month-end fixture succeeds");
+        let mut composed = img.clone();
+        blend_premultiplied_bgra(&mut composed, &bgra);
+        assert_ne!(composed, img, "{fixture_rel}: overlay alters pixels");
+
+        let (lx0, ly0, lx1, ly1) = proj_top_box(&vp, (560.0, 188.0, 912.0, 275.0));
+        let (la, lpx) = alpha_in_region(&bgra, w, lx0, ly0, lx1, ly1);
+        assert!(
+            la > 210 && lpx > 5_000,
+            "{fixture_rel}: reservation list painted on left (max_a={la}, px={lpx})"
+        );
+
+        for card in reserved_cards {
+            let (bx0, by0, bx1, by1) = card.buy_area;
+            let (tx0, ty0, tx1, ty1) =
+                proj_top_box(&vp, (bx0 + 20.0, by0 - 6.0, bx1 - 20.0, by0 + 6.0));
+            let (ba, bpx) = alpha_in_region(&bgra, w, tx0, ty0, tx1, ty1);
+            assert!(
+                ba > 200 && bpx > 100,
+                "{fixture_rel}: reserved buy button border painted (max_a={ba}, px={bpx})"
+            );
+            let (ix0, iy0, ix1, iy1) =
+                proj_top_box(&vp, (bx0 + 24.0, by0 + 24.0, bx1 - 24.0, by1 - 24.0));
+            assert_eq!(
+                alpha_in_region(&bgra, w, ix0, iy0, ix1, iy1),
+                (0, 0),
+                "{fixture_rel}: reserved buy button interior remains transparent"
+            );
+        }
+
+        let (ux0, uy0, ux1, uy1) = seen.cards[2].buy_area;
+        let (px0, py0, px1, py1) =
+            proj_top_box(&vp, (ux0 + 10.0, uy0 + 10.0, ux1 - 10.0, uy1 - 10.0));
+        assert_eq!(
+            alpha_in_region(&bgra, w, px0, py0, px1, py1),
+            (0, 0),
+            "{fixture_rel}: unreserved card purchase area stays unpainted"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_composites_month_end_shop_fixtures() {
+        let recognizer = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        verify_month_end_fixture(
+            &recognizer,
+            "tests/fixtures/shops/souryokusen-2-eval.png",
+            "総力戦",
+        );
+        verify_month_end_fixture(
+            &recognizer,
+            "tests/fixtures/shops/shimeitehai.png",
+            "指名手配",
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn benchmark_eight_mark_gpu_direct2d_render_and_present_latency() {
         const ITERATIONS: u32 = 60;

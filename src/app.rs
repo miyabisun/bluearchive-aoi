@@ -18,7 +18,7 @@ use crate::{
     cursor::{Highlight, Palette},
     export,
     ground::{Behind, Ground},
-    guide::Mark,
+    guide::{self, Mark, ShopView},
     keep::{self, Kept, ReadAt, now},
     kinds::Kinds,
     live::{DataCounts, LiveState},
@@ -282,6 +282,7 @@ impl Snapshot {
             Update::Phone(link) => return self.phone = link,
             Update::Cast(cast) => return self.cast = cast,
             Update::Place(place) => return self.place = place,
+            Update::ShopView(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -355,12 +356,13 @@ pub fn restart() -> ! {
     std::process::exit(0);
 }
 
-/// Lightweight watcher state updated frequently (status ticks, place, phone, cast)
-/// without cloning the full `Snapshot` data tables.
+/// Lightweight watcher state updated frequently (status ticks, place, live shop card layout,
+/// phone, cast) without cloning the full `Snapshot` data tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Live {
     pub status: Status,
     pub place: Option<Place>,
+    pub shop_view: Option<ShopView>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -370,6 +372,7 @@ impl Live {
         Self {
             status: snapshot.status.clone(),
             place: snapshot.place,
+            shop_view: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
@@ -457,49 +460,78 @@ impl Core {
             self.live_state.clone(),
             move |status, update| {
                 if let Some(core) = core.upgrade() {
-                    match update {
-                        None => {
-                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
-                            live.status = status.clone();
-                            drop(live);
-                            let _ = core.changed.unbounded_send(());
-                        }
-                        Some(Update::Place(place)) => {
-                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
-                            live.status = status.clone();
-                            live.place = place;
-                            drop(live);
-                            let _ = core.changed.unbounded_send(());
-                        }
-                        Some(Update::Phone(link)) => {
-                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
-                            live.status = status.clone();
-                            live.phone = link;
-                            drop(live);
-                            let _ = core.changed.unbounded_send(());
-                        }
-                        Some(Update::Cast(cast)) => {
-                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
-                            live.status = status.clone();
-                            live.cast = cast;
-                            drop(live);
-                            let _ = core.changed.unbounded_send(());
-                        }
-                        Some(data_update) => {
-                            core.update(|snapshot, core| {
-                                snapshot.apply(
-                                    &core.recognizer,
-                                    &core.places,
-                                    status,
-                                    Some(data_update),
-                                );
-                            });
-                        }
-                    }
+                    core.apply_watch_update(status, update);
                 }
             },
         );
         let _ = self.watcher.set(watcher);
+    }
+
+    /// Applies one watcher status or data notification to `Core` and refreshes the Windows
+    /// transparent overlay immediately.
+    pub fn apply_watch_update(&self, status: &Status, update: Option<Update>) {
+        match update {
+            None => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                if matches!(
+                    status,
+                    Status::NoGame
+                        | Status::NoSource
+                        | Status::Paused
+                        | Status::TooSmall
+                        | Status::Failed { .. }
+                ) {
+                    live.shop_view = None;
+                }
+                drop(live);
+                self.refresh_overlay();
+                let _ = self.changed.unbounded_send(());
+            }
+            Some(Update::Place(place)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.place = place;
+                if live
+                    .shop_view
+                    .as_ref()
+                    .is_some_and(|view| place != Some(Place::Shop(view.shop)))
+                {
+                    live.shop_view = None;
+                }
+                drop(live);
+                self.refresh_overlay();
+                let _ = self.changed.unbounded_send(());
+            }
+            Some(Update::ShopView(view)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.shop_view = Some(view);
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::Phone(link)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.phone = link;
+                drop(live);
+                self.refresh_overlay();
+                let _ = self.changed.unbounded_send(());
+            }
+            Some(Update::Cast(cast)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.cast = cast;
+                drop(live);
+                self.refresh_overlay();
+                let _ = self.changed.unbounded_send(());
+            }
+            Some(data_update) => {
+                self.update(|snapshot, core| {
+                    snapshot.apply(&core.recognizer, &core.places, status, Some(data_update));
+                });
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Arc<Snapshot>> {
@@ -521,10 +553,13 @@ impl Core {
         let counts = counts_from_snapshot(snapshot);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let shop_view = live.shop_view.clone();
             *live = Live::from_snapshot(snapshot);
+            live.shop_view = shop_view;
         }
         drop(guard);
         self.live_state.set_counts(counts);
+        self.refresh_overlay();
         let _ = self.changed.unbounded_send(());
         result
     }
@@ -650,6 +685,7 @@ impl Core {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if paused {
                 live.status = Status::Paused;
+                live.shop_view = None;
             } else if matches!(live.status, Status::Paused) {
                 live.status = if self.live_state.snapshot().window.found {
                     Status::OtherScreen
@@ -658,6 +694,7 @@ impl Core {
                 };
             }
         }
+        self.refresh_overlay();
         let _ = self.changed.unbounded_send(());
         if let Some(watcher) = self.watcher.get() {
             watcher.pause(paused);
@@ -713,7 +750,44 @@ impl Core {
     /// the overlay is supported on this platform (Windows only).
     pub fn set_overlay(&self, enabled: bool) -> bool {
         self.overlay_state.set_enabled(enabled);
+        self.refresh_overlay();
         cfg!(windows)
+    }
+
+    /// Recomputes and publishes Tactical HUD overlay marks for the currently active screen.
+    ///
+    /// Enforces Windows-only gating and clears marks whenever the overlay is disabled, paused,
+    /// receiving from Android/RTMP, or outside an active supported game screen.
+    pub fn refresh_overlay(&self) {
+        let marks = self.compute_overlay_marks();
+        self.overlay_state.set_marks(marks);
+    }
+
+    fn compute_overlay_marks(&self) -> Vec<Mark> {
+        if !cfg!(windows) || !self.overlay_state.enabled() {
+            return Vec::new();
+        }
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if self.live_state.snapshot().paused
+            || matches!(
+                live.status,
+                Status::NoGame
+                    | Status::NoSource
+                    | Status::Paused
+                    | Status::TooSmall
+                    | Status::Failed { .. }
+            )
+            || matches!(live.phone, Link::Streaming { .. })
+            || matches!(live.cast, Cast::Receiving { .. })
+        {
+            return Vec::new();
+        }
+        let snapshot = self.snapshot();
+        guide::for_screen(&snapshot, live.place, live.shop_view.as_ref())
     }
 
     /// Whether the transparent overlay setting is currently enabled.
@@ -961,5 +1035,227 @@ mod tests {
         let off = live.composite_overlay(base.clone(), &live.snapshot());
         assert!(!off.overlay_active, "composition skipped when OFF");
         assert_eq!(off.image, base, "base frame returned unchanged when OFF");
+    }
+
+    fn shop_overlay_test_core(
+        tag: &str,
+        kept: &Kept,
+    ) -> (Core, PathBuf, futures::channel::mpsc::UnboundedReceiver<()>) {
+        let recognizer = Arc::new(Recognizer::embedded().expect("embedded data loads"));
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let dir = std::env::temp_dir().join(format!("aoi-app-{tag}-{}", std::process::id()));
+        let places = Places {
+            state: dir.join("state.json"),
+            latest: dir.join("aoi.yaml"),
+            settings: dir.join("settings.json"),
+            exports: dir.clone(),
+        };
+        let core = Core::new(recognizer, places, kept, None, tx, false);
+        (core, dir, rx)
+    }
+
+    fn load_souryokusen_fixture() -> crate::shop::Seen {
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/shops/souryokusen-2-eval.png");
+        let img = image::open(&fixture)
+            .expect("souryokusen fixture loads")
+            .to_rgb8();
+        let seen = recognizer
+            .read_shop(&img)
+            .expect("recognizer reads souryokusen shop fixture");
+        assert_eq!(seen.shop, "総力戦", "fixture reads as 総力戦");
+        assert!(seen.cards.len() >= 2, "fixture extracts visible cards");
+        for card in &seen.cards {
+            let (x0, y0, x1, y1) = card.buy_area;
+            assert!(
+                x0 >= 930.0 && x1 <= 1840.0 && y0 >= 400.0 && y1 <= 960.0 && x1 > x0 && y1 > y0,
+                "card buy_area lies inside product grid in 1920x1080 space: {:?}",
+                card.buy_area
+            );
+        }
+        seen
+    }
+
+    #[test]
+    fn core_shop_overlay_tracks_scroll_and_reservations() {
+        use crate::{guide::Mark, shop::Shelf, watch::Screen};
+
+        let seen = load_souryokusen_fixture();
+        let kept = Kept {
+            credits: Some(50_000_000),
+            shops: BTreeMap::from([(
+                seen.shop.to_owned(),
+                Shelf {
+                    read_at: "2026-12-06 10:00:00".to_owned(),
+                    offers: seen.offers.clone(),
+                    held: seen.held.clone(),
+                },
+            )]),
+            ..Kept::default()
+        };
+        let (core, dir, _rx) = shop_overlay_test_core("shop-scroll", &kept);
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 60.0,
+            dropped: 0,
+        };
+
+        let view = ShopView {
+            shop: seen.shop,
+            cards: seen.cards.clone(),
+        };
+        core.apply_watch_update(&active_shop, Some(Update::ShopView(view)));
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::Place(Some(Place::Shop("総力戦")))),
+        );
+        assert!(
+            core.overlay_marks().is_empty(),
+            "month-end shop with no reservations produces no overlay marks"
+        );
+
+        let (first, second) = (&seen.cards[0], &seen.cards[1]);
+        let r1 = Reserve {
+            shop: "総力戦".to_owned(),
+            id: first.id,
+            coin: first.coin.clone(),
+        };
+        let r2 = Reserve {
+            shop: "総力戦".to_owned(),
+            id: second.id,
+            coin: second.coin.clone(),
+        };
+        core.set_reserved(r1, true)
+            .expect("first reservation saves");
+        core.set_reserved(r2.clone(), true)
+            .expect("second reservation saves");
+
+        let marks = core.overlay_marks();
+        if cfg!(windows) {
+            assert_eq!(marks.len(), 3, "1 list + 2 purchase button frames");
+            assert!(
+                matches!(&marks[1], Mark::Frame { area, .. } if *area == first.buy_area)
+                    && matches!(&marks[2], Mark::Frame { area, .. } if *area == second.buy_area),
+                "highlight frames track live buy_area rects"
+            );
+        } else {
+            assert!(marks.is_empty(), "non-Windows builds omit overlay marks");
+        }
+
+        let mut scrolled_cards = seen.cards.clone();
+        for c in &mut scrolled_cards {
+            c.buy_area.1 -= 45.0;
+            c.buy_area.3 -= 45.0;
+        }
+        let scrolled_first = scrolled_cards[0].buy_area;
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::ShopView(ShopView {
+                shop: "総力戦",
+                cards: scrolled_cards,
+            })),
+        );
+        if cfg!(windows) {
+            let shifted = core.overlay_marks();
+            assert!(
+                matches!(&shifted[1], Mark::Frame { area, .. } if *area == scrolled_first),
+                "scroll update immediately moves highlight frame to shifted buy_area"
+            );
+        }
+
+        core.set_reserved(r2, false)
+            .expect("second unreservation saves");
+        if cfg!(windows) {
+            assert_eq!(
+                core.overlay_marks().len(),
+                2,
+                "unreserving drops one frame immediately (1 list + 1 frame remaining)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_shop_overlay_clears_on_screen_leave_and_gating() {
+        use crate::{
+            android::Via,
+            guide::{CREDIT_ICON, Mark, NORMAL_SHOP_SCREEN, TOP_ORB_ICON},
+            watch::Screen,
+        };
+
+        let kept = Kept {
+            credits: Some(50_000_000),
+            ..Kept::default()
+        };
+        let (core, dir, _rx) = shop_overlay_test_core("shop-gating", &kept);
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 60.0,
+            dropped: 0,
+        };
+        let expected_on = if cfg!(windows) { 2 } else { 0 };
+
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(NORMAL_SHOP_SCREEN)))),
+        );
+        let normal = core.overlay_marks();
+        assert_eq!(normal.len(), expected_on, "normal shop mark count");
+        if cfg!(windows) {
+            assert!(
+                matches!(&normal[0], Mark::Plate { icon: Some(ic), .. } if ic == CREDIT_ICON)
+                    && matches!(&normal[1], Mark::Plate { icon: Some(ic), .. } if ic == TOP_ORB_ICON),
+                "normal shop plates carry credit and top enhancement orb icons"
+            );
+        }
+
+        core.set_paused(true);
+        assert!(core.overlay_marks().is_empty(), "paused clears marks");
+        core.set_paused(false);
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(NORMAL_SHOP_SCREEN)))),
+        );
+        assert_eq!(core.overlay_marks().len(), expected_on, "resume restores");
+
+        core.set_overlay(false);
+        assert!(core.overlay_marks().is_empty(), "disable clears marks");
+        core.set_overlay(true);
+        assert_eq!(core.overlay_marks().len(), expected_on, "enable restores");
+
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Phone(Link::Streaming {
+                device: "Pixel".to_owned(),
+                via: Via::Usb,
+            })),
+        );
+        assert!(core.overlay_marks().is_empty(), "Android disables overlay");
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Phone(Link::Unpaired)));
+        assert_eq!(core.overlay_marks().len(), expected_on, "PC restores");
+
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Cast(Cast::Receiving {
+                from: "Moblin".to_owned(),
+                sideways: false,
+            })),
+        );
+        assert!(core.overlay_marks().is_empty(), "RTMP disables overlay");
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Cast(Cast::Off)));
+
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::Place(Some(Place::Shop("カケラ(文字)")))),
+        );
+        assert!(
+            core.overlay_marks().is_empty(),
+            "unsupported shop カケラ(文字) clears marks"
+        );
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
+        assert!(core.overlay_marks().is_empty(), "leaving shop clears marks");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

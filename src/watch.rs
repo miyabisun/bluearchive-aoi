@@ -27,6 +27,7 @@ use crate::{
     Frame as Shown, List, Recognizer, Row,
     android::{Link, Phone},
     broadcast::{Cast, Receiver},
+    guide::ShopView,
     keep::{Kept, now},
     ledger::{self, Ledger},
     live::{
@@ -122,6 +123,9 @@ pub enum Update {
     Shops(Vec<ShopRow>),
     /// Where the game is now, or nowhere the window follows.
     Place(Option<Place>),
+    /// Live visible shop card rectangles (1920x1080 logical coordinates) updated at 60 fps while
+    /// scrolling so the Windows game overlay tracks purchase buttons without lag.
+    ShopView(ShopView),
     Phone(Link),
     Cast(Cast),
 }
@@ -966,6 +970,8 @@ struct Read {
     credits_at: Option<Instant>,
     shelves: Shelves,
     place: Steady<Option<Place>>,
+    /// Most recently published live shop card layout (for deduplicating static frames).
+    last_shop_view: Option<ShopView>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
     /// Last reading result kept for zero-readback repeat frames settling `CONFIRM`.
@@ -1009,6 +1015,7 @@ impl Read {
             credits: Credits(Steady::new(kept.credits)),
             credits_at: None,
             place: Steady::new(None),
+            last_shop_view: None,
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
             #[cfg(windows)]
@@ -1157,6 +1164,7 @@ impl Read {
     /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
     fn clear_last_reading(&mut self) {
         self.last_reading = None;
+        self.last_shop_view = None;
         #[cfg(windows)]
         {
             self.fast_path.reset();
@@ -1563,8 +1571,11 @@ impl Read {
         self.last_reading = Some((read.clone(), place));
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
-        if let Some(place) = self.place.observe(place) {
-            board.changed(Update::Place(place));
+        if let Some(next_place) = self.place.observe(place) {
+            if !matches!(next_place, Some(Place::Shop(_))) {
+                self.last_shop_view = None;
+            }
+            board.changed(Update::Place(next_place));
         }
         let (screen, diagnostics) = diagnostics_of(read.as_ref());
         board.live.record_reading(screen, place, diagnostics);
@@ -1594,6 +1605,14 @@ impl Read {
                 }
             }
             Some(Shown::Shop(seen)) => {
+                let shop_view = ShopView {
+                    shop: seen.shop,
+                    cards: seen.cards.clone(),
+                };
+                if self.last_shop_view.as_ref() != Some(&shop_view) {
+                    self.last_shop_view = Some(shop_view.clone());
+                    board.changed(Update::ShopView(shop_view));
+                }
                 let (changed, lists) = self.shop(recognizer, &seen, &now());
                 // The item list and the shops are told below, with the coins.
                 if lists.contains(&List::Equipment) {
@@ -1770,6 +1789,7 @@ mod tests {
             shop,
             offers: Vec::new(),
             held: vec![Some(0), Some(120)],
+            cards: Vec::new(),
         };
         let (mut shelves, mut items) = (Shelves::default(), Tally::default());
         let held = |shelves: &Shelves, items: &Tally| -> Vec<Option<Count>> {
@@ -1886,6 +1906,7 @@ mod tests {
                 price: None,
             }],
             held: vec![None],
+            cards: Vec::new(),
         };
         let mut read = super::Read::seeded(Kept {
             items: [(fragments, Count::Exact(30))].into(),

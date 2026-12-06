@@ -5,7 +5,18 @@
 //! `Mark` values in a 1920x1080 reference coordinate space. `overlay` scales and renders
 //! them onto any 16:9 or 4:3 client area using `Viewport` and `screen::Anchor`.
 
-use crate::screen::{self, Anchor};
+use std::collections::BTreeSet;
+
+use crate::{
+    app::Snapshot,
+    kinds::Enhancement,
+    screen::{self, Anchor},
+    shop::{ShopRow, VisibleCard},
+    strategy::{self, PlanShop, Reserve},
+    view::{self, Tone},
+    watch::Place,
+    work::CommissionRow,
+};
 
 /// Reference canvas width (Full HD 16:9) used for all overlay coordinates.
 pub const REF_WIDTH: f32 = 1920.0;
@@ -340,6 +351,275 @@ impl Viewport {
     }
 }
 
+/// Screen name reported by `title::read` / `shop::told` for the normal items shop.
+pub const NORMAL_SHOP_SCREEN: &str = "ショップ: 通常アイテム";
+
+/// Built-in icon name (`crate::icon`) for credits.
+pub const CREDIT_ICON: &str = "currency_icon_gold";
+
+/// Built-in icon name (`crate::icon`) for the top-tier enhancement orb (最上級強化珠).
+pub const TOP_ORB_ICON: &str = "equipment_icon_exp_3";
+
+/// Normal items shop Tactical HUD plate band in 1920x1080 reference coordinates (`Anchor::Top`).
+///
+/// Measured on `tests/fixtures/titles/shop-normal.png` (2370x1333) and `tests/fixtures/shops/*.png`:
+/// - The "フィルター" button starts at `x ≈ 1346`, vertically centered at `y ≈ 130` (matching
+///   `shop::COINS_ROW = 0.12 * 1080 = 129.6`).
+/// - The shop product grid begins at `x ≈ 936`.
+/// - Anchoring the credit plate `Align::Right` at `x = 1118` and the enhancement orb plate
+///   `Align::Left` at `x = 1134` guarantees a fixed 16 px visual gap between the two slanted
+///   plates for any digit width while keeping both plates cleanly inside `[936, 1340]`.
+const NORMAL_PLATE_Y: f32 = 130.0;
+const NORMAL_PLATE_HEIGHT: f32 = 46.0;
+const NORMAL_CREDIT_RIGHT_X: f32 = 1118.0;
+const NORMAL_ORB_LEFT_X: f32 = 1134.0;
+
+/// Month-end shop vertical reservation list placement in 1920x1080 reference coordinates
+/// (`Anchor::Top`).
+///
+/// Measured on `tests/fixtures/shops/*.png`:
+/// - Left shop navigation menu ends at `x ≈ 345`.
+/// - Shop product grid starts at `x ≈ 936`, `y ≈ 184`.
+/// - Placing a 360 px wide panel at `x = 556, y = 184` spans `x = [556, 916]`, sitting 20 px
+///   left of the product grid and over 210 px clear of the navigation menu.
+const MONTH_END_LIST_AT: (f32, f32) = (556.0, 184.0);
+const MONTH_END_LIST_WIDTH: f32 = 360.0;
+const MONTH_END_LIST_TITLE: &str = "予約リスト";
+/// Maximum visible rows in the month-end reservation list before summarizing overflow so the
+/// panel never runs off the bottom edge of a 1080p client area.
+const MONTH_END_MAX_ROWS: usize = 22;
+
+/// Live frame layout of the currently open shop screen, updated at 60 fps while scrolling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShopView {
+    pub shop: &'static str,
+    pub cards: Vec<VisibleCard>,
+}
+
+/// Builds Tactical HUD overlay marks for the currently active game screen.
+///
+/// Acts as the central screen-guide dispatcher so sibling overlay screens (scrimmages, normal
+/// missions, commissions) plug into their own `Place` arms without touching other screens.
+pub fn for_screen(
+    snapshot: &Snapshot,
+    place: Option<Place>,
+    shop_view: Option<&ShopView>,
+) -> Vec<Mark> {
+    let Some(place) = place else {
+        return Vec::new();
+    };
+    match place {
+        Place::Screen(NORMAL_SHOP_SCREEN) | Place::Shop(_) => for_shop(snapshot, place, shop_view),
+        Place::Screen(_) | Place::Schedule(_) => Vec::new(),
+    }
+}
+
+/// Builds Tactical HUD overlay marks for shop screens:
+/// - `Place::Screen("ショップ: 通常アイテム")`: side-by-side credit and enhancement orb plates.
+/// - `Place::Shop(name)` for month-end shops (`strategy::SHOPS`): left reservation list and
+///   purchase button highlight frames for currently visible purchasable reserved cards.
+pub fn for_shop(snapshot: &Snapshot, place: Place, shop_view: Option<&ShopView>) -> Vec<Mark> {
+    match place {
+        Place::Screen(NORMAL_SHOP_SCREEN) => {
+            let orbs = snapshot
+                .kinds
+                .enhancements
+                .iter()
+                .find(|row| row.category == "Exp");
+            for_normal_shop(&snapshot.work.commissions, orbs)
+        }
+        Place::Shop(shop) => {
+            let visible = shop_view
+                .filter(|view| view.shop == shop)
+                .map_or(&[][..], |view| view.cards.as_slice());
+            for_month_end_shop(
+                shop,
+                &snapshot.month_end,
+                &snapshot.shops,
+                &snapshot.reserved,
+                visible,
+            )
+        }
+        Place::Screen(_) | Place::Schedule(_) => Vec::new(),
+    }
+}
+
+/// Maps `view::normal_item_rows` tone (`fewer_red = true` on the Work tab) to overlay `Role`:
+/// higher stock is green (`Role::Good`), lower stock is red (`Role::Urgent`), tie or unknown is
+/// neutral (`Role::Neutral`).
+const fn normal_shop_role(tone: Option<Tone>) -> Role {
+    match tone {
+        Some(Tone::More) => Role::Good,
+        Some(Tone::Fewer) => Role::Urgent,
+        _ => Role::Neutral,
+    }
+}
+
+/// Builds the two side-by-side Tactical HUD plates for the normal items shop ("通常アイテム"):
+/// credit person-equivalents on the left and top-tier enhancement orb person-equivalents on the
+/// right, sitting to the left of the "フィルター" button.
+pub fn for_normal_shop(commissions: &CommissionRow, orbs: Option<&Enhancement>) -> Vec<Mark> {
+    let rows = view::normal_item_rows(commissions, orbs);
+    let credit_row = rows.first();
+    let orb_row = rows.get(1);
+
+    let credit_text = credit_row.map_or_else(|| "?".to_owned(), |r| r.students.clone());
+    let credit_role = normal_shop_role(credit_row.and_then(|r| r.tone));
+
+    let orb_text = orb_row.map_or_else(|| "?".to_owned(), |r| r.students.clone());
+    let orb_role = normal_shop_role(orb_row.and_then(|r| r.tone));
+    let orb_icon = orbs
+        .and_then(|e| e.tiers.last().and_then(|cell| cell.as_ref()))
+        .map_or(TOP_ORB_ICON, |cell| cell.icon.as_str());
+
+    vec![
+        Mark::icon_plate(
+            (NORMAL_CREDIT_RIGHT_X, NORMAL_PLATE_Y),
+            NORMAL_PLATE_HEIGHT,
+            Align::Right,
+            credit_role,
+            CREDIT_ICON,
+            credit_text,
+        )
+        .with_anchor(Anchor::Top),
+        Mark::icon_plate(
+            (NORMAL_ORB_LEFT_X, NORMAL_PLATE_Y),
+            NORMAL_PLATE_HEIGHT,
+            Align::Left,
+            orb_role,
+            orb_icon,
+            orb_text,
+        )
+        .with_anchor(Anchor::Top),
+    ]
+}
+
+/// Builds Tactical HUD marks for a month-end shop (`strategy::SHOPS`):
+/// - A vertical `Mark::List` to the left of the product grid listing the shop's reserved items
+///   (no list indices or off-screen scroll arrows).
+/// - A prominent `Mark::Frame` (`Role::Urgent`, `Shape::Rounded`) around the clickable purchase
+///   button of every reserved item currently visible on screen with remaining stock (`left > 0`).
+///
+/// Returns an empty vector for unsupported shops (such as `カケラ(文字)`) or when the shop has
+/// no reserved items.
+pub fn for_month_end_shop(
+    shop: &str,
+    plan_shops: &[PlanShop],
+    shop_rows: &[ShopRow],
+    reserved: &BTreeSet<Reserve>,
+    visible_cards: &[VisibleCard],
+) -> Vec<Mark> {
+    if !strategy::SHOPS.contains(&shop) {
+        return Vec::new();
+    }
+    let plan_shop = plan_shops.iter().find(|s| s.name == shop);
+    let raw_shop = shop_rows.iter().find(|s| s.name == shop);
+    let multi_coin =
+        plan_shop.is_some_and(|s| s.coins.len() > 1) || raw_shop.is_some_and(|s| s.coins.len() > 1);
+
+    let mut list_items = Vec::new();
+    let mut listed_keys: BTreeSet<(i64, String)> = BTreeSet::new();
+
+    if let Some(plan) = plan_shop {
+        for card in plan.cards.iter().filter(|c| c.reserved) {
+            let coin_name = plan
+                .coins
+                .get(card.coin)
+                .map_or("", |coin| coin.name.as_str());
+            listed_keys.insert((card.id, coin_name.to_owned()));
+
+            let visible = visible_cards
+                .iter()
+                .find(|v| v.id == card.id && v.coin == coin_name);
+            let left = visible.map_or(card.left, |v| v.left);
+            let prefix = if multi_coin && coin_name.contains("レア") {
+                "レア "
+            } else {
+                ""
+            };
+            let (role, detail) = if left == 0 {
+                (Role::Good, format!("{prefix}済"))
+            } else if visible.is_some() {
+                (Role::Urgent, format!("{prefix}あと{left}回"))
+            } else {
+                (Role::Recommend, format!("{prefix}あと{left}回"))
+            };
+
+            let mut item = ListItem::new(card.name.clone(), role).with_detail(detail);
+            if !card.icon.is_empty() {
+                item = item.with_icon(card.icon.clone());
+            }
+            list_items.push(item);
+        }
+    }
+
+    // Include any reservations stored in `reserved` not listed in `plan_shop.cards`, resolving
+    // their actual item name and icon from `shop_rows` when available.
+    for entry in reserved.iter().filter(|r| r.shop == shop) {
+        if listed_keys.contains(&(entry.id, entry.coin.clone())) {
+            continue;
+        }
+        listed_keys.insert((entry.id, entry.coin.clone()));
+        let visible = visible_cards
+            .iter()
+            .find(|v| v.id == entry.id && v.coin == entry.coin);
+        let good = raw_shop.and_then(|s| s.goods.iter().find(|g| g.id == entry.id));
+        let label = good.map_or_else(|| entry.coin.clone(), |g| g.name.clone());
+        let prefix = if multi_coin && entry.coin.contains("レア") {
+            "レア "
+        } else {
+            ""
+        };
+        let (role, detail) = match visible {
+            Some(v) if v.left == 0 => (Role::Good, Some(format!("{prefix}済"))),
+            Some(v) => (Role::Urgent, Some(format!("{prefix}あと{}回", v.left))),
+            None => (Role::Recommend, None),
+        };
+        let mut item = ListItem::new(label, role);
+        if let Some(g) = good
+            && !g.icon.is_empty()
+        {
+            item = item.with_icon(g.icon.clone());
+        }
+        if let Some(detail) = detail {
+            item = item.with_detail(detail);
+        }
+        list_items.push(item);
+    }
+
+    if list_items.is_empty() {
+        return Vec::new();
+    }
+
+    if list_items.len() > MONTH_END_MAX_ROWS {
+        let omitted = list_items.len() - (MONTH_END_MAX_ROWS - 1);
+        list_items.truncate(MONTH_END_MAX_ROWS - 1);
+        list_items.push(ListItem::new(format!("ほか {omitted} 件"), Role::Neutral));
+    }
+
+    let mut marks = Vec::with_capacity(1 + visible_cards.len());
+    marks.push(
+        Mark::list(
+            MONTH_END_LIST_AT,
+            MONTH_END_LIST_WIDTH,
+            MONTH_END_LIST_TITLE,
+            Role::Recommend,
+            list_items,
+        )
+        .with_anchor(Anchor::Top),
+    );
+
+    for card in visible_cards {
+        if card.left > 0 && listed_keys.contains(&(card.id, card.coin.clone())) {
+            marks.push(
+                Mark::frame(card.buy_area, Shape::Rounded, Role::Urgent).with_anchor(Anchor::Top),
+            );
+        }
+    }
+
+    marks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +746,358 @@ mod tests {
             Some("Area 24 (2件)".to_owned()),
         );
         assert_eq!(arrow.kind_name(), "arrow", "arrow kind name");
+    }
+
+    fn sample_commission(credits_students: Option<f64>) -> CommissionRow {
+        CommissionRow {
+            credits_name: "クレジット回収".to_owned(),
+            reports_name: "拠点防衛".to_owned(),
+            credits: credits_students.map(|n| (n * 10_000_000.0) as u64),
+            credits_each: 10_000_000,
+            credit_students: credits_students,
+            report_tiers: [None, None, None, None],
+            report_exp: 0,
+            report_about: false,
+            exp_each: 1_000_000,
+            report_students: 0.0,
+        }
+    }
+
+    fn sample_orbs(students: f64) -> Enhancement {
+        use crate::work::{HeldCell, Raise};
+        Enhancement {
+            category: "Exp".to_owned(),
+            tiers: [
+                None,
+                None,
+                None,
+                Some(HeldCell {
+                    id: 4,
+                    name: "最上級強化珠".to_owned(),
+                    icon: TOP_ORB_ICON.to_owned(),
+                    held: None,
+                    need: None,
+                }),
+            ],
+            raise: Raise {
+                exp: (students * 100_000.0) as u64,
+                about: false,
+                rate: 1.0,
+                exp_each: 100_000,
+                students,
+            },
+        }
+    }
+
+    #[test]
+    fn normal_shop_emits_two_plates_matching_work_tab_calculation_roles_and_icons() {
+        assert!(
+            crate::icon(CREDIT_ICON).is_some(),
+            "credit icon {CREDIT_ICON} resolves via crate::icon"
+        );
+        assert!(
+            crate::icon(TOP_ORB_ICON).is_some(),
+            "top enhancement orb icon {TOP_ORB_ICON} resolves via crate::icon"
+        );
+
+        let cases = [
+            (
+                "credits lower than orbs",
+                Some(5.94),
+                12.39,
+                Role::Urgent,
+                Role::Good,
+            ),
+            (
+                "orbs lower than credits",
+                Some(18.2),
+                4.7,
+                Role::Good,
+                Role::Urgent,
+            ),
+            ("equal tie", Some(8.0), 8.0, Role::Neutral, Role::Neutral),
+            ("unknown credits", None, 9.5, Role::Neutral, Role::Neutral),
+        ];
+
+        for (label, credit_n, orb_n, want_credit_role, want_orb_role) in cases {
+            let comm = sample_commission(credit_n);
+            let orbs = sample_orbs(orb_n);
+            let expected_rows = view::normal_item_rows(&comm, Some(&orbs));
+            let marks = for_normal_shop(&comm, Some(&orbs));
+            assert_eq!(
+                marks.len(),
+                2,
+                "{label}: normal item shop emits exactly two horizontal plates"
+            );
+
+            let Mark::Plate {
+                at: c_at,
+                height: c_h,
+                align: c_align,
+                role: c_role,
+                icon: c_icon,
+                text: c_text,
+                anchor: c_anchor,
+            } = &marks[0]
+            else {
+                panic!("{label}: first mark must be credit Plate");
+            };
+            let Mark::Plate {
+                at: o_at,
+                height: o_h,
+                align: o_align,
+                role: o_role,
+                icon: o_icon,
+                text: o_text,
+                anchor: o_anchor,
+            } = &marks[1]
+            else {
+                panic!("{label}: second mark must be orb Plate");
+            };
+
+            assert_eq!(
+                c_text, &expected_rows[0].students,
+                "{label}: credit text matches view::normal_item_rows"
+            );
+            assert_eq!(
+                o_text, &expected_rows[1].students,
+                "{label}: orb text matches view::normal_item_rows"
+            );
+            assert_eq!(*c_role, want_credit_role, "{label}: credit role matches");
+            assert_eq!(*o_role, want_orb_role, "{label}: orb role matches");
+            assert_eq!(
+                c_icon.as_deref(),
+                Some(CREDIT_ICON),
+                "{label}: credit plate carries credit icon"
+            );
+            assert_eq!(
+                o_icon.as_deref(),
+                Some(TOP_ORB_ICON),
+                "{label}: orb plate carries top enhancement orb icon"
+            );
+            assert_eq!(
+                *c_align,
+                Align::Right,
+                "{label}: credit plate right-aligned"
+            );
+            assert_eq!(*o_align, Align::Left, "{label}: orb plate left-aligned");
+            assert_eq!(*c_anchor, Anchor::Top, "{label}: credit plate top-anchored");
+            assert_eq!(*o_anchor, Anchor::Top, "{label}: orb plate top-anchored");
+            assert!(
+                approx(c_at.1, o_at.1) && approx(*c_h, *o_h),
+                "{label}: plates share identical horizontal band"
+            );
+            assert!(
+                c_at.0 < o_at.0 && o_at.0 < 1345.0,
+                "{label}: plates sit side-by-side cleanly left of the filter button (credit_x={}, orb_x={})",
+                c_at.0,
+                o_at.0
+            );
+        }
+    }
+
+    fn sample_plan_card(
+        id: i64,
+        name: &str,
+        icon: &str,
+        coin: usize,
+        left: u32,
+        reserved: bool,
+    ) -> crate::strategy::PlanCard {
+        crate::strategy::PlanCard {
+            id,
+            name: name.to_owned(),
+            icon: icon.to_owned(),
+            coin,
+            left,
+            price: Some(100),
+            amount: Some(1),
+            reserved,
+            barred: false,
+            held: None,
+            eleph: false,
+            rarity: None,
+        }
+    }
+
+    fn sample_month_end_plan_shop() -> PlanShop {
+        use crate::strategy::PlanCoin;
+        PlanShop {
+            name: "総力戦".to_owned(),
+            read_at: Some("2026-12-06 10:00:00".to_owned()),
+            coins: vec![
+                PlanCoin {
+                    name: "総力戦コイン".to_owned(),
+                    icon: "item_icon_coin_raid".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+                PlanCoin {
+                    name: "総力戦レアコイン".to_owned(),
+                    icon: "item_icon_coin_raid_rare".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+            ],
+            cards: vec![
+                sample_plan_card(
+                    101,
+                    "最上級戦術教育BD（百鬼夜行）",
+                    "item_icon_material_exskill_hyakkiyako_3",
+                    0,
+                    6,
+                    true,
+                ),
+                sample_plan_card(
+                    101,
+                    "最上級戦術教育BD（百鬼夜行）",
+                    "item_icon_material_exskill_hyakkiyako_3",
+                    1,
+                    2,
+                    true,
+                ),
+                sample_plan_card(202, "秘伝ノート", "item_icon_secrettech", 0, 3, true),
+                sample_plan_card(
+                    303,
+                    "ミドリの神名文字",
+                    "item_icon_secretstone_10016",
+                    0,
+                    0,
+                    true,
+                ),
+                sample_plan_card(
+                    404,
+                    "初級戦術教育BD（百鬼夜行）",
+                    "item_icon_material_exskill_hyakkiyako_0",
+                    0,
+                    40,
+                    false,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn month_end_shop_renders_left_list_and_visible_purchasable_buy_frames_without_indices_or_arrows()
+     {
+        let plan_shop = sample_month_end_plan_shop();
+        let res = |id: i64, coin: &str| Reserve {
+            shop: "総力戦".to_owned(),
+            id,
+            coin: coin.to_owned(),
+        };
+        let reserved = BTreeSet::from([
+            res(101, "総力戦コイン"),
+            res(101, "総力戦レアコイン"),
+            res(202, "総力戦コイン"),
+            res(303, "総力戦コイン"),
+        ]);
+        let vis = |id: i64, coin: &str, left: u32, buy_area: Area| VisibleCard {
+            id,
+            coin: coin.to_owned(),
+            left,
+            buy_area,
+        };
+        let visible = vec![
+            vis(101, "総力戦コイン", 6, (1625.0, 457.0, 1817.0, 547.0)),
+            vis(101, "総力戦レアコイン", 2, (1625.0, 780.0, 1817.0, 870.0)),
+            vis(303, "総力戦コイン", 0, (950.0, 780.0, 1142.0, 870.0)),
+            vis(404, "総力戦コイン", 40, (950.0, 457.0, 1142.0, 547.0)),
+        ];
+
+        let marks = for_month_end_shop("総力戦", &[plan_shop], &[], &reserved, &visible);
+        assert_eq!(
+            marks.len(),
+            3,
+            "expects 1 reservation list + 2 frames for visible purchasable reserved cards"
+        );
+
+        let Mark::List {
+            at,
+            width,
+            title,
+            role,
+            items,
+            anchor,
+        } = &marks[0]
+        else {
+            panic!("first mark must be Mark::List");
+        };
+        assert_eq!(title, MONTH_END_LIST_TITLE, "list title matches");
+        assert_eq!(*role, Role::Recommend, "list panel uses Recommend cyan");
+        assert_eq!(*anchor, Anchor::Top, "list anchored to top");
+        assert!(
+            at.0 > 345.0 && at.0 + width < 936.0,
+            "list sits between left menu (345) and product grid (936): x={}..{}",
+            at.0,
+            at.0 + width
+        );
+        let summary: Vec<(Role, Option<&str>)> = items
+            .iter()
+            .map(|i| (i.role, i.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Role::Urgent, Some("あと6回")),
+                (Role::Urgent, Some("レア あと2回")),
+                (Role::Recommend, Some("あと3回")),
+                (Role::Good, Some("済")),
+            ],
+            "list rows distinguish visible, rare-coin, off-screen, and sold-out reservations"
+        );
+        for item in items {
+            assert!(
+                !item.label.contains("番目") && !item.label.starts_with('#'),
+                "list rows must not include list indices: {}",
+                item.label
+            );
+        }
+
+        let frames: Vec<_> = marks
+            .iter()
+            .filter(|m| matches!(m, Mark::Frame { .. }))
+            .collect();
+        let expected_areas = [
+            (1625.0, 457.0, 1817.0, 547.0),
+            (1625.0, 780.0, 1817.0, 870.0),
+        ];
+        assert_eq!(frames.len(), 2, "only 2 visible purchasable cards framed");
+        for (frame, want) in frames.iter().zip(expected_areas) {
+            assert_eq!(
+                **frame,
+                Mark::frame(want, Shape::Rounded, Role::Urgent).with_anchor(Anchor::Top),
+                "purchase highlight frame uses Rounded/Urgent without index badge"
+            );
+        }
+        assert!(
+            !marks.iter().any(|m| matches!(m, Mark::Arrow { .. })),
+            "month-end shop must NEVER emit scroll arrows"
+        );
+    }
+
+    #[test]
+    fn month_end_shop_returns_empty_for_unsupported_shop_or_no_reservations() {
+        let visible = vec![VisibleCard {
+            id: 101,
+            coin: "神名のカケラ".to_owned(),
+            left: 20,
+            buy_area: (950.0, 457.0, 1142.0, 547.0),
+        }];
+        let reserved = BTreeSet::from([Reserve {
+            shop: "カケラ(文字)".to_owned(),
+            id: 101,
+            coin: "神名のカケラ".to_owned(),
+        }]);
+        assert!(
+            for_month_end_shop("カケラ(文字)", &[], &[], &reserved, &visible).is_empty(),
+            "unsupported shop カケラ(文字) emits no marks"
+        );
+        assert!(
+            for_month_end_shop("総力戦", &[], &[], &BTreeSet::new(), &visible).is_empty(),
+            "month-end shop with zero reservations emits no marks"
+        );
     }
 }
