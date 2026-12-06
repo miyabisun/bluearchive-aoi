@@ -27,6 +27,11 @@ use crate::live::{CaptureBackend, CaptureSource, FrameMeta, LiveState};
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for, and the frame rate measured.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+/// WGC minimum update interval: 28 ms skips odd 60 Hz `VSync` frames (16.67 ms) cleanly while
+/// leaving > 5 ms OS jitter headroom below every second 60 Hz `VSync` (33.33 ms).
+const WGC_MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(28);
+/// Early-arrival OS `VSync` jitter tolerance for phase-locked `CallbackPacer` deadlines.
+const JITTER_TOLERANCE: Duration = Duration::from_millis(4);
 
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -111,11 +116,72 @@ pub(crate) fn client_area(window: isize) -> Option<ClientArea> {
     })
 }
 
+/// Phase-locked, lock-free per-callback frame pacer driven by `Latest`'s shared atomic target
+/// interval and wake generation counter so early WGC frames are dropped before Win32 geometry
+/// queries or GPU texture copies without beat-dropping jittery 60 Hz `VSync` arrivals.
+#[derive(Debug, Default)]
+struct CallbackPacer {
+    /// Phase-locked target deadline for the next accepted frame under `last_interval`.
+    next_due: Option<Instant>,
+    /// Timestamp of the last accepted frame (used to re-anchor when `target_interval_ms` changes).
+    last_committed: Option<Instant>,
+    /// Interval that produced `next_due`.
+    last_interval: Option<Duration>,
+    seen_wake_gen: u64,
+}
+
+impl CallbackPacer {
+    fn is_due(&mut self, now: Instant, target_interval_us: u32, wake_gen: u64) -> bool {
+        if wake_gen != self.seen_wake_gen {
+            self.seen_wake_gen = wake_gen;
+            self.reset();
+        }
+        let interval = Duration::from_micros(u64::from(target_interval_us));
+        let tolerance = JITTER_TOLERANCE.min(interval / 4);
+        let deadline = if self.last_interval == Some(interval) {
+            self.next_due
+        } else {
+            self.last_committed.map(|last| last + interval)
+        };
+        deadline.is_none_or(|due| due.saturating_duration_since(now) <= tolerance)
+    }
+
+    fn commit(&mut self, now: Instant, target_interval_us: u32) {
+        let interval = Duration::from_micros(u64::from(target_interval_us));
+        let tolerance = JITTER_TOLERANCE.min(interval / 4);
+        let next_due = match (self.next_due, self.last_interval) {
+            // Within +/- tolerance OS jitter: advance strictly from `prev_due` so early jitter
+            // never exceeds `1 / interval` and late jitter never ratchets phase forward.
+            (Some(prev_due), Some(prev_interval))
+                if prev_interval == interval && now <= prev_due + tolerance =>
+            {
+                prev_due + interval
+            }
+            // First frame, mode switch, or late arrival after a stall: re-anchor from `now`
+            // so a gap never triggers back-to-back burst accepts.
+            _ => now + interval,
+        };
+        self.next_due = Some(next_due);
+        self.last_committed = Some(now);
+        self.last_interval = Some(interval);
+    }
+
+    fn reset(&mut self) {
+        self.next_due = None;
+        self.last_committed = None;
+        self.last_interval = None;
+    }
+}
+
 struct Capture {
     latest: Arc<Latest>,
     live: LiveState,
     /// The game's window handle.
     window: isize,
+    /// Last observed foreground state of `window` to notify pacing only on transitions.
+    last_in_front: Option<bool>,
+    /// Lock-free WGC callback pacer synced with `Latest::target_interval_ms` and `pace_wake_gen`.
+    pacer: CallbackPacer,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
@@ -128,6 +194,8 @@ impl GraphicsCaptureApiHandler for Capture {
             latest,
             live,
             window,
+            last_in_front: None,
+            pacer: CallbackPacer::default(),
         })
     }
 
@@ -136,8 +204,24 @@ impl GraphicsCaptureApiHandler for Capture {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        // Skip Win32 geometry queries and GPU copies entirely while paused or while a phone/cast
+        // stream owns recognition.
+        if self.latest.window_intake_blocked() {
+            self.last_in_front = None;
+            self.pacer.reset();
+            return Ok(());
+        }
+        let front = in_front(self.window);
+        if self.last_in_front != Some(front) {
+            self.last_in_front = Some(front);
+            self.latest.note_window_front(front);
+        }
         let now = Instant::now();
-        if !self.latest.window_is_due(now) {
+        let target_us = self.latest.target_interval_us();
+        if !self
+            .pacer
+            .is_due(now, target_us, self.latest.pace_wake_gen())
+        {
             return Ok(());
         }
         let (width, height) = (frame.width(), frame.height());
@@ -145,7 +229,7 @@ impl GraphicsCaptureApiHandler for Capture {
             .filter(|a| a.crop.0 + a.crop.2 <= width && a.crop.1 + a.crop.3 <= height);
         let client = area.map_or((0, 0, width, height), |a| a.crop);
         let origin = area.map(|a| a.origin);
-        let front = area.map_or_else(|| in_front(self.window), |a| a.in_front);
+        let front = area.map_or(front, |a| a.in_front);
 
         // Asynchronous GPU-resident path: copy only the client area into the incoming GPU
         // texture slot without dispatching compute shaders or calling `Map(READ)`.
@@ -176,7 +260,7 @@ impl GraphicsCaptureApiHandler for Capture {
         };
         if let Some(Ok(dims)) = gpu_result {
             if let Some(size) = dims {
-                self.latest.commit_window_frame(now);
+                self.pacer.commit(now, target_us);
                 self.live.record_frame(FrameMeta {
                     source: CaptureSource::Window,
                     origin,
@@ -197,7 +281,7 @@ impl GraphicsCaptureApiHandler for Capture {
         let pixels = buffer.as_nopadding_buffer()?;
         let rgb = super::client_rgb(pixels, width, (left, top, w, h));
         if let Some(image) = RgbImage::from_raw(w, h, rgb) {
-            self.latest.commit_window_frame(now);
+            self.pacer.commit(now, target_us);
             self.live.record_frame(FrameMeta {
                 source: CaptureSource::Window,
                 origin,
@@ -272,7 +356,7 @@ fn capture(
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(super::READING),
+        MinimumUpdateIntervalSettings::Custom(WGC_MIN_UPDATE_INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
         (latest, live, window.as_raw_hwnd() as isize),
@@ -383,7 +467,9 @@ pub(super) fn look(board: &Board, latest: &Arc<Latest>, live: &LiveState, frames
 
 #[cfg(test)]
 mod tests {
-    use super::is_game;
+    use std::time::{Duration, Instant};
+
+    use super::{CallbackPacer, JITTER_TOLERANCE, WGC_MIN_UPDATE_INTERVAL, is_game};
 
     #[test]
     fn the_game_is_known_by_its_exe_name() {
@@ -391,5 +477,129 @@ mod tests {
         assert!(is_game(r"C:\Nexon\bluearchive.EXE"));
         assert!(!is_game(r"C:\Tools\BlueArchive.exe.bak"));
         assert!(!is_game(r"C:\Tools\NotBlueArchive.exe"));
+    }
+
+    #[test]
+    fn callback_pacer_applies_dynamic_intervals_and_immediate_wake_generation() {
+        let t0 = Instant::now();
+        let mut pacer = CallbackPacer::default();
+        let active_us = super::super::READING.as_micros() as u32;
+        let resting_us = super::super::RESTING.as_micros() as u32;
+
+        assert!(pacer.is_due(t0, active_us, 0), "initial frame is due");
+        assert!(
+            pacer.is_due(t0 + Duration::from_millis(5), active_us, 0),
+            "uncommitted check stays due"
+        );
+        pacer.commit(t0, active_us);
+        assert!(
+            !pacer.is_due(t0 + Duration::from_millis(29), active_us, 0),
+            "29 ms frame (> 4 ms early) dropped under 33.35 ms active interval"
+        );
+        assert!(
+            pacer.is_due(t0 + Duration::from_millis(31), active_us, 0),
+            "31 ms jittered frame (<= 4 ms early) accepted under 33.35 ms active interval"
+        );
+        pacer.commit(t0 + Duration::from_millis(31), active_us);
+
+        // Dynamic interval widens to 300 ms resting: early frames dropped before Win32/GPU work.
+        assert!(
+            !pacer.is_due(t0 + Duration::from_millis(200), resting_us, 0),
+            "169 ms later is dropped under 300 ms resting interval"
+        );
+        assert!(
+            pacer.is_due(t0 + Duration::from_millis(331), resting_us, 0),
+            "300 ms later is accepted under resting interval"
+        );
+        pacer.commit(t0 + Duration::from_millis(331), resting_us);
+
+        // Wake generation bump wakes immediately even 1 ms after a resting frame.
+        assert!(
+            pacer.is_due(t0 + Duration::from_millis(332), active_us, 1),
+            "bumped wake_gen accepts frame immediately without waiting out resting window"
+        );
+        pacer.commit(t0 + Duration::from_millis(332), active_us);
+
+        // Reset clears deadline state (used on pause/unblock).
+        pacer.reset();
+        assert!(
+            pacer.is_due(t0 + Duration::from_millis(333), active_us, 1),
+            "reset makes next frame due immediately"
+        );
+    }
+
+    #[test]
+    fn callback_pacer_holds_near_30fps_on_jittery_30hz_and_caps_1000hz_under_30fps() {
+        assert!(
+            WGC_MIN_UPDATE_INTERVAL > Duration::from_millis(20)
+                && WGC_MIN_UPDATE_INTERVAL <= Duration::from_millis(28),
+            "WGC_MIN_UPDATE_INTERVAL skips odd 60 Hz VSyncs while leaving > 5 ms jitter headroom"
+        );
+        assert!(
+            JITTER_TOLERANCE <= Duration::from_millis(4),
+            "early-jitter tolerance stays within 4 ms"
+        );
+
+        let active_us = super::super::READING.as_micros() as u32;
+        let t0 = Instant::now();
+
+        // 1. 3 seconds of jittery 30 Hz arrivals (every 2nd 60 Hz VSync = 33.33 ms +/- 2 ms).
+        let jitter_pattern: [i64; 6] = [-2, 2, -1, 1, -2, 2];
+        let mut jitter_pacer = CallbackPacer::default();
+        let mut jitter_frames = Vec::new();
+        for i in 0u64..90 {
+            let nominal_ms = (i as f64 * (1000.0 / 30.0)).round() as i64;
+            let jitter = if i == 0 {
+                0
+            } else {
+                jitter_pattern[(i as usize) % jitter_pattern.len()]
+            };
+            let ts = t0 + Duration::from_millis((nominal_ms + jitter).max(0) as u64);
+            if jitter_pacer.is_due(ts, active_us, 0) {
+                jitter_pacer.commit(ts, active_us);
+                jitter_frames.push(ts);
+            }
+        }
+        let jitter_fps = (jitter_frames.len() - 1) as f64 / 3.0;
+        assert!(
+            (27.0..=30.0).contains(&jitter_fps),
+            "jittery 30 Hz arrivals must hold ~28-29 fps without beat-dropping to 15-20 fps (got {jitter_fps:.2} fps)"
+        );
+
+        // 2. 3 seconds of 1000 Hz arrivals (1 ms apart) must cap strictly <= 30 fps long-run.
+        let mut fast_pacer = CallbackPacer::default();
+        let mut fast_frames = Vec::new();
+        for ms in 0u64..=3000 {
+            let ts = t0 + Duration::from_millis(ms);
+            if fast_pacer.is_due(ts, active_us, 0) {
+                fast_pacer.commit(ts, active_us);
+                fast_frames.push(ms);
+            }
+        }
+        let fast_fps = (fast_frames.len() - 1) as f64 / 3.0;
+        assert!(
+            (28.5..=30.0).contains(&fast_fps),
+            "1000 Hz stream must cap strictly <= 30 fps long-run (got {fast_fps:.2} fps)"
+        );
+
+        // 3. A 50 ms stall mid-stream on 1000 Hz must re-anchor cleanly with no double-accept burst.
+        let mut pacer_stall = CallbackPacer::default();
+        let mut accepted_stall = Vec::new();
+        for ms in (0u64..=100).chain(150u64..=300) {
+            let ts = t0 + Duration::from_millis(ms);
+            if pacer_stall.is_due(ts, active_us, 0) {
+                pacer_stall.commit(ts, active_us);
+                accepted_stall.push(ms);
+            }
+        }
+        let min_gap = accepted_stall
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .min()
+            .unwrap_or(0);
+        assert!(
+            min_gap >= 29,
+            "stall recovery must never double-accept frames back-to-back (min_gap={min_gap} ms)"
+        );
     }
 }

@@ -25,10 +25,10 @@ use crate::{
     live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
 };
 
-/// Active polling cadence (60 fps) while tracking the live Windows game window.
-pub const ACTIVE_POLL: Duration = Duration::from_millis(16);
+/// Active polling cadence (<= 30 fps) while tracking the live Windows game window.
+pub const ACTIVE_POLL: Duration = Duration::from_millis(33);
 
-/// Relaxed polling cadence while idle (paused, disabled, non-Windows source, or no game window).
+/// Relaxed polling cadence while idle (paused, disabled, no marks, non-Windows source, or no game window).
 pub const IDLE_POLL: Duration = Duration::from_millis(200);
 
 /// Continuous hidden duration after which temporary hides release GPU buffers and icon caches.
@@ -176,6 +176,29 @@ impl BufferLifecycle {
     /// Whether GPU buffers are currently expected to be released.
     pub fn is_released(&self) -> bool {
         self.buffers_released
+    }
+}
+
+/// Selects the overlay host loop wait interval for the current lifecycle action and inputs.
+///
+/// Uses `ACTIVE_POLL` (<= 30 fps) while tracking an active overlay or waiting for a hidden
+/// overlay with live marks to return to the foreground, and drops to `IDLE_POLL` when no marks
+/// are active (since `OverlayState::set_marks` wakes the host thread immediately via condvar).
+pub fn host_poll_delay(action: BufferAction, input: &VisibilityInput) -> Duration {
+    match action {
+        BufferAction::Show(_) | BufferAction::HideOnly => ACTIVE_POLL,
+        BufferAction::HideAndRelease => {
+            if !matches!(input.window, WindowPresence::Absent)
+                && input.source == Some(CaptureSource::Window)
+                && input.enabled
+                && !input.paused
+                && input.mark_count > 0
+            {
+                ACTIVE_POLL
+            } else {
+                IDLE_POLL
+            }
+        }
     }
 }
 
@@ -527,8 +550,8 @@ mod win {
     };
 
     use super::{
-        ACTIVE_POLL, BufferAction, BufferLifecycle, IDLE_POLL, OverlayPlacement, OverlayState,
-        TargetPlatform, VisibilityInput, WindowPresence,
+        BufferAction, BufferLifecycle, OverlayPlacement, OverlayState, TargetPlatform,
+        VisibilityInput, WindowPresence, host_poll_delay,
     };
     use crate::{
         guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
@@ -2035,7 +2058,7 @@ mod win {
     }
 
     /// Queries the live physical-pixel client rectangle and foreground state of the Windows
-    /// game window, updating `VisibilityInput` at 60 fps.
+    /// game window, updating `VisibilityInput` at up to 30 fps.
     fn sample_visibility(state: &OverlayState, live: &LiveState) -> VisibilityInput {
         let obs = live.snapshot();
         let enabled = state.enabled();
@@ -2082,7 +2105,7 @@ mod win {
         }
     }
 
-    /// Dedicated Windows overlay host loop: tracks the game window at 60 fps (`ACTIVE_POLL`),
+    /// Dedicated Windows overlay host loop: tracks the game window at <= 30 fps (`ACTIVE_POLL`),
     /// keeps GPU buffers warm across brief `hide()` transitions, and tears down all GPU buffers
     /// on pause/disable/window-close/idle timeout (`release_buffers()`).
     pub(crate) fn run_host_loop(state: &OverlayState, live: &LiveState, stop: &AtomicBool) {
@@ -2105,7 +2128,7 @@ mod win {
             let input = sample_visibility(state, live);
             let action = lifecycle.step(&input, now);
 
-            let poll_delay = match action {
+            match action {
                 BufferAction::Show(placement) => {
                     let marks = state.marks_arc();
                     let current_gen = state.generation();
@@ -2158,13 +2181,11 @@ mod win {
                             }
                         }
                     }
-                    ACTIVE_POLL
                 }
                 BufferAction::HideOnly => {
                     if let Some(win) = window.as_mut() {
                         win.hide();
                     }
-                    ACTIVE_POLL
                 }
                 BufferAction::HideAndRelease => {
                     if let Some(win) = window.as_mut() {
@@ -2174,17 +2195,9 @@ mod win {
                         pipeline = None;
                         last_rendered_gen = 0;
                     }
-                    if !matches!(input.window, WindowPresence::Absent)
-                        && input.source == Some(CaptureSource::Window)
-                        && input.enabled
-                        && !input.paused
-                    {
-                        ACTIVE_POLL
-                    } else {
-                        IDLE_POLL
-                    }
                 }
-            };
+            }
+            let poll_delay = host_poll_delay(action, &input);
 
             state.wait_for_change(&mut last_seq, poll_delay);
         }
@@ -2388,6 +2401,54 @@ mod tests {
             evaluate_visibility(&tiny),
             None,
             "hidden for degenerate tiny window"
+        );
+    }
+
+    #[test]
+    fn host_poll_delay_caps_active_to_30fps_and_idles_when_unmarked() {
+        assert!(
+            ACTIVE_POLL >= Duration::from_millis(33),
+            "ACTIVE_POLL must stay at or below 30 fps (got {ACTIVE_POLL:?})"
+        );
+        assert!(
+            IDLE_POLL > ACTIVE_POLL,
+            "IDLE_POLL must be slower than ACTIVE_POLL"
+        );
+
+        let active = valid_input();
+        assert_eq!(
+            host_poll_delay(BufferAction::Show(SAMPLE_RECT), &active),
+            ACTIVE_POLL,
+            "visible overlay tracks game window at ACTIVE_POLL"
+        );
+        assert_eq!(
+            host_poll_delay(BufferAction::HideOnly, &active),
+            ACTIVE_POLL,
+            "warm hidden overlay keeps ACTIVE_POLL"
+        );
+
+        let mut background_with_marks = active;
+        background_with_marks.window = WindowPresence::Background;
+        assert_eq!(
+            host_poll_delay(BufferAction::HideAndRelease, &background_with_marks),
+            ACTIVE_POLL,
+            "released overlay with live marks polls at ACTIVE_POLL for Alt-Tab return"
+        );
+
+        let mut other_screen = active;
+        other_screen.mark_count = 0;
+        assert_eq!(
+            host_poll_delay(BufferAction::HideAndRelease, &other_screen),
+            IDLE_POLL,
+            "OtherScreen with no marks drops to IDLE_POLL because set_marks wakes via condvar"
+        );
+
+        let mut paused = active;
+        paused.paused = true;
+        assert_eq!(
+            host_poll_delay(BufferAction::HideAndRelease, &paused),
+            IDLE_POLL,
+            "paused state uses IDLE_POLL"
         );
     }
 

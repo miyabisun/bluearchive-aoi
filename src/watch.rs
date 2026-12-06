@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -126,8 +126,8 @@ pub enum Update {
     Shops(Vec<ShopRow>),
     /// Where the game is now, or nowhere the window follows.
     Place(Option<Place>),
-    /// Live visible shop card rectangles (1920x1080 logical coordinates) updated at 60 fps while
-    /// scrolling so the Windows game overlay tracks purchase buttons without lag.
+    /// Live visible shop card rectangles (1920x1080 logical coordinates) updated at up to 30 fps
+    /// while scrolling so the Windows game overlay tracks purchase buttons cleanly.
     ShopView(ShopView),
     /// Observed 学園交流会 (Scrimmage) screen and ticket counter for the Windows overlay.
     Scrimmage(Option<ScrimmageSeen>),
@@ -234,17 +234,23 @@ impl Board {
     }
 }
 
-/// Capture cadence guard while active on target/overlay screens: 12 ms so 60 Hz `VSync`
-/// frames (16.67 ms ± OS jitter) never beat-drop to 30 fps, while 120+ Hz displays cap near 60 fps.
-pub(crate) const READING: Duration = Duration::from_millis(12);
-/// Capture cadence while resting on non-target screens or paused: 20 fps (50 ms).
-/// Unchanged frames on Windows skip on the GPU in < 0.2 ms on the reader thread.
-pub(crate) const RESTING: Duration = Duration::from_millis(50);
-/// Consecutive non-active frames required before throttling capture from 60 fps to `RESTING`.
-const REST_AFTER_FRAMES: u32 = 30;
+/// Active capture cadence cap while on target/overlay screens with motion: 33.35 ms
+/// (~29.985 fps, strictly < 30 fps long-run throughput while holding ~29-30 fps on jittery
+/// 60 Hz `VSync` streams).
+pub(crate) const READING: Duration = Duration::from_micros(33_350);
+/// Throttled capture cadence while a target/overlay screen stays pixel-identical (~5.5 fps).
+pub(crate) const STATIC_TARGET: Duration = Duration::from_millis(180);
+/// Resting capture cadence on non-target screens (`OtherScreen`) or background window (~3.3 fps).
+pub(crate) const RESTING: Duration = Duration::from_millis(300);
+/// Consecutive unchanged target frames before dropping from `READING` to `STATIC_TARGET`
+/// (~0.5 s at 30 fps, well after `CONFIRM` settles).
+const STATIC_AFTER_FRAMES: u32 = 15;
+/// Consecutive non-active frames required before throttling from `READING` to `RESTING`
+/// (~0.5 s at 30 fps).
+const REST_AFTER_FRAMES: u32 = 15;
 
 /// Whether `place` is a screen Aoi follows (work tab / Windows overlay), which stays at
-/// 60 fps active cadence instead of throttling to `RESTING`.
+/// active cadence instead of throttling to `RESTING`.
 fn is_active_place(place: Option<Place>) -> bool {
     match place {
         Some(Place::Shop(_) | Place::Screen(_) | Place::Schedule(_)) => true,
@@ -252,41 +258,138 @@ fn is_active_place(place: Option<Place>) -> bool {
     }
 }
 
-/// Hysteresis controller for switching capture cadence between active (60 fps) and `RESTING`
-/// (20 fps): transient misses on target or overlay screens keep 60 fps, while sustained
-/// non-active screens throttle down, and any active frame wakes immediately.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct RestHysteresis {
-    inactive_streak: u32,
-    resting: bool,
+/// Adaptive capture cadence tier chosen by `AdaptivePace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaceMode {
+    /// Active target or overlay screen with recent motion (<= 30 fps).
+    Active,
+    /// Target or overlay screen that has remained pixel-identical beyond hysteresis.
+    StaticTarget,
+    /// Non-target screen (`OtherScreen`) or background game window (`!in_front`).
+    Resting,
 }
 
-impl RestHysteresis {
-    /// Updates hysteresis with whether the current frame is active (reading or overlay-target)
-    /// and returns whether capture should now be resting.
-    fn observe(&mut self, active: bool) -> bool {
+impl PaceMode {
+    /// Target interval between accepted capture frames for this mode.
+    pub(crate) const fn interval(self) -> Duration {
+        match self {
+            Self::Active => READING,
+            Self::StaticTarget => STATIC_TARGET,
+            Self::Resting => RESTING,
+        }
+    }
+
+    /// Target interval in microseconds for lock-free sharing with WGC callbacks.
+    pub(crate) const fn interval_us(self) -> u32 {
+        self.interval().as_micros() as u32
+    }
+}
+
+/// Pure hysteresis state machine selecting capture cadence across active motion (<= 30 fps),
+/// sustained static target screens (~5.5 fps), non-target `OtherScreen` (~3.3 fps), and
+/// background game windows (`!in_front`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdaptivePace {
+    mode: PaceMode,
+    inactive_streak: u32,
+    static_streak: u32,
+    in_front: bool,
+}
+
+impl Default for AdaptivePace {
+    fn default() -> Self {
+        Self {
+            mode: PaceMode::Active,
+            inactive_streak: 0,
+            static_streak: 0,
+            in_front: true,
+        }
+    }
+}
+
+impl AdaptivePace {
+    /// Current cadence tier.
+    pub(crate) const fn mode(&self) -> PaceMode {
+        self.mode
+    }
+
+    /// Current target interval between accepted capture frames.
+    pub(crate) const fn interval(&self) -> Duration {
+        self.mode.interval()
+    }
+
+    /// Updates hysteresis with whether the processed frame was on a target/overlay screen
+    /// (`active`) and whether pixels changed (`frame_changed`), returning the resulting mode.
+    pub(crate) fn observe(&mut self, active: bool, frame_changed: bool) -> PaceMode {
+        if !self.in_front {
+            if active {
+                self.inactive_streak = 0;
+            } else {
+                self.static_streak = 0;
+                self.inactive_streak = self.inactive_streak.saturating_add(1);
+            }
+            self.mode = PaceMode::Resting;
+            return self.mode;
+        }
         if active {
             self.inactive_streak = 0;
-            self.resting = false;
+            if frame_changed {
+                self.static_streak = 0;
+                self.mode = PaceMode::Active;
+            } else {
+                self.static_streak = self.static_streak.saturating_add(1);
+                self.mode = if self.static_streak >= STATIC_AFTER_FRAMES {
+                    PaceMode::StaticTarget
+                } else {
+                    PaceMode::Active
+                };
+            }
         } else {
+            self.static_streak = 0;
             self.inactive_streak = self.inactive_streak.saturating_add(1);
             if self.inactive_streak >= REST_AFTER_FRAMES {
-                self.resting = true;
+                self.mode = PaceMode::Resting;
+            } else if self.mode == PaceMode::StaticTarget {
+                // Leaving a static target screen wakes to active cadence while transition settles.
+                self.mode = PaceMode::Active;
             }
         }
-        self.resting
+        self.mode
+    }
+
+    /// Updates whether the PC game window is in the foreground. Dropping to background enters
+    /// `Resting` immediately; returning to foreground wakes to `Active` immediately (`woke = true`).
+    pub(crate) fn set_in_front(&mut self, in_front: bool) -> (PaceMode, bool) {
+        if self.in_front == in_front {
+            return (self.mode, false);
+        }
+        self.in_front = in_front;
+        if in_front {
+            self.inactive_streak = 0;
+            self.static_streak = 0;
+            self.mode = PaceMode::Active;
+            (self.mode, true)
+        } else {
+            self.mode = PaceMode::Resting;
+            (self.mode, false)
+        }
     }
 
     /// Forces resting immediately (for example, while paused).
-    fn force_rest(&mut self) {
+    pub(crate) fn force_rest(&mut self) -> PaceMode {
         self.inactive_streak = REST_AFTER_FRAMES;
-        self.resting = true;
+        self.static_streak = 0;
+        self.mode = PaceMode::Resting;
+        self.mode
     }
 
-    /// Wakes immediately back to active 60 fps cadence (for example, on resume).
-    fn wake(&mut self) {
+    /// Wakes immediately back to active <= 30 fps cadence (for example, on resume).
+    pub(crate) fn wake(&mut self) -> PaceMode {
         self.inactive_streak = 0;
-        self.resting = false;
+        self.static_streak = 0;
+        self.in_front = true;
+        self.mode = PaceMode::Active;
+        self.mode
     }
 }
 
@@ -296,14 +399,14 @@ impl RestHysteresis {
 struct Pace {
     /// When the last accepted frame was taken.
     last: Option<Instant>,
-    /// Hysteresis controlling active (60 fps) vs resting (20 fps) cadence.
-    rest: RestHysteresis,
+    /// Adaptive hysteresis controlling active (<= 30 fps), static target, and resting cadence.
+    adaptive: AdaptivePace,
 }
 
 impl Pace {
     /// Whether a frame arriving at `now` is due without mutating `last`.
     fn is_due(&self, now: Instant) -> bool {
-        let apart = if self.rest.resting { RESTING } else { READING };
+        let apart = self.adaptive.interval();
         self.last
             .is_none_or(|last| now.duration_since(last) >= apart)
     }
@@ -322,17 +425,33 @@ impl Pace {
         true
     }
 
-    fn note_activity(&mut self, active: bool) -> bool {
-        self.rest.observe(active)
+    /// Records a processed frame's activity/change state and returns `(mode, woke)` where
+    /// `woke` is true whenever pacing stepped back up to `Active`.
+    fn note_frame(&mut self, active: bool, frame_changed: bool) -> (PaceMode, bool) {
+        let prev = self.adaptive.mode();
+        let next = self.adaptive.observe(active, frame_changed);
+        let woke = prev != PaceMode::Active && next == PaceMode::Active;
+        if woke {
+            self.last = None;
+        }
+        (next, woke)
     }
 
-    fn force_rest(&mut self) {
-        self.rest.force_rest();
+    fn set_in_front(&mut self, in_front: bool) -> (PaceMode, bool) {
+        let (mode, woke) = self.adaptive.set_in_front(in_front);
+        if woke {
+            self.last = None;
+        }
+        (mode, woke)
     }
 
-    fn wake(&mut self) {
+    fn force_rest(&mut self) -> PaceMode {
+        self.adaptive.force_rest()
+    }
+
+    fn wake(&mut self) -> PaceMode {
         self.last = None;
-        self.rest.wake();
+        self.adaptive.wake()
     }
 }
 
@@ -443,7 +562,6 @@ struct Slot {
 }
 
 /// The newest frame, replaced by every new one until the reader takes it.
-#[derive(Default)]
 struct Latest {
     frame: Mutex<Slot>,
     ready: Condvar,
@@ -460,13 +578,64 @@ struct Latest {
     /// then the game's window is left out, one game read at a time.
     phone: AtomicBool,
     cast: AtomicBool,
+    /// Dynamic target interval in microseconds shared lock-free with the WGC callback.
+    target_interval_us: AtomicU32,
+    /// Monotonic counter bumped whenever pacing wakes back up to `Active`, so the WGC
+    /// callback resets its local throttle timer immediately.
+    pace_wake_gen: AtomicU64,
     pace: Mutex<Pace>,
+}
+
+impl Default for Latest {
+    fn default() -> Self {
+        Self {
+            frame: Mutex::default(),
+            ready: Condvar::new(),
+            last_cpu: Mutex::default(),
+            #[cfg(windows)]
+            gpu: Arc::default(),
+            dropped: AtomicU32::new(0),
+            paused: Arc::new(AtomicBool::new(false)),
+            phone: AtomicBool::new(false),
+            cast: AtomicBool::new(false),
+            target_interval_us: AtomicU32::new(PaceMode::Active.interval_us()),
+            pace_wake_gen: AtomicU64::new(0),
+            pace: Mutex::default(),
+        }
+    }
 }
 
 impl Latest {
     /// Whether reading is currently paused.
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast check for whether WGC callbacks must skip `client_area` and GPU copies
+    /// (paused or superseded by an active phone/cast stream).
+    #[cfg(windows)]
+    pub(crate) fn window_intake_blocked(&self) -> bool {
+        self.is_paused() || self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed)
+    }
+
+    /// Current dynamic capture interval in microseconds for lock-free WGC callback pacing.
+    #[cfg(windows)]
+    pub(crate) fn target_interval_us(&self) -> u32 {
+        self.target_interval_us.load(Ordering::Acquire)
+    }
+
+    /// Monotonic wake generation bumped on resume, foreground recovery, or target-screen wake.
+    #[cfg(windows)]
+    pub(crate) fn pace_wake_gen(&self) -> u64 {
+        self.pace_wake_gen.load(Ordering::Acquire)
+    }
+
+    fn sync_pace_atomics(&self, mode: PaceMode, woke: bool) {
+        self.target_interval_us
+            .store(mode.interval_us(), Ordering::Release);
+        if woke {
+            self.pace_wake_gen.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Pauses or resumes reading, ensuring resume forces a fresh GPU readback even on a
@@ -487,9 +656,11 @@ impl Latest {
         drop(slot);
         let mut pace = self.pace.lock().unwrap_or_else(PoisonError::into_inner);
         if paused {
-            pace.force_rest();
+            let mode = pace.force_rest();
+            self.sync_pace_atomics(mode, false);
         } else {
-            pace.wake();
+            let mode = pace.wake();
+            self.sync_pace_atomics(mode, true);
         }
     }
 
@@ -507,43 +678,35 @@ impl Latest {
             .due(Instant::now())
     }
 
-    /// Non-destructive check for whether a window frame arriving at `now` is due:
-    /// false while paused or while a phone/cast screen comes in, without burning `pace.last`.
+    /// Updates pacing with whether the PC game window is currently in the foreground.
     #[cfg(windows)]
-    fn window_is_due(&self, now: Instant) -> bool {
-        !self.is_paused()
-            && !self.phone.load(Ordering::Relaxed)
-            && !self.cast.load(Ordering::Relaxed)
-            && self
-                .pace
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_due(now)
-    }
-
-    /// Commits `now` as the timestamp of the last accepted window frame.
-    #[cfg(windows)]
-    fn commit_window_frame(&self, now: Instant) {
-        self.pace
+    pub(crate) fn note_window_front(&self, in_front: bool) {
+        let (mode, woke) = self
+            .pace
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .commit(now);
+            .set_in_front(in_front);
+        self.sync_pace_atomics(mode, woke);
     }
 
-    /// Updates resting hysteresis with whether the frame just processed was active.
-    fn note_activity(&self, active: bool) {
-        self.pace
+    /// Updates adaptive pacing with whether the frame just processed was active and changed.
+    fn note_frame(&self, active: bool, frame_changed: bool) {
+        let (mode, woke) = self
+            .pace
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .note_activity(active);
+            .note_frame(active, frame_changed);
+        self.sync_pace_atomics(mode, woke);
     }
 
     /// Forces `RESTING` cadence immediately (used while paused).
     fn force_rest(&self) {
-        self.pace
+        let mode = self
+            .pace
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .force_rest();
+        self.sync_pace_atomics(mode, false);
     }
 
     /// Puts a CPU frame of the game's window, unless paused or a phone's screen comes in.
@@ -876,10 +1039,10 @@ pub fn start_observing(
                     latest.force_rest();
                     continue;
                 }
-                let active = match item {
+                let activity = match item {
                     WorkItem::Cpu(shot) => {
                         let (reads, place) = read.frame(&recognizer, &board, &frames, &shot);
-                        Some(reads || is_active_place(place) || read.has_overlay())
+                        Some((reads || is_active_place(place) || read.has_overlay(), true))
                     }
                     #[cfg(windows)]
                     WorkItem::GpuIncoming => {
@@ -887,8 +1050,8 @@ pub fn start_observing(
                     }
                 };
                 let _ = resync;
-                if let Some(active) = active {
-                    latest.note_activity(active);
+                if let Some((active, frame_changed)) = activity {
+                    latest.note_frame(active, frame_changed);
                 }
             }
         });
@@ -943,7 +1106,7 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>, live: &LiveState) -> Recei
 
 /// Consecutive non-target frames before shrinking full-frame readback buffers back to strip size.
 #[cfg(windows)]
-const IDLE_SHRINK_FRAMES: u32 = 20;
+const IDLE_SHRINK_FRAMES: u32 = 5;
 
 /// Metadata returned alongside the top-bar probe strip from a locked GPU fetch.
 #[cfg(windows)]
@@ -1237,7 +1400,7 @@ impl Read {
     }
 
     /// Whether an overlay-only screen (Scrimmage, Special Commission, or 任務) is currently
-    /// tracked, keeping 60 fps capture cadence active even when `place` is `None` (e.g. 任務
+    /// tracked, keeping active capture cadence (<= 30 fps) even when `place` is `None` (e.g. 任務
     /// without an active campaign).
     fn has_overlay(&self) -> bool {
         self.scrimmage.is_some() || self.commission.is_some() || self.mission.is_some()
@@ -1323,16 +1486,12 @@ impl Read {
                 let strip_h = ((0.09 * norm_u).ceil() as u32).clamp(64, norm_h);
                 let src_strip_h = ((strip_h as f32 * height as f32 / norm_h as f32).ceil() as u32)
                     .clamp(1, height);
-                let ok = pipe
-                    .read_roi_into(
-                        (0, 0, width, src_strip_h),
-                        (norm_w, strip_h),
-                        mode,
-                        strip_buf,
-                    )
-                    .is_ok();
-                if ok {
-                    let has_shop = pipe.has_shop_menu().unwrap_or(false);
+                if let Ok(has_shop) = pipe.probe_top_strip_and_shop(
+                    (0, 0, width, src_strip_h),
+                    (norm_w, strip_h),
+                    mode,
+                    strip_buf,
+                ) {
                     GpuFetch::ProbeTopStrip(GpuProbe {
                         width,
                         height,
@@ -1353,7 +1512,8 @@ impl Read {
     /// Consumes a newly copied incoming GPU texture on the reader thread, runs the `< 0.2 ms`
     /// GPU diff against the last-inspected texture, and reads back either the full normalized
     /// frame directly (single-sync consecutive-target fast path) or the small top-bar probe.
-    /// Returns `Some(active)` to update resting hysteresis, or `None` if no valid GPU frame exists.
+    /// Returns `Some((active, frame_changed))` to update adaptive pacing, or `None` if no valid
+    /// GPU frame exists.
     #[cfg(windows)]
     fn gpu_incoming(
         &mut self,
@@ -1362,7 +1522,7 @@ impl Read {
         frames: &AtomicU32,
         gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
         resync: bool,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         if resync {
             self.gpu_sync.mark_resync();
             self.fast_path.reset();
@@ -1384,7 +1544,7 @@ impl Read {
                 if !active && !self.last_needed_full_frame {
                     self.note_idle_gpu_frame(gpu_slot);
                 }
-                Some(active)
+                Some((active, false))
             }
             GpuFetch::StillRepeat => {
                 self.frame_buf = frame_buf;
@@ -1395,7 +1555,7 @@ impl Read {
                 if !active && !self.last_needed_full_frame {
                     self.note_idle_gpu_frame(gpu_slot);
                 }
-                Some(active)
+                Some((active, false))
             }
             GpuFetch::TooSmall => {
                 self.frame_buf = frame_buf;
@@ -1413,7 +1573,7 @@ impl Read {
                     },
                 );
                 board.update(|seen| seen.sight = Sight::TooSmall);
-                Some(false)
+                Some((false, false))
             }
             GpuFetch::DirectFull {
                 norm_w,
@@ -1436,7 +1596,7 @@ impl Read {
                 } else {
                     self.note_idle_gpu_frame(gpu_slot);
                 }
-                Some(active)
+                Some((active, frame_changed))
             }
             GpuFetch::ProbeTopStrip(probe) => {
                 self.frame_buf = frame_buf;
@@ -1444,7 +1604,9 @@ impl Read {
                     board.live.record_changed_frame();
                 }
                 let top_strip = RgbImage::from_raw(probe.norm_w, probe.strip_h, strip_buf)?;
-                Some(self.gpu_process_probe(recognizer, board, frames, gpu_slot, top_strip, probe))
+                let active =
+                    self.gpu_process_probe(recognizer, board, frames, gpu_slot, top_strip, probe);
+                Some((active, probe.frame_changed))
             }
         }
     }
@@ -2229,61 +2391,89 @@ mod tests {
         }
     }
 
-    /// Frames come every 10 ms: while active, the 12 ms guard accepts every 20 ms (~60 fps);
-    /// while resting, one every 50 ms (20 fps).
+    /// Frames come every 10 ms: while active, the 33.35 ms cap accepts every 40 ms (25 fps <= 30 fps);
+    /// while on a static target screen, every 180 ms (~5.5 fps); while resting, every 300 ms (~3.3 fps).
     #[test]
-    fn frames_are_taken_slower_while_nothing_reads() {
+    fn frames_are_taken_slower_while_static_or_resting() {
         let start = std::time::Instant::now();
-        let taken = |resting: bool| -> Vec<u64> {
-            let mut pace = super::Pace::default();
-            if resting {
-                pace.force_rest();
-            }
-            (0..20)
-                .map(|n| n * 10)
-                .filter(|&ms| pace.due(start + std::time::Duration::from_millis(ms)))
-                .collect()
-        };
+        let mut active = super::Pace::default();
+        let active_taken: Vec<u64> = (0..20)
+            .map(|n| n * 10)
+            .filter(|&ms| active.due(start + std::time::Duration::from_millis(ms)))
+            .collect();
         assert_eq!(
-            taken(false),
-            [0, 20, 40, 60, 80, 100, 120, 140, 160, 180],
-            "60 fps cadence while reading"
+            active_taken,
+            [0, 40, 80, 120, 160],
+            "<= 30 fps cadence while actively reading"
         );
+
+        let mut static_target = super::Pace::default();
+        for _ in 0..super::STATIC_AFTER_FRAMES {
+            static_target.note_frame(true, false);
+        }
+        let static_taken: Vec<u64> = (0..60)
+            .map(|n| n * 10)
+            .filter(|&ms| static_target.due(start + std::time::Duration::from_millis(ms)))
+            .collect();
         assert_eq!(
-            taken(true),
-            [0, 50, 100, 150],
-            "resting cadence while nothing reads"
+            static_taken,
+            [0, 180, 360, 540],
+            "static target screen drops to STATIC_TARGET cadence"
+        );
+
+        let mut resting = super::Pace::default();
+        resting.force_rest();
+        let resting_taken: Vec<u64> = (0..100)
+            .map(|n| n * 10)
+            .filter(|&ms| resting.due(start + std::time::Duration::from_millis(ms)))
+            .collect();
+        assert_eq!(
+            resting_taken,
+            [0, 300, 600, 900],
+            "resting cadence drops to RESTING while nothing reads"
         );
     }
 
     /// `Pace::is_due` is non-destructive so a skipped/contended frame never burns a pace window,
-    /// and the 12 ms active interval avoids 30 fps beat drops under 60 Hz `VSync` jitter.
+    /// and the 33.35 ms active interval caps both 60 Hz and 120 Hz streams strictly to <= 30 fps.
     #[test]
-    fn pace_separates_due_check_from_commit_and_avoids_60hz_vsync_beat_drops() {
+    fn pace_separates_due_check_from_commit_and_caps_streams_to_30fps() {
         use std::time::{Duration, Instant};
 
         let start = Instant::now();
         let mut pace = super::Pace::default();
 
         // Repeated non-destructive checks without commit must stay due.
-        assert!(pace.is_due(start));
-        assert!(pace.is_due(start + Duration::from_millis(1)));
-        assert!(pace.is_due(start + Duration::from_millis(5)));
+        assert!(pace.is_due(start), "initial check is due");
+        assert!(
+            pace.is_due(start + Duration::from_millis(1)),
+            "uncommitted check remains due at +1 ms"
+        );
+        assert!(
+            pace.is_due(start + Duration::from_millis(5)),
+            "uncommitted check remains due at +5 ms"
+        );
 
-        // Commit at 5 ms -> 11 ms later (16 ms) is not due, 12 ms later (17 ms) is due.
+        // Commit at 5 ms -> 33 ms later (38 ms) is not due, 34 ms later (39 ms) is due.
         pace.commit(start + Duration::from_millis(5));
-        assert!(!pace.is_due(start + Duration::from_millis(16)));
-        assert!(pace.is_due(start + Duration::from_millis(17)));
+        assert!(
+            !pace.is_due(start + Duration::from_millis(38)),
+            "33 ms after commit is gated"
+        );
+        assert!(
+            pace.is_due(start + Duration::from_millis(39)),
+            "34 ms after commit is due"
+        );
 
-        // Jittered 60 Hz VSync frames (15-17 ms apart) must all be accepted without beat-drops.
-        let mut vsync = super::Pace::default();
-        let jittered_60hz = [0u64, 15, 31, 48, 63, 80, 95, 112];
-        let accepted: Vec<u64> = jittered_60hz
+        // 60 Hz VSync frames (~16.67 ms apart) cap strictly <= 30 fps.
+        let mut hz60 = super::Pace::default();
+        let frames_60hz = [0u64, 17, 34, 50, 68, 84, 102];
+        let accepted_60: Vec<u64> = frames_60hz
             .into_iter()
             .filter(|&ms| {
                 let t = start + Duration::from_millis(ms);
-                if vsync.is_due(t) {
-                    vsync.commit(t);
+                if hz60.is_due(t) {
+                    hz60.commit(t);
                     true
                 } else {
                     false
@@ -2291,26 +2481,34 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            accepted, jittered_60hz,
-            "every jittered 60 Hz VSync frame is accepted"
+            accepted_60,
+            [0, 34, 68, 102],
+            "60 Hz stream caps strictly <= 30 fps"
         );
 
-        // 120 Hz frames (8.33 ms apart) cap cleanly to ~60 fps.
+        // 120 Hz frames (~8.33 ms apart) cap strictly <= 30 fps.
         let mut hz120 = super::Pace::default();
-        let frames_120hz = [0u64, 8, 17, 25, 33, 42, 50];
-        let capped: Vec<u64> = frames_120hz
+        let frames_120hz = [0u64, 8, 17, 25, 34, 42, 50, 58, 68];
+        let accepted_120: Vec<u64> = frames_120hz
             .into_iter()
             .filter(|&ms| hz120.due(start + Duration::from_millis(ms)))
             .collect();
-        assert_eq!(capped, [0, 17, 33, 50], "120 Hz stream caps to 60 fps");
+        assert_eq!(
+            accepted_120,
+            [0, 34, 68],
+            "120 Hz stream caps strictly <= 30 fps"
+        );
     }
 
-    /// `RestHysteresis` and `is_active_place` keep 60 fps across transient misses and overlay
-    /// target screens, throttle to `RESTING` only after `REST_AFTER_FRAMES` consecutive non-active
-    /// frames, and wake immediately on any active frame.
+    /// `AdaptivePace` and `is_active_place` keep <= 30 fps across active target/overlay screens,
+    /// throttle sustained static target screens to `StaticTarget`, throttle `OtherScreen` and
+    /// background windows (`!in_front`) to `Resting`, and wake immediately on change, target
+    /// recognition, or foreground recovery.
     #[test]
-    fn rest_hysteresis_keeps_active_across_transient_misses_and_overlay_places() {
-        use super::{Place, REST_AFTER_FRAMES, RestHysteresis, is_active_place};
+    fn adaptive_pace_handles_motion_static_target_other_screen_and_background_hysteresis() {
+        use super::{
+            AdaptivePace, PaceMode, Place, REST_AFTER_FRAMES, STATIC_AFTER_FRAMES, is_active_place,
+        };
 
         for active_place in [
             Some(Place::Shop("総力戦")),
@@ -2325,7 +2523,7 @@ mod tests {
         ] {
             assert!(
                 is_active_place(active_place),
-                "{active_place:?} must stay active for 60 fps overlays"
+                "{active_place:?} must count as an active target/overlay place"
             );
         }
         assert!(
@@ -2333,37 +2531,121 @@ mod tests {
             "unknown non-target screens are inactive"
         );
 
-        let mut h = RestHysteresis::default();
-        // Transient misses mid-scroll never throttle and reset on the next active frame.
-        for _ in 0..5 {
-            assert!(!h.observe(false), "transient miss stays active");
-        }
-        assert!(!h.observe(true), "active frame clears streak");
+        let mut p = AdaptivePace::default();
+        assert_eq!(p.mode(), PaceMode::Active, "starts in Active mode");
 
-        // Exactly REST_AFTER_FRAMES - 1 inactive frames stay active; the threshold frame rests.
-        for i in 1..REST_AFTER_FRAMES {
-            assert!(
-                !h.observe(false),
-                "inactive frame #{i} below threshold stays active"
+        // 1. Sustained static target screen enters StaticTarget at STATIC_AFTER_FRAMES and wakes
+        //    immediately on the first pixel change.
+        for i in 1..STATIC_AFTER_FRAMES {
+            assert_eq!(
+                p.observe(true, false),
+                PaceMode::Active,
+                "static target frame #{i} below threshold stays Active so CONFIRM settles fast"
             );
         }
-        assert!(
-            h.observe(false),
-            "frame #{REST_AFTER_FRAMES} enters RESTING"
+        assert_eq!(
+            p.observe(true, false),
+            PaceMode::StaticTarget,
+            "frame #{STATIC_AFTER_FRAMES} enters StaticTarget"
         );
-        assert!(h.observe(false), "subsequent inactive frames stay RESTING");
-
-        // A single target or overlay frame wakes back to 60 fps immediately.
-        assert!(!h.observe(true), "overlay/target frame wakes immediately");
-        assert!(
-            !h.observe(false),
-            "streak was reset so one miss after wake stays active"
+        assert_eq!(
+            p.observe(true, false),
+            PaceMode::StaticTarget,
+            "subsequent static target frames stay StaticTarget"
+        );
+        assert_eq!(
+            p.observe(true, true),
+            PaceMode::Active,
+            "single changed frame on target screen wakes immediately to Active"
         );
 
-        h.force_rest();
-        assert!(h.resting, "force_rest immediately rests");
-        h.wake();
-        assert!(!h.resting, "wake immediately resumes active cadence");
+        // 2. Leaving a StaticTarget screen wakes to Active during transition hysteresis before
+        //    settling into Resting if the new screen is non-target.
+        for _ in 0..STATIC_AFTER_FRAMES {
+            p.observe(true, false);
+        }
+        assert_eq!(p.mode(), PaceMode::StaticTarget, "re-entered StaticTarget");
+        assert_eq!(
+            p.observe(false, true),
+            PaceMode::Active,
+            "leaving StaticTarget wakes to Active during transition"
+        );
+
+        // 3. Transient misses mid-scroll stay Active and reset on the next active frame.
+        for _ in 0..3 {
+            assert_eq!(
+                p.observe(false, true),
+                PaceMode::Active,
+                "transient miss stays Active"
+            );
+        }
+        assert_eq!(
+            p.observe(true, true),
+            PaceMode::Active,
+            "active frame clears inactive streak"
+        );
+
+        // 4. Sustained OtherScreen enters Resting at REST_AFTER_FRAMES and wakes immediately on
+        //    any target/overlay frame.
+        for i in 1..REST_AFTER_FRAMES {
+            assert_eq!(
+                p.observe(false, true),
+                PaceMode::Active,
+                "inactive frame #{i} below threshold stays Active"
+            );
+        }
+        assert_eq!(
+            p.observe(false, true),
+            PaceMode::Resting,
+            "frame #{REST_AFTER_FRAMES} enters Resting"
+        );
+        assert_eq!(
+            p.observe(false, true),
+            PaceMode::Resting,
+            "subsequent OtherScreen frames stay Resting"
+        );
+        assert_eq!(
+            p.observe(true, true),
+            PaceMode::Active,
+            "recognizing a target screen wakes immediately from Resting"
+        );
+    }
+
+    #[test]
+    fn adaptive_pace_throttles_background_window_and_wakes_on_foreground() {
+        use super::{AdaptivePace, PaceMode};
+
+        let mut p = AdaptivePace::default();
+        assert_eq!(
+            p.set_in_front(false),
+            (PaceMode::Resting, false),
+            "background window immediately enters Resting"
+        );
+        assert_eq!(
+            p.observe(true, true),
+            PaceMode::Resting,
+            "active frames while in background remain Resting"
+        );
+        assert_eq!(
+            p.set_in_front(true),
+            (PaceMode::Active, true),
+            "returning to foreground immediately wakes to Active"
+        );
+        assert_eq!(
+            p.set_in_front(true),
+            (PaceMode::Active, false),
+            "redundant foreground notification does not re-trigger wake"
+        );
+        assert_eq!(
+            p.force_rest(),
+            PaceMode::Resting,
+            "force_rest rests immediately"
+        );
+        assert_eq!(
+            p.wake(),
+            PaceMode::Active,
+            "wake resumes Active immediately"
+        );
     }
 
     /// `TargetFastPath` uses single-sync `DirectFull` only on consecutive target frames and
@@ -2512,28 +2794,35 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn latest_gpu_handoff_tracks_drops_pause_and_resync() {
-        use std::{
-            sync::atomic::Ordering,
-            time::{Duration, Instant},
-        };
+        use std::sync::atomic::Ordering;
 
         use super::{Latest, WorkItem};
 
         let latest = Latest::default();
-        let t0 = Instant::now();
-        assert!(latest.window_is_due(t0), "initially due");
-        assert!(
-            latest.window_is_due(t0 + Duration::from_millis(1)),
-            "window_is_due does not commit pace"
+        assert_eq!(
+            latest.target_interval_us(),
+            super::PaceMode::Active.interval_us(),
+            "Latest starts with active <= 30 fps interval"
         );
-        latest.commit_window_frame(t0);
-        assert!(
-            !latest.window_is_due(t0 + Duration::from_millis(5)),
-            "committed pace gates next 5 ms"
+        assert!(!latest.window_intake_blocked(), "unpaused intake is open");
+
+        // Background transition drops atomic interval to RESTING; foreground recovery wakes.
+        let wake_before = latest.pace_wake_gen();
+        latest.note_window_front(false);
+        assert_eq!(
+            latest.target_interval_us(),
+            super::PaceMode::Resting.interval_us(),
+            "background window updates shared atomic interval to RESTING"
+        );
+        latest.note_window_front(true);
+        assert_eq!(
+            latest.target_interval_us(),
+            super::PaceMode::Active.interval_us(),
+            "foreground recovery restores active interval"
         );
         assert!(
-            latest.window_is_due(t0 + Duration::from_millis(12)),
-            "12 ms later is due"
+            latest.pace_wake_gen() > wake_before,
+            "foreground recovery bumps pace_wake_gen for immediate WGC capture"
         );
 
         assert!(latest.notify_gpu_incoming(), "first incoming frame queued");
@@ -2548,11 +2837,17 @@ mod tests {
         );
         assert!(matches!(latest.take(), (WorkItem::GpuIncoming, false)));
 
-        // Pause drops intake and gates window_is_due; resume wakes immediately and flags resync.
+        // Pause drops intake lock-free; resume wakes immediately and flags resync.
+        let wake_pre_pause = latest.pace_wake_gen();
         latest.set_paused(true);
         assert!(
-            !latest.window_is_due(t0 + Duration::from_secs(1)),
-            "window_is_due is false while paused"
+            latest.window_intake_blocked(),
+            "paused blocks WGC callback before Win32/GPU work"
+        );
+        assert_eq!(
+            latest.target_interval_us(),
+            super::PaceMode::Resting.interval_us(),
+            "paused sets atomic interval to RESTING"
         );
         assert!(
             !latest.notify_gpu_incoming(),
@@ -2560,8 +2855,17 @@ mod tests {
         );
         latest.set_paused(false);
         assert!(
-            latest.window_is_due(t0 + Duration::from_millis(1)),
-            "resume wakes pace immediately"
+            !latest.window_intake_blocked(),
+            "resume unblocks WGC intake"
+        );
+        assert_eq!(
+            latest.target_interval_us(),
+            super::PaceMode::Active.interval_us(),
+            "resume restores active interval"
+        );
+        assert!(
+            latest.pace_wake_gen() > wake_pre_pause,
+            "resume bumps pace_wake_gen"
         );
         assert!(
             latest.notify_gpu_incoming(),
@@ -2633,30 +2937,34 @@ mod tests {
         assert_eq!(read.fast_path.strategy(), GpuReadStrategy::ProbeTopStrip);
         assert_eq!(
             step(&mut read, &tex_items, items_img.dimensions(), false),
-            Some(true)
+            Some((true, true)),
+            "first target frame is active and changed"
         );
         assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
         assert_eq!(live.snapshot().window.changed_frame_count, 1);
 
-        // Identical frames settle CONFIRM repeats, then skip while staying active.
+        // Identical frames settle CONFIRM repeats, then skip while reporting active + unchanged.
         for _ in 0..CONFIRM {
             assert_eq!(
                 step(&mut read, &tex_items, items_img.dimensions(), false),
-                Some(true)
+                Some((true, false)),
+                "repeat frame settles CONFIRM as active and unchanged"
             );
         }
         assert_eq!(live.snapshot().window.changed_frame_count, 1);
         let frames_settled = frames.load(Ordering::Relaxed);
         assert_eq!(
             step(&mut read, &tex_items, items_img.dimensions(), false),
-            Some(true)
+            Some((true, false)),
+            "settled static frame skips as active and unchanged"
         );
         assert_eq!(frames.load(Ordering::Relaxed), frames_settled);
 
         // Consecutive changed target frame uses DirectFull fast path and stays DirectFull.
         assert_eq!(
             step(&mut read, &tex_items_2, items_changed.dimensions(), false),
-            Some(true)
+            Some((true, true)),
+            "changed target frame reports active and changed"
         );
         assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
         assert_eq!(live.snapshot().window.changed_frame_count, 2);
@@ -2665,7 +2973,8 @@ mod tests {
         let before_resync = frames.load(Ordering::Relaxed);
         assert_eq!(
             step(&mut read, &tex_items_2, items_changed.dimensions(), true),
-            Some(true)
+            Some((true, false)),
+            "resync reload on identical texture reports active with frame_changed = false"
         );
         assert_eq!(frames.load(Ordering::Relaxed), before_resync + 1);
         assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
@@ -2673,7 +2982,8 @@ mod tests {
         // Switching to Home screen from DirectFull immediately drops back to ProbeTopStrip.
         assert_eq!(
             step(&mut read, &tex_home, home_img.dimensions(), false),
-            Some(false)
+            Some((false, true)),
+            "transition to Home screen reports inactive and changed"
         );
         assert_eq!(read.fast_path.strategy(), GpuReadStrategy::ProbeTopStrip);
     }
