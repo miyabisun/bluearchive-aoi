@@ -11,11 +11,12 @@ use crate::{
     app::Snapshot,
     kinds::Enhancement,
     screen::{self, Anchor},
+    scrimmage::{ScrimmageScreen, ScrimmageSeen},
     shop::{ShopRow, VisibleCard},
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
     watch::Place,
-    work::CommissionRow,
+    work::{CommissionRow, SchoolRow},
 };
 
 /// Reference canvas width (Full HD 16:9) used for all overlay coordinates.
@@ -404,7 +405,11 @@ pub fn for_screen(
     snapshot: &Snapshot,
     place: Option<Place>,
     shop_view: Option<&ShopView>,
+    scrimmage: Option<&ScrimmageSeen>,
 ) -> Vec<Mark> {
+    if let Some(seen) = scrimmage {
+        return for_scrimmage(seen, &snapshot.work.schools);
+    }
     let Some(place) = place else {
         return Vec::new();
     };
@@ -618,6 +623,68 @@ pub fn for_month_end_shop(
     }
 
     marks
+}
+
+/// Horizontal offset from an Academy Select card's left edge to the center of its school
+/// illustration (`card.0 .. card.0 + 440` in 1920x1080), clear of the school name on the right.
+const SCRIMMAGE_PLATE_OFFSET_X: f32 = 215.0;
+/// Reference height of the `n人分` Tactical HUD plate on each Academy Select school card.
+const SCRIMMAGE_PLATE_HEIGHT: f32 = 46.0;
+
+/// Generates Tactical HUD overlay marks for a 学園交流会 (Scrimmage) screen.
+///
+/// - On Academy Select, draws one `n人分` plate (`Mark::Plate`) over each of the 3 school
+///   illustrations (トリニティ, ゲヘナ, ミレニアム) matching the Work tab's number formatting
+///   (`view::school_cells`) and priority colour coding (`Role::Urgent` for `SchoolRow::first`,
+///   `Role::Neutral` for the others). When remaining tickets are confirmed greater than 0,
+///   also surrounds the top recommended school card (`SchoolRow::first`) with an urgent red
+///   `Mark::Frame`.
+/// - On Stage List, surrounds the highest-difficulty stage (Stage D)'s `入場` button with an
+///   urgent red slanted `Mark::Frame` only when remaining tickets are confirmed greater than 0.
+pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
+    let has_tickets = seen.tickets.is_some_and(|n| n > 0);
+    match &seen.screen {
+        ScrimmageScreen::AcademySelect { cards } => {
+            let mut marks = Vec::with_capacity(4);
+            for (card, school) in cards.iter().zip(schools.iter()) {
+                let cells = view::school_cells(school);
+                let role = if school.first {
+                    Role::Urgent
+                } else {
+                    Role::Neutral
+                };
+                if school.first && has_tickets {
+                    marks.push(
+                        Mark::frame(*card, Shape::Rounded, Role::Urgent)
+                            .with_anchor(Anchor::Middle),
+                    );
+                }
+                let plate_x = card.0 + SCRIMMAGE_PLATE_OFFSET_X;
+                let plate_y = f32::midpoint(card.1, card.3);
+                marks.push(
+                    Mark::plate(
+                        (plate_x, plate_y),
+                        SCRIMMAGE_PLATE_HEIGHT,
+                        Align::Center,
+                        role,
+                        cells.students,
+                    )
+                    .with_anchor(Anchor::Middle),
+                );
+            }
+            marks
+        }
+        ScrimmageScreen::StageList { enter_button } => {
+            if has_tickets {
+                vec![
+                    Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
+                        .with_anchor(Anchor::Middle),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1099,5 +1166,123 @@ mod tests {
             for_month_end_shop("総力戦", &[], &[], &BTreeSet::new(), &visible).is_empty(),
             "month-end shop with zero reservations emits no marks"
         );
+    }
+
+    #[test]
+    fn for_scrimmage_academy_select_formats_like_work_tab_and_gates_urgent_frame() {
+        let schools = vec![
+            SchoolRow {
+                exp: 10_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 1.5,
+                share: 0.34,
+                first: true,
+            },
+            SchoolRow {
+                exp: 20_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 3.99,
+                share: 0.33,
+                first: false,
+            },
+            SchoolRow {
+                exp: 40_000,
+                about: true,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 6.0,
+                share: 0.33,
+                first: false,
+            },
+        ];
+        let cards = crate::scrimmage::ACADEMY_CARDS;
+
+        // Tickets > 0: 3 plates + 1 urgent frame on SchoolRow::first (Trinity).
+        let with_tickets = for_scrimmage(
+            &ScrimmageSeen {
+                screen: ScrimmageScreen::AcademySelect { cards },
+                tickets: Some(3),
+            },
+            &schools,
+        );
+        assert_eq!(with_tickets.len(), 4);
+        assert!(matches!(
+            with_tickets[0],
+            Mark::Frame {
+                area,
+                shape: Shape::Rounded,
+                role: Role::Urgent,
+                anchor: Anchor::Middle,
+                ..
+            } if area == cards[0]
+        ));
+        let plate_texts: Vec<(&str, Role)> = with_tickets
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Plate { text, role, .. } => Some((text.as_str(), *role)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            plate_texts,
+            vec![
+                ("1.5人分", Role::Urgent),
+                ("3.9人分", Role::Neutral),
+                ("6.0人分", Role::Neutral),
+            ],
+            "n人分 plates truncate to tenths and highlight SchoolRow::first"
+        );
+
+        // Tickets == 0 or unread: 3 plates only, NO urgent frame.
+        for tickets in [Some(0), None] {
+            let marks = for_scrimmage(
+                &ScrimmageSeen {
+                    screen: ScrimmageScreen::AcademySelect { cards },
+                    tickets,
+                },
+                &schools,
+            );
+            assert_eq!(marks.len(), 3, "tickets={tickets:?} emits 3 plates only");
+            assert!(
+                marks.iter().all(|m| matches!(m, Mark::Plate { .. })),
+                "tickets={tickets:?} must not emit urgent red frame"
+            );
+        }
+    }
+
+    #[test]
+    fn for_scrimmage_stage_list_highlights_stage_d_only_with_tickets() {
+        let enter_button = (1612.0, 712.0, 1772.0, 830.0);
+        let with_tickets = for_scrimmage(
+            &ScrimmageSeen {
+                screen: ScrimmageScreen::StageList { enter_button },
+                tickets: Some(6),
+            },
+            &[],
+        );
+        assert_eq!(
+            with_tickets,
+            vec![
+                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
+            ]
+        );
+        for tickets in [Some(0), None] {
+            let marks = for_scrimmage(
+                &ScrimmageSeen {
+                    screen: ScrimmageScreen::StageList { enter_button },
+                    tickets,
+                },
+                &[],
+            );
+            assert_eq!(
+                marks,
+                Vec::new(),
+                "StageList with tickets={tickets:?} must emit no marks"
+            );
+        }
     }
 }

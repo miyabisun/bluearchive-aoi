@@ -35,6 +35,7 @@ pub mod quantity;
 pub mod runtime;
 pub mod schedule;
 pub mod screen;
+pub mod scrimmage;
 pub mod settings;
 pub mod shop;
 pub mod strategy;
@@ -1192,6 +1193,23 @@ impl Recognizer {
     /// The screen whose title the top left writes (see `title`).
     pub fn read_title(&self, image: &RgbImage) -> Option<&'static str> {
         title::read(image, &self.texts(image).glyphs)
+    }
+
+    /// Reads the 学園交流会 (Scrimmage) sub-screen and remaining ticket count from a
+    /// normalized frame; returns `None` on any non-scrimmage screen.
+    pub fn read_scrimmage(&self, image: &RgbImage) -> Option<scrimmage::ScrimmageSeen> {
+        let texts = self.texts(image);
+        scrimmage::read(image, &texts.glyphs, texts.fonts())
+    }
+
+    /// Reads the 学園交流会 (Scrimmage) sub-screen and ticket count when the top-left title
+    /// has already been matched as `"学園交流会"`.
+    pub(crate) fn read_scrimmage_after_title(
+        &self,
+        image: &RgbImage,
+    ) -> Option<scrimmage::ScrimmageSeen> {
+        let texts = self.texts(image);
+        scrimmage::read_after_title(image, texts.fonts())
     }
 
     /// The schedule's location the chosen screen names (see `schedule::named`).

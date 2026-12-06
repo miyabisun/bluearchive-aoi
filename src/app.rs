@@ -24,6 +24,7 @@ use crate::{
     live::{DataCounts, LiveState},
     overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
+    scrimmage::ScrimmageSeen,
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
     student::Training,
@@ -282,7 +283,7 @@ impl Snapshot {
             Update::Phone(link) => return self.phone = link,
             Update::Cast(cast) => return self.cast = cast,
             Update::Place(place) => return self.place = place,
-            Update::ShopView(_) => return,
+            Update::ShopView(_) | Update::Scrimmage(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -363,6 +364,7 @@ pub struct Live {
     pub status: Status,
     pub place: Option<Place>,
     pub shop_view: Option<ShopView>,
+    pub scrimmage: Option<ScrimmageSeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -373,6 +375,7 @@ impl Live {
             status: snapshot.status.clone(),
             place: snapshot.place,
             shop_view: None,
+            scrimmage: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
@@ -483,6 +486,7 @@ impl Core {
                         | Status::Failed { .. }
                 ) {
                     live.shop_view = None;
+                    live.scrimmage = None;
                 }
                 drop(live);
                 self.refresh_overlay();
@@ -499,6 +503,9 @@ impl Core {
                 {
                     live.shop_view = None;
                 }
+                if place != Some(Place::Screen(crate::scrimmage::TITLE)) {
+                    live.scrimmage = None;
+                }
                 drop(live);
                 self.refresh_overlay();
                 let _ = self.changed.unbounded_send(());
@@ -507,6 +514,13 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.shop_view = Some(view);
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::Scrimmage(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.scrimmage = seen;
                 drop(live);
                 self.refresh_overlay();
             }
@@ -554,8 +568,10 @@ impl Core {
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             let shop_view = live.shop_view.clone();
+            let scrimmage = live.scrimmage.clone();
             *live = Live::from_snapshot(snapshot);
             live.shop_view = shop_view;
+            live.scrimmage = scrimmage;
         }
         drop(guard);
         self.live_state.set_counts(counts);
@@ -787,7 +803,12 @@ impl Core {
             return Vec::new();
         }
         let snapshot = self.snapshot();
-        guide::for_screen(&snapshot, live.place, live.shop_view.as_ref())
+        guide::for_screen(
+            &snapshot,
+            live.place,
+            live.shop_view.as_ref(),
+            live.scrimmage.as_ref(),
+        )
     }
 
     /// Whether the transparent overlay setting is currently enabled.
@@ -798,6 +819,17 @@ impl Core {
     /// Replaces the currently displayed Tactical HUD overlay marks.
     pub fn set_overlay_marks(&self, marks: Vec<Mark>) {
         self.overlay_state.set_marks(marks);
+    }
+
+    /// Updates the currently observed 学園交流会 (Scrimmage) screen and refreshes the overlay.
+    pub fn set_scrimmage_seen(&self, seen: Option<ScrimmageSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.scrimmage == seen {
+            return;
+        }
+        live.scrimmage = seen;
+        drop(live);
+        self.refresh_overlay();
     }
 
     /// Returns a copy of the currently registered Tactical HUD overlay marks.
@@ -1256,6 +1288,58 @@ mod tests {
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
         assert!(core.overlay_marks().is_empty(), "leaving shop clears marks");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_scrimmage_overlay_updates_on_screen_and_snapshot_changes() {
+        use crate::scrimmage::{ACADEMY_CARDS, ScrimmageScreen};
+
+        let (core, dir, _rx) = shop_overlay_test_core("scrimmage", &Kept::default());
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Enter Academy Select with 6 tickets -> 3 plates + 1 urgent frame on SchoolRow::first.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Scrimmage(Some(ScrimmageSeen {
+                screen: ScrimmageScreen::AcademySelect {
+                    cards: ACADEMY_CARDS,
+                },
+                tickets: Some(6),
+            }))),
+        );
+        let initial_marks = core.overlay_marks();
+        let expected_count = if cfg!(windows) { 4 } else { 0 };
+        assert_eq!(
+            initial_marks.len(),
+            expected_count,
+            "3 school plates + 1 urgent frame on Windows"
+        );
+
+        // Snapshot update (e.g., equipment stock read) refreshes overlay marks automatically.
+        core.update(|snapshot, core| {
+            let mut tally = Tally::default();
+            // Add Trinity weapon parts (id 13 = Titanium Spring) so its n人分 changes.
+            tally.take(13, crate::quantity::Count::Exact(500));
+            snapshot.equipment = core.recognizer.rows(List::Equipment, &tally);
+            snapshot.rework(&core.recognizer);
+        });
+        let refreshed_marks = core.overlay_marks();
+        assert_eq!(refreshed_marks.len(), expected_count);
+        if cfg!(windows) {
+            assert_ne!(
+                refreshed_marks, initial_marks,
+                "Snapshot update must refresh scrimmage n人分 overlay plates"
+            );
+        }
+
+        // Leaving scrimmage clears overlay marks cleanly.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Scrimmage(None)));
+        assert_eq!(
+            core.overlay_marks(),
+            Vec::new(),
+            "leaving scrimmage must clear overlay marks"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,7 +23,7 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use aoi::{
     Recognizer, campaign, credit, grid, schedule,
     screen::{self, Region},
-    shop, student, title,
+    scrimmage, shop, student, title,
 };
 
 /// Room kept around each area, in units (see `screen::unit`).
@@ -61,6 +61,7 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("place") => vec![title::AREA, schedule::NAME_AREA],
         Some("location") => vec![schedule::NAME_AREA],
         Some("room") => vec![schedule::ROOM_AREA],
+        Some("scrimmage") => scrimmage::areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
@@ -132,14 +133,23 @@ fn main() {
         [from, to] => (from, to, None),
         [from, to, only]
             if [
-                "level", "credit", "shop", "list", "name", "title", "place", "location", "room",
+                "level",
+                "credit",
+                "shop",
+                "list",
+                "name",
+                "title",
+                "place",
+                "location",
+                "room",
+                "scrimmage",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -155,7 +165,6 @@ fn main() {
             image::Rgb([0, 0, 0])
         }
     });
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
     // Both read as Aoi reads them, scaled down to a width read at.
     let (image, read) = (
         screen::normalize(&image).into_owned(),
@@ -194,41 +203,61 @@ fn main() {
         assert_eq!(whole, part, "{from} reads otherwise once masked");
         return save(&masked, to);
     }
-    let recognizer = Recognizer::load(&data).expect("the recognizer loads data/");
-    if only == Some("level") {
-        // Masking keeps the size, so both are read with the same width's references.
-        let fonts = recognizer.references(&image).1;
-        let (whole, part) = (student::level(&image, fonts), student::level(&read, fonts));
-        assert_eq!(whole, part, "{from} reads otherwise once masked");
-        return save(&masked, to);
-    }
-    if only == Some("list") {
-        let (list, _, _) = recognizer.read_list(&image).expect("no list");
-        let (whole, part) = (recognizer.read(&image, list), recognizer.read(&read, list));
-        assert_eq!(whole, part, "{from} reads otherwise once masked");
-        return save(&masked, to);
-    }
-    if only == Some("shop") {
-        let (whole, part) = (recognizer.read_shop(&image), recognizer.read_shop(&read));
-        assert!(whole.is_some(), "{from} is no shop screen");
-        assert_eq!(whole, part, "{from} reads otherwise once masked");
-        return save(&masked, to);
-    }
-    if only == Some("credit") {
-        let (whole, part) = (
-            recognizer.read_credits(&image),
-            recognizer.read_credits(&read),
-        );
-        assert_eq!(whole, part, "{from} reads otherwise once masked");
-        return save(&masked, to);
-    }
-    let (whole, part) = (
-        recognizer.read_student(&image),
-        recognizer.read_student(&read),
-    );
-    assert!(whole.is_some(), "{from} is no student screen");
-    assert_eq!(whole, part, "{from} reads otherwise once masked");
+    verify_with_recognizer(only, from, &image, &read);
     save(&masked, to);
+}
+
+/// Verifies masked output against the full screenshot using `Recognizer` for modes that
+/// require glyph/catalog assets.
+fn verify_with_recognizer(
+    only: Option<&str>,
+    from: &str,
+    image: &image::RgbImage,
+    read: &image::RgbImage,
+) {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let recognizer = Recognizer::load(&data).expect("the recognizer loads data/");
+    match only {
+        Some("level") => {
+            // Masking keeps the size, so both are read with the same width's references.
+            let fonts = recognizer.references(image).1;
+            let (whole, part) = (student::level(image, fonts), student::level(read, fonts));
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("list") => {
+            let (list, _, _) = recognizer.read_list(image).expect("no list");
+            let (whole, part) = (recognizer.read(image, list), recognizer.read(read, list));
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("shop") => {
+            let (whole, part) = (recognizer.read_shop(image), recognizer.read_shop(read));
+            assert!(whole.is_some(), "{from} is no shop screen");
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("credit") => {
+            let (whole, part) = (
+                recognizer.read_credits(image),
+                recognizer.read_credits(read),
+            );
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("scrimmage") => {
+            let (whole, part) = (
+                recognizer.read_scrimmage(image),
+                recognizer.read_scrimmage(read),
+            );
+            assert!(whole.is_some(), "{from} is no scrimmage screen");
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        _ => {
+            let (whole, part) = (
+                recognizer.read_student(image),
+                recognizer.read_student(read),
+            );
+            assert!(whole.is_some(), "{from} is no student screen");
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+    }
 }
 
 /// Refuses a fixture of the schedule (`only`: `place`, `location` or `room`) whose letters
