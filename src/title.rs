@@ -169,17 +169,23 @@ pub fn ink(image: &RgbImage) -> Option<Ink> {
     cut(image).map(|(ink, _)| ink)
 }
 
-/// The screen whose title the top left writes, among `TITLES`; the 任務
-/// screen's while it shows a campaign alone, by the campaign ("任務 Normal"),
-/// and the shop screen's by the shop chosen ("ショップ: 通常アイテム"). A title
-/// before a button is one of those written so, a title without one of `OPEN`.
-pub fn read(image: &RgbImage, glyphs: &Bank) -> Option<&'static str> {
+/// Reads only the raw top-left title word among `TITLES` without inspecting
+/// lower screen regions (works on a top-bar strip ROI).
+pub fn read_raw(image: &RgbImage, glyphs: &Bank) -> Option<&'static str> {
     let (ink, open) = cut(image)?;
     let none = std::collections::BTreeMap::new();
     let ended_so = |word: &&Word| OPEN.contains(&word.text.as_str()) == open;
     let titles = glyphs.index.titles.iter().filter(ended_so);
     let named = word::nearest(&ink, titles, &glyphs.tiles, &none, WORST)?;
-    match *TITLES.get(usize::try_from(named.id).ok()?)? {
+    TITLES.get(usize::try_from(named.id).ok()?).copied()
+}
+
+/// The screen whose title the top left writes, among `TITLES`; the 任務
+/// screen's while it shows a campaign alone, by the campaign ("任務 Normal"),
+/// and the shop screen's by the shop chosen ("ショップ: 通常アイテム"). A title
+/// before a button is one of those written so, a title without one of `OPEN`.
+pub fn read(image: &RgbImage, glyphs: &Bank) -> Option<&'static str> {
+    match read_raw(image, glyphs)? {
         "任務" => campaign::read(image, glyphs),
         "ショップ" => shop::told(image, glyphs),
         title => Some(title),

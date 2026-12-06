@@ -631,6 +631,7 @@ dependencies = [
  "icu_normalizer",
  "image",
  "libadb",
+ "matrixmultiply",
  "mdns-sd",
  "microlp",
  "nusb",
@@ -644,6 +645,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "ureq",
+ "windows 0.61.3",
  "windows-capture",
  "windows-sys 0.61.2",
 ]

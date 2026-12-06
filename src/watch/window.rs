@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -21,7 +21,11 @@ use windows_capture::{
     window::Window,
 };
 
-use super::{Board, Game, Latest, Sight};
+use super::{
+    Board, Game, Latest, Sight,
+    gpu::{CapturePipeline, Ingest},
+};
+use crate::tally::CONFIRM;
 
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for, and the frame rate measured.
@@ -83,6 +87,8 @@ struct Capture {
     latest: Arc<Latest>,
     /// The game's window handle.
     window: isize,
+    /// Consecutive unchanged frames sent as lightweight repeats so `CONFIRM` settles.
+    still_streak: u8,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
@@ -91,7 +97,11 @@ impl GraphicsCaptureApiHandler for Capture {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         let (latest, window) = ctx.flags;
-        Ok(Self { latest, window })
+        Ok(Self {
+            latest,
+            window,
+            still_streak: 0,
+        })
     }
 
     fn on_frame_arrived(
@@ -99,21 +109,51 @@ impl GraphicsCaptureApiHandler for Capture {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        // Frames come faster than they are read (Windows before 24H2 ignores the minimum
-        // update interval, and a screen not read is looked at slower): one not due is
-        // left before its copy is made.
         if !self.latest.window_due() {
             return Ok(());
         }
-        // The frame holds the title bar and a border around the client area.
-        // windows-capture's own `buffer_without_title_bar` miscounts the bar in
-        // a DPI-aware process (the app) and keeps the border, which moves every
-        // area read by a pixel.
-        let mut buffer = frame.buffer()?;
-        let (width, height) = (buffer.width(), buffer.height());
-        let (left, top, w, h) = client_area(self.window)
+        let (width, height) = (frame.width(), frame.height());
+        let client = client_area(self.window)
             .filter(|&(l, t, w, h)| l + w <= width && t + h <= height)
             .unwrap_or((0, 0, width, height));
+
+        // Fast GPU-resident path: keep the D3D11 texture on GPU and skip unchanged frames
+        // via a 4-byte compute diff readback.
+        // SAFETY: `frame` is live for the duration of `on_frame_arrived` and holds a valid
+        // D3D11 texture on the capture session's device.
+        let raw_tex = unsafe { frame.as_raw_texture() };
+        let gpu_result = {
+            let mut guard = self
+                .latest
+                .gpu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.is_none()
+                && let Ok(pipe) = CapturePipeline::from_texture(raw_tex)
+            {
+                *guard = Some(pipe);
+            }
+            guard.as_mut().map(|pipe| pipe.ingest(raw_tex, client))
+        };
+        if let Some(Ok(ingest)) = gpu_result {
+            match ingest {
+                Ingest::Unchanged => {
+                    if self.still_streak < CONFIRM {
+                        self.still_streak += 1;
+                        self.latest.put_gpu_still();
+                    }
+                }
+                Ingest::Changed { width, height } => {
+                    self.still_streak = 0;
+                    self.latest.put_gpu_changed(width, height);
+                }
+            }
+            return Ok(());
+        }
+
+        // Fallback CPU path if D3D11 compute shaders are unavailable on the adapter.
+        let mut buffer = frame.buffer()?;
+        let (left, top, w, h) = client;
         let pixels = buffer.as_nopadding_buffer()?;
         let rgb = super::client_rgb(pixels, width, (left, top, w, h));
         if let Some(image) = RgbImage::from_raw(w, h, rgb) {
@@ -239,6 +279,7 @@ pub(super) fn look(board: &Board, latest: &Arc<Latest>, frames: &AtomicU32) {
             if let Some((_, control)) = session.take() {
                 let _ = control.stop();
             }
+            latest.clear_gpu();
             // The phone's screen and the pause outlast the game's window.
             board.update(|seen| {
                 seen.game = Game::Absent;

@@ -98,26 +98,64 @@ pub const TITLE_HEIGHT: u32 = 12;
 const MATCH: f32 = 0.85;
 /// The direction button ("≡↑") starts at this share of the template's width.
 const DIRECTION_FROM: f32 = 0.77;
-/// Card heights off by these factors are tried too.
-const SIZES: [f32; 5] = [0.94, 0.97, 1.0, 1.03, 1.06];
+/// Card heights off by these factors are tried too (exact match tried first for early exit).
+const SIZES: [f32; 5] = [1.0, 0.97, 1.03, 0.94, 1.06];
 /// The title scales a little differently from the cards between window shapes
 /// (measured 10% between 16:9 and 4:3).
-const TITLE_SIZES: [f32; 5] = [0.88, 0.94, 1.0, 1.06, 1.12];
+const TITLE_SIZES: [f32; 5] = [1.0, 0.94, 1.06, 0.88, 1.12];
 /// Least similarity of a title, and its least lead over the other titles.
 /// Measured on 2026-10-12: a list's own title 0.92 to 0.99, the other's 0.27 to 0.43.
-const TITLE_MATCH: f32 = 0.8;
+pub const TITLE_MATCH: f32 = 0.8;
 const TITLE_LEAD: f32 = 0.1;
 
-/// The `region`, resampled to `height` pixels tall, with `slack` card heights
-/// around it.
-pub fn crop(
+/// Resizes the cropped rectangle `(x0, y0, cw, ch)` of `image` to `(dst_w, dst_h)` with
+/// SIMD bilinear convolution (`fast_image_resize`), avoiding an intermediate crop copy.
+fn crop_resize_rgb(
+    image: &RgbImage,
+    (x0, y0, cw, ch): (u32, u32, u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> Option<RgbImage> {
+    if cw == 0 || ch == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    thread_local! {
+        static RESIZER: std::cell::RefCell<fr::Resizer> = std::cell::RefCell::new(fr::Resizer::new());
+    }
+    let source = fr::images::ImageRef::new(
+        image.width(),
+        image.height(),
+        image.as_raw(),
+        fr::PixelType::U8x3,
+    )
+    .ok()?;
+    let mut scaled = fr::images::Image::new(dst_w, dst_h, fr::PixelType::U8x3);
+    let options = fr::ResizeOptions::new()
+        .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear))
+        .crop(f64::from(x0), f64::from(y0), f64::from(cw), f64::from(ch));
+    RESIZER.with(|resizer| {
+        resizer
+            .borrow_mut()
+            .resize(&source, &mut scaled, &options)
+            .expect("the same pixel type in and out");
+    });
+    RgbImage::from_raw(dst_w, dst_h, scaled.into_vec())
+}
+
+type RegionBounds = ((u32, u32, u32, u32), (u32, u32));
+
+/// Computes the source crop rectangle `(x0, y0, cw, ch)` and destination size `(dst_w, dst_h)`
+/// for `region` at `card_height` with `slack`, resampled to `height` pixels tall.
+fn region_bounds(
     image: &RgbImage,
     card_height: u32,
     region: Region,
     slack: (f32, f32),
     height: u32,
-) -> Option<RgbImage> {
+) -> Option<RegionBounds> {
     let unit = card_height as f32;
+    if unit <= 0.0 {
+        return None;
+    }
     let scale = height as f32 / ((region.y.1 - region.y.0) * unit);
     let width = image.width() as f32;
     let (x0, x1) = if region.from_right {
@@ -136,20 +174,28 @@ pub fn crop(
     if x0 < 0.0 || y0 < 0.0 || x1 > width || y1 > image.height() as f32 {
         return None;
     }
-    let crop = image::imageops::crop_imm(
-        image,
-        x0 as u32,
-        y0 as u32,
-        (x1 - x0) as u32,
-        (y1 - y0) as u32,
-    )
-    .to_image();
-    Some(image::imageops::resize(
-        &crop,
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let (dst_w, dst_h) = (
         ((x1 - x0) * scale).round() as u32,
         ((y1 - y0) * scale).round() as u32,
-        FilterType::Triangle,
-    ))
+    );
+    if cw == 0 || ch == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    Some(((x0 as u32, y0 as u32, cw, ch), (dst_w, dst_h)))
+}
+
+/// The `region`, resampled to `height` pixels tall, with `slack` card heights
+/// around it.
+pub fn crop(
+    image: &RgbImage,
+    card_height: u32,
+    region: Region,
+    slack: (f32, f32),
+    height: u32,
+) -> Option<RgbImage> {
+    let (src_rect, dst_size) = region_bounds(image, card_height, region, slack, height)?;
+    crop_resize_rgb(image, src_rect, dst_size)
 }
 
 /// The top bar's white starts this share of the game's width in (right of
@@ -397,36 +443,245 @@ fn smoothly(image: &RgbImage, left: u32, across: u32, (width, height): (u32, u32
 /// times 1600) read 70 of its 106 offers smoothly.
 const SMOOTH_FROM: f32 = 1.075;
 
-/// Normalized cross-correlation of the template's columns `columns` with the
-/// image placed at `(ox, oy)`.
-fn ncc(
-    template: &RgbImage,
-    columns: std::ops::Range<u32>,
-    image: &RgbImage,
-    ox: u32,
-    oy: u32,
-) -> f32 {
-    let (mut n, mut st, mut si, mut stt, mut sii, mut sti) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for y in 0..template.height() {
-        for x in columns.clone() {
-            let (wanted, seen) = (template.get_pixel(x, y), image.get_pixel(ox + x, oy + y));
-            for c in 0..3 {
-                let (a, b) = (f32::from(wanted.0[c]), f32::from(seen.0[c]));
-                n += 1.0;
-                st += a;
-                si += b;
-                stt += a * a;
-                sii += b * b;
-                sti += a * b;
+/// A zero-mean, unit-L2-norm RGB template for fast sliding-window NCC.
+pub struct PreparedTemplate {
+    width: u32,
+    height: u32,
+    /// Number of scalar channel values (`width * height * 3`).
+    n: f64,
+    /// Zero-mean, unit-L2-norm values in row-major RGB order; empty if degenerate.
+    data: Vec<f32>,
+}
+
+impl PreparedTemplate {
+    /// Builds a normalized template from columns `columns` of `image`.
+    pub fn from_columns(image: &RgbImage, columns: std::ops::Range<u32>) -> Self {
+        let (col_w, h) = (columns.end.saturating_sub(columns.start), image.height());
+        let len = (col_w * h * 3) as usize;
+        let mut raw = Vec::with_capacity(len);
+        let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
+        let src = image.as_raw();
+        let stride = image.width() as usize * 3;
+        let c0 = columns.start as usize * 3;
+        let c1 = columns.end as usize * 3;
+        for y in 0..h as usize {
+            for &b in &src[y * stride + c0..y * stride + c1] {
+                let v = f64::from(b);
+                raw.push(f32::from(b));
+                sum += v;
+                sum_sq += v * v;
+            }
+        }
+        let n = len as f64;
+        let var = sum_sq - sum * sum / n.max(1.0);
+        if len == 0 || var <= 0.0 {
+            return Self {
+                width: col_w,
+                height: h,
+                n,
+                data: Vec::new(),
+            };
+        }
+        let mean = (sum / n) as f32;
+        let inv_std = (1.0 / var.sqrt()) as f32;
+        for v in &mut raw {
+            *v = (*v - mean) * inv_std;
+        }
+        Self {
+            width: col_w,
+            height: h,
+            n,
+            data: raw,
+        }
+    }
+
+    /// Builds a normalized template from the entire `image`.
+    pub fn new(image: &RgbImage) -> Self {
+        Self::from_columns(image, 0..image.width())
+    }
+}
+
+/// Precomputed sort-button template split into the sort name and direction arrow.
+pub struct PreparedSort {
+    total_width: u32,
+    height: u32,
+    split: u32,
+    name: PreparedTemplate,
+    direction: PreparedTemplate,
+}
+
+impl PreparedSort {
+    pub fn new(template: &RgbImage) -> Self {
+        let split = (template.width() as f32 * DIRECTION_FROM) as u32;
+        Self {
+            total_width: template.width(),
+            height: template.height(),
+            split,
+            name: PreparedTemplate::from_columns(template, 0..split),
+            direction: PreparedTemplate::from_columns(template, split..template.width()),
+        }
+    }
+}
+
+/// Resized search area with float pixels and 2D integral tables for O(1) patch variance.
+struct AreaStats {
+    width: u32,
+    height: u32,
+    pixels: Vec<f32>,
+    /// Integral table of `r + g + b` over `(width + 1) * (height + 1)`.
+    sum_i: Vec<f64>,
+    /// Integral table of `r^2 + g^2 + b^2` over `(width + 1) * (height + 1)`.
+    sum_ii: Vec<f64>,
+}
+
+impl AreaStats {
+    /// Directly crops and area-averages `region` into float pixels + 2D integral tables
+    /// without intermediate image allocations or convolution-table rebuilds.
+    fn from_region(
+        image: &RgbImage,
+        card_height: u32,
+        region: Region,
+        slack: (f32, f32),
+        height: u32,
+    ) -> Option<Self> {
+        let ((x0, y0, cw, ch), (dst_w, dst_h)) =
+            region_bounds(image, card_height, region, slack, height)?;
+        let (wu, hu) = (dst_w as usize, dst_h as usize);
+        let raw = image.as_raw();
+        let stride = image.width() as usize * 3;
+        let mut pixels = Vec::with_capacity(wu * hu * 3);
+        let iw = wu + 1;
+        let mut sum_i = vec![0.0f64; iw * (hu + 1)];
+        let mut sum_ii = vec![0.0f64; iw * (hu + 1)];
+
+        // Precompute source X ranges [sx0, sx1) for each output column.
+        let mut x_ranges = Vec::with_capacity(wu);
+        let x_scale = cw as f32 / dst_w as f32;
+        let x_max = (x0 + cw) as usize;
+        for dx in 0..wu {
+            let a = x0 as usize + (dx as f32 * x_scale) as usize;
+            let b = (x0 as usize + (((dx + 1) as f32 * x_scale).ceil() as usize))
+                .max(a + 1)
+                .min(x_max);
+            x_ranges.push((a, b));
+        }
+
+        let y_scale = ch as f32 / dst_h as f32;
+        let y_max = (y0 + ch) as usize;
+        for dy in 0..hu {
+            let sy0 = y0 as usize + (dy as f32 * y_scale) as usize;
+            let sy1 = (y0 as usize + (((dy + 1) as f32 * y_scale).ceil() as usize))
+                .max(sy0 + 1)
+                .min(y_max);
+            let rows_n = (sy1 - sy0) as u32;
+            let mut row_i = 0.0f64;
+            let mut row_ii = 0.0f64;
+            let prev = dy * iw;
+            let curr = (dy + 1) * iw;
+            for (dx, &(sx0, sx1)) in x_ranges.iter().enumerate() {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for sy in sy0..sy1 {
+                    let slice = &raw[sy * stride + sx0 * 3..sy * stride + sx1 * 3];
+                    for &[r, g, b] in slice.as_chunks::<3>().0 {
+                        sr += u32::from(r);
+                        sg += u32::from(g);
+                        sb += u32::from(b);
+                    }
+                }
+                let inv = 1.0 / (rows_n * (sx1 - sx0) as u32) as f32;
+                let (r, g, b) = (sr as f32 * inv, sg as f32 * inv, sb as f32 * inv);
+                pixels.push(r);
+                pixels.push(g);
+                pixels.push(b);
+                let (rf, gf, bf) = (f64::from(r), f64::from(g), f64::from(b));
+                row_i += rf + gf + bf;
+                row_ii += rf * rf + gf * gf + bf * bf;
+                sum_i[curr + dx + 1] = sum_i[prev + dx + 1] + row_i;
+                sum_ii[curr + dx + 1] = sum_ii[prev + dx + 1] + row_ii;
+            }
+        }
+        Some(Self {
+            width: dst_w,
+            height: dst_h,
+            pixels,
+            sum_i,
+            sum_ii,
+        })
+    }
+
+    #[inline]
+    fn rect_sum(table: &[f64], iw: usize, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        table[(y + h) * iw + (x + w)] - table[y * iw + (x + w)] - table[(y + h) * iw + x]
+            + table[y * iw + x]
+    }
+
+    #[inline]
+    fn ncc(&self, tpl: &PreparedTemplate, ox: u32, oy: u32) -> f32 {
+        if tpl.data.is_empty() {
+            return -1.0;
+        }
+        let (x, y, tw, th) = (
+            ox as usize,
+            oy as usize,
+            tpl.width as usize,
+            tpl.height as usize,
+        );
+        let iw = self.width as usize + 1;
+        let si = Self::rect_sum(&self.sum_i, iw, x, y, tw, th);
+        let sii = Self::rect_sum(&self.sum_ii, iw, x, y, tw, th);
+        let var_i = sii - si * si / tpl.n;
+        if var_i <= 0.0 {
+            return -1.0;
+        }
+        let row_floats = tw * 3;
+        let area_stride = self.width as usize * 3;
+        // 8-wide unrolled accumulators allow LLVM to emit packed SIMD FMA instructions.
+        let mut acc = [0.0f32; 8];
+        let mut tail = 0.0f32;
+        for dy in 0..th {
+            let t_row = &tpl.data[dy * row_floats..(dy + 1) * row_floats];
+            let a_start = (y + dy) * area_stride + x * 3;
+            let a_row = &self.pixels[a_start..a_start + row_floats];
+            let (t_chunks, t_rem) = t_row.as_chunks::<8>();
+            let (a_chunks, a_rem) = a_row.as_chunks::<8>();
+            for (tc, ac) in t_chunks.iter().zip(a_chunks) {
+                for k in 0..8 {
+                    acc[k] += tc[k] * ac[k];
+                }
+            }
+            for (&a, &b) in t_rem.iter().zip(a_rem) {
+                tail += a * b;
+            }
+        }
+        let dot = acc.iter().sum::<f32>() + tail;
+        (f64::from(dot) / var_i.sqrt()) as f32
+    }
+}
+
+/// Whether the frame's sort buttons match a precomputed `PreparedSort`, with center-first early exit.
+pub fn sorted_by_default_prepared(image: &RgbImage, card_height: u32, sort: &PreparedSort) -> bool {
+    for size in SIZES {
+        let unit = (card_height as f32 * size).round() as u32;
+        let Some(stats) = AreaStats::from_region(image, unit, SORT_BUTTONS, SLACK, HEIGHT) else {
+            continue;
+        };
+        if stats.width < sort.total_width || stats.height < sort.height {
+            continue;
+        }
+        for oy in 0..=stats.height - sort.height {
+            for ox in 0..=stats.width - sort.total_width {
+                let name = stats.ncc(&sort.name, ox, oy);
+                if name < MATCH {
+                    continue;
+                }
+                let direction = stats.ncc(&sort.direction, ox + sort.split, oy);
+                if direction >= MATCH {
+                    return true;
+                }
             }
         }
     }
-    let var_t = stt - st * st / n;
-    let var_i = sii - si * si / n;
-    if var_t <= 0.0 || var_i <= 0.0 {
-        return -1.0;
-    }
-    (sti - st * si / n) / (var_t * var_i).sqrt()
+    false
 }
 
 /// Whether the frame's sort buttons show the default order, ascending. The
@@ -434,37 +689,36 @@ fn ncc(
 /// would pass a descending list. Window sizes and game versions shift the
 /// buttons a little, so a few sizes and positions are tried.
 pub fn sorted_by_default(image: &RgbImage, card_height: u32, template: &RgbImage) -> bool {
-    let split = (template.width() as f32 * DIRECTION_FROM) as u32;
-    let best = best_match(
-        image,
-        card_height,
-        (SORT_BUTTONS, HEIGHT),
-        &SIZES,
-        template,
-        |area, ox, oy| {
-            let name = ncc(template, 0..split, area, ox, oy);
-            let direction = ncc(template, split..template.width(), area, ox, oy);
-            name.min(direction)
-        },
-    );
-    best >= MATCH
+    sorted_by_default_prepared(image, card_height, &PreparedSort::new(template))
 }
 
-/// Which of `titles` (pictures of `TITLE`) the screen shows, if one clearly does.
-pub fn title(image: &RgbImage, card_height: u32, titles: &[RgbImage]) -> Option<usize> {
-    let scores: Vec<f32> = titles
-        .iter()
-        .map(|t| {
-            best_match(
-                image,
-                card_height,
-                (TITLE, TITLE_HEIGHT),
-                &TITLE_SIZES,
-                t,
-                |area, ox, oy| ncc(t, 0..t.width(), area, ox, oy),
-            )
-        })
-        .collect();
+/// Best NCC score of each precomputed title template against `TITLE`, sharing one crop per scale.
+pub fn match_titles(image: &RgbImage, card_height: u32, titles: &[PreparedTemplate]) -> Vec<f32> {
+    let mut best = vec![f32::MIN; titles.len()];
+    for size in TITLE_SIZES {
+        let unit = (card_height as f32 * size).round() as u32;
+        let Some(stats) = AreaStats::from_region(image, unit, TITLE, SLACK, TITLE_HEIGHT) else {
+            continue;
+        };
+        for (slot, tpl) in best.iter_mut().zip(titles) {
+            if stats.width < tpl.width || stats.height < tpl.height {
+                continue;
+            }
+            for oy in 0..=stats.height - tpl.height {
+                for ox in 0..=stats.width - tpl.width {
+                    let s = stats.ncc(tpl, ox, oy);
+                    if s > *slot {
+                        *slot = s;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Picks the winning title index from `scores`, if one clearly meets `TITLE_MATCH` and `TITLE_LEAD`.
+pub fn pick_title(scores: &[f32]) -> Option<usize> {
     let (best, score) = scores
         .iter()
         .copied()
@@ -478,46 +732,47 @@ pub fn title(image: &RgbImage, card_height: u32, titles: &[RgbImage]) -> Option<
     (score >= TITLE_MATCH && lead).then_some(best)
 }
 
-/// How alike the student screen's "基本情報" tab is to `template` (the tab
-/// selected), at the unit `STUDENT_UNIT` gives.
-pub fn student_tab(image: &RgbImage, template: &RgbImage) -> bool {
-    let unit = (self::unit(image.width(), image.height()) * STUDENT_UNIT).round() as u32;
-    best_match(
-        image,
-        unit,
-        (STUDENT_TAB, HEIGHT),
-        &SIZES,
-        template,
-        |area, ox, oy| ncc(template, 0..template.width(), area, ox, oy),
-    ) >= MATCH
-}
-
-/// The best `score` of `template` over the positions and `sizes` tried in
-/// `region` (pictured `height` pixels tall).
-fn best_match(
+/// Which of precomputed `titles` (pictures of `TITLE`) the screen shows, if one clearly does.
+pub fn title_prepared(
     image: &RgbImage,
     card_height: u32,
-    (region, height): (Region, u32),
-    sizes: &[f32],
-    template: &RgbImage,
-    score: impl Fn(&RgbImage, u32, u32) -> f32,
-) -> f32 {
-    let mut best = f32::MIN;
-    for size in sizes {
-        let unit = (card_height as f32 * size).round() as u32;
-        let Some(area) = crop(image, unit, region, SLACK, height) else {
+    titles: &[PreparedTemplate],
+) -> Option<usize> {
+    pick_title(&match_titles(image, card_height, titles))
+}
+
+/// Which of `titles` (pictures of `TITLE`) the screen shows, if one clearly does.
+pub fn title(image: &RgbImage, card_height: u32, titles: &[RgbImage]) -> Option<usize> {
+    let prepared: Vec<PreparedTemplate> = titles.iter().map(PreparedTemplate::new).collect();
+    title_prepared(image, card_height, &prepared)
+}
+
+/// Whether `image`'s student tab matches a precomputed `PreparedTemplate`, with early exit.
+pub fn student_tab_prepared(image: &RgbImage, template: &PreparedTemplate) -> bool {
+    let base_unit = (self::unit(image.width(), image.height()) * STUDENT_UNIT).round() as u32;
+    for size in SIZES {
+        let unit = (base_unit as f32 * size).round() as u32;
+        let Some(stats) = AreaStats::from_region(image, unit, STUDENT_TAB, SLACK, HEIGHT) else {
             continue;
         };
-        if area.width() < template.width() || area.height() < template.height() {
+        if stats.width < template.width || stats.height < template.height {
             continue;
         }
-        for oy in 0..=area.height() - template.height() {
-            for ox in 0..=area.width() - template.width() {
-                best = best.max(score(&area, ox, oy));
+        for oy in 0..=stats.height - template.height {
+            for ox in 0..=stats.width - template.width {
+                if stats.ncc(template, ox, oy) >= MATCH {
+                    return true;
+                }
             }
         }
     }
-    best
+    false
+}
+
+/// How alike the student screen's "基本情報" tab is to `template` (the tab
+/// selected), at the unit `STUDENT_UNIT` gives.
+pub fn student_tab(image: &RgbImage, template: &RgbImage) -> bool {
+    student_tab_prepared(image, &PreparedTemplate::new(template))
 }
 
 #[cfg(test)]

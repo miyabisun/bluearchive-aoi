@@ -521,6 +521,11 @@ impl Core {
         }
     }
 
+    /// Reads back the latest captured game frame on demand (for MCP screenshot capture).
+    pub fn latest_frame(&self) -> Option<image::RgbImage> {
+        self.watcher.get().and_then(watch::Watcher::latest_frame)
+    }
+
     /// Shows a QR code to pair a phone with, and with `usb` takes one plugged in
     /// too (see `android::Phone::pair`); the snapshot carries it.
     pub fn pair_phone(&self, usb: bool) {

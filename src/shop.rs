@@ -242,6 +242,7 @@ pub fn coins_at(coins: usize) -> &'static [f32] {
 
 /// The navy of the chosen menu entry and of the bars, and the darker navy of
 /// the bars of cards bought up.
+#[inline]
 fn navy(c: [u8; 3]) -> bool {
     let [r, g, b] = c;
     r < 60 && g < 85 && (40..110).contains(&b) && b > r + 25
@@ -253,9 +254,9 @@ pub struct Goods {
     matcher: IconMatcher,
     /// The items each icon draws.
     drawn: Vec<Vec<i64>>,
-    /// What the last frame was read from (see `read_from`) and what it read:
+    /// Hash of what the last frame was read from (see `read_from_hash`) and what it read:
     /// a still screen's stays the same to the pixel, and so does its reading.
-    last: Mutex<Option<(Vec<u8>, Option<Seen>)>>,
+    last: Mutex<Option<(u64, Option<Seen>)>>,
 }
 
 impl Goods {
@@ -289,6 +290,11 @@ impl Goods {
         })
     }
 
+    /// Pre-uploads the shop goods icon templates to the GPU backend.
+    pub fn warm_gpu(&self) -> bool {
+        self.matcher.warm_gpu()
+    }
+
     /// Reads the shop screen: the chosen shop, when it is one kept, and the
     /// offers of the cards shown whole; `prices` tell how many coins it takes,
     /// the `glyphs` and the `fonts` the shops' names and the digits.
@@ -307,7 +313,7 @@ impl Goods {
         if bars.is_empty() {
             return None;
         }
-        let from = read_from(image, entry);
+        let from = read_from_hash(image, entry);
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((seen_from, seen)) = last.as_ref()
             && *seen_from == from
@@ -336,9 +342,46 @@ impl Goods {
         } else {
             Vec::new()
         };
-        let offers = bars
-            .iter()
-            .filter_map(|bar| self.offer(image, fonts, bar, &coins, (shop, prices)))
+        let prepped: Vec<_> = if bars.len() <= 2 {
+            bars.iter()
+                .filter_map(|bar| Self::prep_offer(image, fonts, bar, &coins, (shop, prices)))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = bars
+                    .iter()
+                    .map(|bar| {
+                        let coins = &coins;
+                        scope.spawn(move || {
+                            Self::prep_offer(image, fonts, bar, coins, (shop, prices))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().expect("shop offer worker panicked"))
+                    .collect()
+            })
+        };
+        let looks: Vec<crate::icon::Look> = prepped.iter().map(|p| p.look.clone()).collect();
+        let all: Vec<usize> = (0..self.drawn.len()).collect();
+        let matched = self.matcher.identify_looks(&looks, &all);
+        let offers = prepped
+            .into_iter()
+            .zip(matched)
+            .filter_map(|(p, icon)| {
+                let sold_at = |id| {
+                    p.shown.is_some()
+                        && prices.find(shop, id, p.coin, None).map(|pr| pr.price) == p.shown
+                };
+                let id = decide(icon, &self.drawn, sold_at)?;
+                Some(Offer {
+                    id,
+                    coin: p.coin,
+                    left: p.times,
+                    price: p.price,
+                })
+            })
             .collect();
         // A shop with one coin shows it where a shop with two shows the right one.
         let held = coins_at(prices.coins(shop).len())
@@ -348,17 +391,14 @@ impl Goods {
         Some(Seen { shop, offers, held })
     }
 
-    /// The offer of the card over `bar` in `shop`, when the card is shown
-    /// whole, the item is told and the times it can still be bought read; where
-    /// the shop's terms leave the price to the card, the price on it too.
-    fn offer(
-        &self,
+    /// Reads the non-icon fields and prepares the icon `Look` for a single shop card.
+    fn prep_offer(
         image: &RgbImage,
         fonts: &Fonts,
         bar: &Bar,
         coins: &[[f32; 3]],
         (shop, prices): (&str, &Prices),
-    ) -> Option<Offer> {
+    ) -> Option<PreppedOffer> {
         let u = unit(image);
         let (left, _, _, _) = card_area(image, bar)?;
         let bottom = bar.bottom as f32;
@@ -380,31 +420,26 @@ impl Goods {
             nearest(&mean(image, coin_at.0, coin_at.1, COIN.1 - COIN.0)?, coins)?
         };
         let shown = price.or_else(shown);
-        let sold_at =
-            |id| shown.is_some() && prices.find(shop, id, coin, None).map(|p| p.price) == shown;
-        let id = decide(self.icon(image, bar), &self.drawn, sold_at)?;
-        Some(Offer {
-            id,
-            coin,
-            left: times,
+        let look = Self::icon_look(image, bar)?;
+        Some(PreppedOffer {
+            times,
             price,
+            shown,
+            coin,
+            look,
         })
     }
 
-    /// The icon of the card over `bar` (see `IconMatcher::identify`), the card
-    /// brightened back first when it is bought up.
-    fn icon(&self, image: &RgbImage, bar: &Bar) -> Result<usize, Vec<usize>> {
+    /// The resampled `Look` of the card over `bar`, brightened back first when it is bought up.
+    fn icon_look(image: &RgbImage, bar: &Bar) -> Option<crate::icon::Look> {
         let u = unit(image);
-        let all: Vec<usize> = (0..self.drawn.len()).collect();
         let (cx, cy) = (
             (bar.left + bar.right) as f32 / 2.0,
             bar.top as f32 + SLOT_CENTRE * u,
         );
         // The slot with room for the matcher's position search.
         let reach = SLOT_HEIGHT * u;
-        let Some(mut around) = crop(image, cx - reach, cy - reach, cx + reach, cy + reach) else {
-            return Err(Vec::new());
-        };
+        let mut around = crop(image, cx - reach, cy - reach, cx + reach, cy + reach)?;
         let darkening = darkening(image, bar);
         if darkening < DARKENED {
             for p in around.pixels_mut() {
@@ -418,8 +453,16 @@ impl Goods {
             top: (reach - height as f32 / 2.0) as u32,
             height,
         };
-        self.matcher.identify(&around, &card, None, &all)
+        Some(IconMatcher::look(&around, &card, None))
     }
+}
+
+struct PreppedOffer {
+    times: u32,
+    price: Option<u32>,
+    shown: Option<u32>,
+    coin: u8,
+    look: crate::icon::Look,
 }
 
 /// What the card over `bar` is read from, `(x0, y0, x1, y1)`: from its name to
@@ -555,48 +598,103 @@ fn darkening(image: &RgbImage, bar: &Bar) -> f32 {
 /// The rows `(top, bottom)` of the chosen menu entry.
 fn menu_entry(image: &RgbImage) -> Option<(u32, u32)> {
     let u = unit(image);
-    let x1 = (MENU_ENDS[0] * u) as u32;
-    // Mostly navy: the icon and the name cover the rest.
-    let filled =
-        |y: u32| (0..x1).filter(|&x| navy(image.get_pixel(x, y).0)).count() * 2 >= x1 as usize;
+    let x1 = ((MENU_ENDS[0] * u) as u32).min(image.width()) as usize;
+    if x1 == 0 {
+        return None;
+    }
+    let raw = image.as_raw();
+    let stride = image.width() as usize * 3;
+    let max_non_navy = x1 / 2;
     let (first, last) = rows(image, MENU_ROWS);
-    let navy_rows: Vec<u32> = (first as u32..last as u32).filter(|&y| filled(y)).collect();
-    let (&top, &bottom) = (navy_rows.first()?, navy_rows.last()?);
+    let y_start = first as u32;
+    let y_end = (last as u32).min(image.height());
+    let row_is_navy = |y: u32| {
+        let row = &raw[y as usize * stride..y as usize * stride + x1 * 3];
+        let mut non_navy = 0usize;
+        for &px in row.as_chunks::<3>().0 {
+            if !navy(px) {
+                non_navy += 1;
+                if non_navy > max_non_navy {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    // A valid entry spans 0.06..0.12 units (> 50 rows), so probing every 4th row
+    // rejects non-shop screens without scanning every row.
+    let (mut probe_first, mut probe_last) = (None, 0u32);
+    for y in (y_start..y_end).step_by(4) {
+        if row_is_navy(y) {
+            if probe_first.is_none() {
+                probe_first = Some(y);
+            }
+            probe_last = y;
+        }
+    }
+    let first_hit = probe_first?;
+    let mut top = first_hit;
+    while top > y_start && row_is_navy(top - 1) {
+        top -= 1;
+    }
+    let mut bottom = probe_last;
+    while bottom + 1 < y_end && row_is_navy(bottom + 1) {
+        bottom += 1;
+    }
+    // Check if there are any additional isolated navy rows outside the probe hits.
+    if first_hit > y_start {
+        let check_from = first_hit.saturating_sub(3).max(y_start);
+        for y in check_from..top {
+            if row_is_navy(y) {
+                top = y;
+                break;
+            }
+        }
+    }
+    if probe_last + 1 < y_end {
+        let check_to = (probe_last + 4).min(y_end);
+        for y in (bottom + 1..check_to).rev() {
+            if row_is_navy(y) {
+                bottom = y;
+                break;
+            }
+        }
+    }
     // A single entry, about a twelfth of a unit tall.
     ((0.06..0.12).contains(&((bottom - top) as f32 / u))).then_some((top, bottom))
 }
 
-/// What a shop is read from: the card panel with the coins over it, row by
+/// Hash of what a shop is read from: the card panel with the coins over it, row by
 /// row, then the chosen menu entry's rows and its letters (the pixels its name
 /// is read from, see `entry_ink`), so a sparkle over the entry or its going
 /// counts as another frame. The rest of the menu moves on a still screen.
-fn read_from(image: &RgbImage, (top, bottom): (u32, u32)) -> Vec<u8> {
-    let u = unit(image);
-    let (left, right) = (
-        (MENU_START * u) as u32,
-        ((MENU_ENDS[1] * u) as u32).min(image.width()),
-    );
-    let mut from = panel(image);
-    from.extend(top.to_le_bytes());
-    from.extend(bottom.to_le_bytes());
-    for y in top..=bottom {
-        from.extend((left..right).map(|x| u8::from(luminance(image.get_pixel(x, y).0) > LIGHT)));
-    }
-    from
-}
-
-/// The card panel with the coins over it, row by row. Another shop chosen
-/// shows other cards and coins.
-fn panel(image: &RgbImage) -> Vec<u8> {
+fn read_from_hash(image: &RgbImage, (top, bottom): (u32, u32)) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let w = image.width() as usize;
-    let from = w.saturating_sub((PANEL * unit(image)) as usize) * 3;
-    image
-        .as_raw()
-        .chunks_exact(w * 3)
-        .take(rows(image, VIEW).1 as usize)
-        .flat_map(|row| &row[from..])
-        .copied()
-        .collect()
+    let stride = w * 3;
+    let u = unit(image);
+    let from = w.saturating_sub((PANEL * u) as usize) * 3;
+    let raw = image.as_raw();
+    let view_end = (rows(image, VIEW).1 as usize).min(image.height() as usize);
+    hasher.write_usize(w);
+    hasher.write_usize(view_end);
+    for y in 0..view_end {
+        hasher.write(&raw[y * stride + from..(y + 1) * stride]);
+    }
+    hasher.write_u32(top);
+    hasher.write_u32(bottom);
+    let (left, right) = (
+        (MENU_START * u) as usize,
+        ((MENU_ENDS[1] * u) as usize).min(w),
+    );
+    for y in top..=bottom {
+        let row = &raw[y as usize * stride + left * 3..y as usize * stride + right * 3];
+        for &px in row.as_chunks::<3>().0 {
+            hasher.write_u8(u8::from(luminance(px) > LIGHT));
+        }
+    }
+    hasher.finish()
 }
 
 /// A card's bar: its left and right ends and its top and bottom rows.
@@ -615,21 +713,30 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
     let from = w.saturating_sub((PANEL * u) as u32);
     let width = (BAR_WIDTH * u) as u32;
     let (first, last) = rows(image, VIEW);
+    let raw = image.as_raw();
+    let stride = w as usize * 3;
+    let merge_gap = (0.02 * u) as u32;
     let mut out: Vec<Bar> = Vec::new();
-    for y in first as u32..last as u32 {
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for x in from..w {
-            if navy(image.get_pixel(x, y).0) {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in (first as u32)..(last as u32).min(image.height()) {
+        runs.clear();
+        let row = &raw[y as usize * stride + from as usize * 3..(y as usize + 1) * stride];
+        for (i, &px) in row.as_chunks::<3>().0.iter().enumerate() {
+            if navy(px) {
+                let x = from + i as u32;
                 match runs.last_mut() {
                     Some(run) if x - run.1 <= 8 => run.1 = x + 1,
                     _ => runs.push((x, x + 1)),
                 }
             }
         }
-        for (left, right) in runs.into_iter().filter(|r| r.1 - r.0 >= width) {
+        for &(left, right) in &runs {
+            if right - left < width {
+                continue;
+            }
             match out
                 .iter_mut()
-                .find(|b| b.bottom + (0.02 * u) as u32 >= y && b.left.abs_diff(left) < 8)
+                .find(|b| b.bottom + merge_gap >= y && b.left.abs_diff(left) < 8)
             {
                 Some(bar) => {
                     bar.bottom = y;
@@ -648,9 +755,14 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
     // short (a margin row a smaller screen blurred short) reaches through
     // them.
     let navy_share = |bar: &Bar, y: u32| {
-        let n = (bar.left..bar.right)
-            .filter(|&x| navy(image.get_pixel(x, y).0))
-            .count();
+        let slice = &raw[y as usize * stride + bar.left as usize * 3
+            ..y as usize * stride + bar.right as usize * 3];
+        let mut n = 0usize;
+        for &px in slice.as_chunks::<3>().0 {
+            if navy(px) {
+                n += 1;
+            }
+        }
         n as f32 / (bar.right - bar.left) as f32
     };
     let short = |b: &Bar| ((b.bottom - b.top) as f32) < 0.012 * u;

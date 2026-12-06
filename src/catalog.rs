@@ -199,35 +199,9 @@ impl Catalog {
         self.read_anew.load(Ordering::Relaxed)
     }
 
-    /// The icon `card` shows (see `IconMatcher::identify`), or as a card of the same look was told.
-    fn tell(
-        &self,
-        image: &RgbImage,
-        card: &grid::Card,
-        badge: Option<u32>,
-        candidates: &[usize],
-        missing: Option<usize>,
-    ) -> Result<usize, Vec<usize>> {
-        let look = IconMatcher::look(image, card, badge);
-        let mut key = look.bytes();
-        key.extend_from_slice(&missing.map_or(u64::MAX, |m| m as u64).to_le_bytes());
-        let earlier = self
-            .told
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_look
-            .get(&key)
-            .cloned();
-        if let Some(found) = earlier {
-            return found;
-        }
-        let found = self.matcher.identify_look(&look, candidates);
-        self.told_apart.fetch_add(1, Ordering::Relaxed);
-        self.told
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keep(key, found.clone());
-        found
+    /// Underlying icon matcher (used for backend parity tests and benchmarks).
+    pub fn matcher(&self) -> &IconMatcher {
+        &self.matcher
     }
 
     pub fn entries(&self) -> &[Item] {
@@ -250,6 +224,97 @@ impl Catalog {
         self.icon_keys
             .iter()
             .position(|keys| keys.iter().any(|k| k.1 == id))
+    }
+
+    /// Prepares and batch-identifies the cache-missed cards at indices `anew`.
+    fn read_anew_cards(
+        &self,
+        image: &RgbImage,
+        cards: &[grid::Card],
+        anew: &[usize],
+        counts: &Fonts,
+        missing: Option<usize>,
+    ) -> Vec<ReadCard> {
+        let candidates: Vec<usize> = (0..self.icon_keys.len())
+            .filter(|&i| Some(i) != missing)
+            .collect();
+        let missing_bytes = missing.map_or(u64::MAX, |m| m as u64).to_le_bytes();
+        let prep_card = |i: usize| {
+            let card = &cards[i];
+            let badge = grid::badge_bottom(image, card);
+            let look = IconMatcher::look(image, card, badge);
+            let mut key = look.bytes();
+            key.extend_from_slice(&missing_bytes);
+            let quantity = quantity::read(counts, image, card);
+            (badge, look, key, quantity)
+        };
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let per_thread = anew.len().div_ceil(threads).max(1);
+        let prepared: Vec<_> = if anew.len() <= 2 {
+            anew.iter().map(|&i| prep_card(i)).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = anew
+                    .chunks(per_thread)
+                    .map(|chunk| {
+                        let prep_card = &prep_card;
+                        scope.spawn(move || chunk.iter().map(|&i| prep_card(i)).collect::<Vec<_>>())
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .flat_map(|worker| worker.join().expect("a card worker panicked"))
+                    .collect()
+            })
+        };
+
+        let mut cached: Vec<Option<Result<usize, Vec<usize>>>> = {
+            let told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+            prepared
+                .iter()
+                .map(|(_, _, key, _)| told.by_look.get(key).cloned())
+                .collect()
+        };
+        let mut unique_looks = Vec::new();
+        let mut unique_keys: Vec<Vec<u8>> = Vec::new();
+        let mut slot_to_unique: Vec<Option<usize>> = vec![None; prepared.len()];
+        for (slot, (_, look, key, _)) in prepared.iter().enumerate() {
+            if cached[slot].is_some() {
+                continue;
+            }
+            if let Some(pos) = unique_keys.iter().position(|k| k == key) {
+                slot_to_unique[slot] = Some(pos);
+            } else {
+                let pos = unique_looks.len();
+                unique_looks.push(look.clone());
+                unique_keys.push(key.clone());
+                slot_to_unique[slot] = Some(pos);
+            }
+        }
+        if !unique_looks.is_empty() {
+            let matched = self.matcher.identify_looks(&unique_looks, &candidates);
+            self.told_apart.fetch_add(matched.len(), Ordering::Relaxed);
+            {
+                let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+                for (key, found) in unique_keys.into_iter().zip(&matched) {
+                    told.keep(key, found.clone());
+                }
+            }
+            for (slot, unique_idx) in slot_to_unique.into_iter().enumerate() {
+                if let Some(u) = unique_idx {
+                    cached[slot] = Some(matched[u].clone());
+                }
+            }
+        }
+        prepared
+            .into_iter()
+            .zip(cached)
+            .map(|((badge, _, _, quantity), told)| ReadCard {
+                told: told.unwrap_or_else(|| Err(Vec::new())),
+                badge,
+                quantity,
+            })
+            .collect()
     }
 
     /// Reads `cards` in reading order, as if the catalog lacked the entries
@@ -275,43 +340,12 @@ impl Catalog {
         };
         let anew: Vec<usize> = (0..cards.len()).filter(|&i| read[i].is_none()).collect();
         self.read_anew.fetch_add(anew.len(), Ordering::Relaxed);
-        let candidates: Vec<usize> = (0..self.icon_keys.len())
-            .filter(|&i| Some(i) != missing)
-            .collect();
-        let read_card = |i: usize| {
-            let card = &cards[i];
-            let badge = grid::badge_bottom(image, card);
-            ReadCard {
-                told: self.tell(image, card, badge, &candidates, missing),
-                badge,
-                quantity: quantity::read(counts, image, card),
-            }
-        };
-        // Cards are read independently, so more than a few share out over the CPU's cores.
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let per_thread = anew.len().div_ceil(threads).max(1);
-        let fresh: Vec<ReadCard> = if anew.len() <= 2 {
-            anew.iter().map(|&i| read_card(i)).collect()
-        } else {
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = anew
-                    .chunks(per_thread)
-                    .map(|chunk| {
-                        let read_card = &read_card;
-                        scope.spawn(move || chunk.iter().map(|&i| read_card(i)).collect::<Vec<_>>())
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .flat_map(|worker| worker.join().expect("a card worker panicked"))
-                    .collect()
-            })
-        };
-        {
+        if !anew.is_empty() {
+            let fresh = self.read_anew_cards(image, cards, &anew, counts, missing);
             let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
-            for (&i, fresh) in anew.iter().zip(fresh) {
-                reads.keep(drawn[i], fresh.clone());
-                read[i] = Some(fresh);
+            for (&i, card_read) in anew.iter().zip(fresh) {
+                reads.keep(drawn[i], card_read.clone());
+                read[i] = Some(card_read);
             }
         }
         let read: Vec<ReadCard> = read.into_iter().flatten().collect();

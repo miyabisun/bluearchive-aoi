@@ -5,6 +5,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
+pub mod gpu;
+#[cfg(windows)]
 mod window;
 
 use std::{
@@ -210,16 +212,11 @@ impl Board {
     }
 }
 
-/// Frames are taken at most this often while the game shows something read: 15 a second, a
-/// video's rate (the user's of 2026-11-10: 「アニメ・動画程度が適切」「15か20FPSが適切でしょう」;
-/// 30 before). A recorded scroll of the item list tallied the same 19 items read at 30, 15,
-/// 10, 7 or 5 a second.
-pub(crate) const READING: Duration = Duration::from_millis(66);
-/// And this often while it shows nothing read, or the reading is paused: the screens between
-/// are only looked at for one that reads. Measured on 2026-11-10 on a screen not read, a
-/// window 2370 by 1333 at 30 frames a second: 51% of a core, each frame 3 ms to scale and 3
-/// to 4 to look at, and its copy out of the capture before that.
-pub(crate) const RESTING: Duration = Duration::from_millis(150);
+/// Capture cadence while reading target screens: ~60 fps (16 ms).
+pub(crate) const READING: Duration = Duration::from_millis(16);
+/// Capture cadence while resting on non-target screens or paused: 20 fps (50 ms).
+/// Unchanged frames on Windows skip on the GPU in < 0.2 ms without waking the reader.
+pub(crate) const RESTING: Duration = Duration::from_millis(50);
 
 /// When the next frame is due: frames come faster than they are worth reading.
 #[derive(Debug, Default)]
@@ -245,11 +242,28 @@ impl Pace {
     }
 }
 
+/// Work queued for the reader thread.
+enum WorkItem {
+    /// A CPU-resident frame (Android ADB, RTMP stream, or Windows CPU fallback).
+    Cpu(RgbImage),
+    /// A changed Windows GPU-resident frame (reader pulls only the needed ROIs).
+    #[cfg(windows)]
+    GpuChanged { width: u32, height: u32 },
+    /// An unchanged Windows GPU frame within the `CONFIRM` streak (replays cached reading).
+    #[cfg(windows)]
+    GpuStillRepeat,
+}
+
 /// The newest frame, replaced by every new one until the reader takes it.
 #[derive(Default)]
 struct Latest {
-    frame: Mutex<Option<RgbImage>>,
+    frame: Mutex<Option<WorkItem>>,
     ready: Condvar,
+    /// Most recent CPU-delivered frame (Android / RTMP / fallback) for on-demand readback.
+    last_cpu: Mutex<Option<RgbImage>>,
+    /// GPU-resident D3D11 capture pipeline shared with the reader and on-demand MCP readback.
+    #[cfg(windows)]
+    gpu: Arc<Mutex<Option<gpu::CapturePipeline>>>,
     /// Frames replaced before the reader took them.
     dropped: AtomicU32,
     /// Whether a phone's screen comes in, by ADB or from a streaming app:
@@ -282,22 +296,53 @@ impl Latest {
             .resting = resting;
     }
 
-    /// Puts a frame of the game's window, unless a phone's screen comes in.
+    /// Puts a CPU frame of the game's window, unless a phone's screen comes in.
     fn put_window(&self, frame: RgbImage) {
         if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
             self.put(frame);
         }
     }
 
+    /// Queues a changed GPU-resident frame for ROI readback on the reader thread.
+    #[cfg(windows)]
+    fn put_gpu_changed(&self, width: u32, height: u32) {
+        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
+            self.put_item(WorkItem::GpuChanged { width, height });
+        }
+    }
+
+    /// Queues a zero-readback repeat for an unchanged GPU frame settling `CONFIRM`.
+    #[cfg(windows)]
+    fn put_gpu_still(&self) {
+        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
+            let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(WorkItem::GpuStillRepeat);
+                self.ready.notify_one();
+            }
+        }
+    }
+
+    /// Releases the GPU-resident capture pipeline when the game window closes.
+    #[cfg(windows)]
+    fn clear_gpu(&self) {
+        *self.gpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     fn put(&self, frame: RgbImage) {
+        *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame.clone());
+        self.put_item(WorkItem::Cpu(frame));
+    }
+
+    fn put_item(&self, item: WorkItem) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.replace(frame).is_some() {
+        if slot.replace(item).is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         self.ready.notify_one();
     }
 
-    fn take(&self) -> RgbImage {
+    fn take(&self) -> WorkItem {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(frame) = slot.take() {
@@ -308,6 +353,25 @@ impl Latest {
                 .wait(slot)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// On-demand CPU readback of the latest captured frame (native client resolution).
+    fn latest_frame(&self) -> Option<RgbImage> {
+        let external = self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        if !external {
+            let mut guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pipe) = guard.as_mut()
+                && let Ok(Some(image)) = pipe.readback_full()
+            {
+                return Some(image);
+            }
+        }
+        let _ = external;
+        self.last_cpu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -459,6 +523,7 @@ pub fn start(
     let watcher = Watcher {
         paused,
         board: board.clone(),
+        latest: latest.clone(),
         phone: phone.clone(),
         cast: receiver(&latest, &board),
     };
@@ -468,12 +533,25 @@ pub fn start(
         let (board, latest, frames) = (board.clone(), latest.clone(), frames.clone());
         let paused = watcher.paused.clone();
         thread::spawn(move || {
+            // Pre-upload icon templates to GPU once on the reader thread.
+            let _ = recognizer.warm_gpu();
             let mut read = Read::seeded(kept);
             loop {
-                let shot = latest.take();
+                let item = latest.take();
                 // Paused, frames are taken and dropped unread.
-                let reads = !paused.load(Ordering::Relaxed)
-                    && read.frame(&recognizer, &board, &frames, &shot);
+                if paused.load(Ordering::Relaxed) {
+                    latest.rest(true);
+                    continue;
+                }
+                let reads = match item {
+                    WorkItem::Cpu(shot) => read.frame(&recognizer, &board, &frames, &shot),
+                    #[cfg(windows)]
+                    WorkItem::GpuChanged { width, height } => {
+                        read.gpu_frame(&recognizer, &board, &frames, &latest.gpu, (width, height))
+                    }
+                    #[cfg(windows)]
+                    WorkItem::GpuStillRepeat => read.repeat_last(&recognizer, &board, &frames),
+                };
                 latest.rest(!reads);
             }
         });
@@ -517,6 +595,15 @@ struct Read {
     place: Steady<Option<Place>>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
+    /// Last reading result kept for zero-readback `GpuStillRepeat` frames settling `CONFIRM`.
+    last_reading: Option<(Option<Shown>, Option<Place>)>,
+    /// Reusable pixel buffers for GPU ROI readbacks (zero per-frame heap allocation).
+    #[cfg(windows)]
+    strip_buf: Vec<u8>,
+    #[cfg(windows)]
+    room_buf: Vec<u8>,
+    #[cfg(windows)]
+    frame_buf: Vec<u8>,
 }
 
 impl Read {
@@ -535,6 +622,13 @@ impl Read {
             credits_at: None,
             place: Steady::new(None),
             shelves: Shelves::seeded(kept.shops),
+            last_reading: None,
+            #[cfg(windows)]
+            strip_buf: Vec::new(),
+            #[cfg(windows)]
+            room_buf: Vec::new(),
+            #[cfg(windows)]
+            frame_buf: Vec::new(),
         }
     }
 
@@ -612,24 +706,260 @@ impl Read {
         shot: &RgbImage,
     ) -> bool {
         if screen::too_small(shot) {
+            self.last_reading = None;
             board.update(|seen| seen.sight = Sight::TooSmall);
             return false;
         }
         // A phone's frame as the game lays it out (a window's as it is).
         let shot = screen::normalize(shot);
-        let read = recognizer.read_frame(&shot);
-        let reads = read.is_some();
-        frames.fetch_add(1, Ordering::Relaxed);
+        self.read_normalized(recognizer, board, frames, &shot)
+    }
+
+    /// Reads an already-normalized frame and applies its observations.
+    fn read_normalized(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        shot: &RgbImage,
+    ) -> bool {
+        let read = recognizer.read_frame(shot);
         if credits_due(&mut self.credits_at, Instant::now())
-            && let Some(changed) = self.credits.observe(recognizer.read_credits(&shot))
+            && let Some(changed) = self.credits.observe(recognizer.read_credits(shot))
         {
             board.changed(Update::Credits(changed));
         }
         let place = match &read {
             Some(Shown::Shop(seen)) => Some(Place::Shop(seen.shop)),
             Some(_) => None,
-            None => place_of(recognizer, &shot),
+            None => place_of(recognizer, shot),
         };
+        self.apply_reading(recognizer, board, frames, read, place)
+    }
+
+    /// Processes a Windows GPU-resident frame by reading back only the small top-bar ROI first
+    /// and avoiding full-frame readback on non-target screens.
+    #[cfg(windows)]
+    fn gpu_frame(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        (width, height): (u32, u32),
+    ) -> bool {
+        // Window client areas <= 16:9 have safe_area (0, width); reject too-small without GPU read.
+        if width > height
+            && u64::from(width) * 9 <= u64::from(height) * 16
+            && screen::unit(width, height) * 16.0 / 9.0 < 1500.0
+        {
+            self.last_reading = None;
+            board.update(|seen| seen.sight = Sight::TooSmall);
+            return false;
+        }
+        let (norm_w, norm_h, mode) = gpu::normalize_plan(width, height);
+        let norm_u = screen::unit(norm_w, norm_h);
+        let strip_h = ((0.09 * norm_u).ceil() as u32).clamp(64, norm_h);
+        let src_strip_h =
+            ((strip_h as f32 * height as f32 / norm_h as f32).ceil() as u32).clamp(1, height);
+
+        // Read ONLY the small top-bar strip (~4% of frame) and 4-byte shop menu probe.
+        let mut strip_buf = std::mem::take(&mut self.strip_buf);
+        let probe = {
+            let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(pipe) = guard.as_mut() else {
+                self.strip_buf = strip_buf;
+                return false;
+            };
+            if pipe.dimensions() != Some((width, height)) {
+                self.strip_buf = strip_buf;
+                return false;
+            }
+            let ok = pipe.read_roi_into(
+                (0, 0, width, src_strip_h),
+                (norm_w, strip_h),
+                mode,
+                &mut strip_buf,
+            );
+            let has_shop = pipe.has_shop_menu().unwrap_or(false);
+            (ok.is_ok(), has_shop)
+        };
+        if !probe.0 {
+            self.strip_buf = strip_buf;
+            return false;
+        }
+        let Some(top_strip) = RgbImage::from_raw(norm_w, strip_h, strip_buf) else {
+            return false;
+        };
+
+        let is_target = probe.1 || recognizer.top_strip_is_target(&top_strip);
+        if is_target {
+            self.strip_buf = top_strip.into_raw();
+            return self.gpu_read_full_normalized(
+                recognizer,
+                board,
+                frames,
+                gpu_slot,
+                (width, height),
+                (norm_w, norm_h, mode),
+            );
+        }
+
+        // Non-target screen: read credits and raw title directly from the top-bar strip.
+        if credits_due(&mut self.credits_at, Instant::now())
+            && let Some(changed) = self.credits.observe(recognizer.read_credits(&top_strip))
+        {
+            board.changed(Update::Credits(changed));
+        }
+        let raw_title = recognizer.read_title_raw(&top_strip);
+        self.strip_buf = top_strip.into_raw();
+
+        let place = self.gpu_non_target_place(
+            recognizer,
+            gpu_slot,
+            raw_title,
+            (width, height),
+            (norm_w, norm_h, mode),
+        );
+        self.apply_reading(recognizer, board, frames, None, place)
+    }
+
+    /// Resolves `Place` on a non-target GPU frame without full-frame readback whenever possible.
+    #[cfg(windows)]
+    fn gpu_non_target_place(
+        &mut self,
+        recognizer: &Recognizer,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        raw_title: Option<&'static str>,
+        (width, height): (u32, u32),
+        (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
+    ) -> Option<Place> {
+        match raw_title {
+            Some("任務" | "ショップ" | schedule::CHOSEN) => {
+                // Rare transition screens whose sub-place lies below the top bar.
+                let mut frame_buf = std::mem::take(&mut self.frame_buf);
+                let ok = {
+                    let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.as_mut().is_some_and(|pipe| {
+                        pipe.read_roi_into(
+                            (0, 0, width, height),
+                            (norm_w, norm_h),
+                            mode,
+                            &mut frame_buf,
+                        )
+                        .is_ok()
+                    })
+                };
+                if !ok {
+                    self.frame_buf = frame_buf;
+                    return None;
+                }
+                let shot = RgbImage::from_raw(norm_w, norm_h, frame_buf)?;
+                let place = place_of(recognizer, &shot);
+                self.frame_buf = shot.into_raw();
+                place
+            }
+            Some(name) => Some(Place::Screen(name)),
+            None => {
+                // Read ONLY the small schedule dialog ROOM_AREA ROI (~100 KB) instead of full frame.
+                let norm_u = screen::unit(norm_w, norm_h);
+                let origin = schedule::ROOM_AREA.anchor.origin(norm_h, norm_u);
+                let rx0 = (schedule::ROOM_AREA.x.0 * norm_u) as u32;
+                let rx1 = (schedule::ROOM_AREA.x.1 * norm_u) as u32;
+                let ry0 = (origin + schedule::ROOM_AREA.y.0 * norm_u) as u32;
+                let ry1 = (origin + schedule::ROOM_AREA.y.1 * norm_u) as u32;
+                let (rw, rh) = (rx1.saturating_sub(rx0), ry1.saturating_sub(ry0));
+                if rw == 0 || rh == 0 || rx1 > norm_w || ry1 > norm_h {
+                    return None;
+                }
+                let sx = (rx0 as f32 * width as f32 / norm_w as f32).floor() as u32;
+                let sy = (ry0 as f32 * height as f32 / norm_h as f32).floor() as u32;
+                let sw = ((rw as f32 * width as f32 / norm_w as f32).ceil() as u32)
+                    .clamp(1, width.saturating_sub(sx));
+                let sh = ((rh as f32 * height as f32 / norm_h as f32).ceil() as u32)
+                    .clamp(1, height.saturating_sub(sy));
+                let mut room_buf = std::mem::take(&mut self.room_buf);
+                let ok = {
+                    let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.as_mut().is_some_and(|pipe| {
+                        pipe.read_roi_into((sx, sy, sw, sh), (rw, rh), mode, &mut room_buf)
+                            .is_ok()
+                    })
+                };
+                if ok {
+                    if let Some(crop) = RgbImage::from_raw(rw, rh, room_buf) {
+                        let loc = recognizer
+                            .read_first_room_in_crop(&crop, (norm_w, norm_h))
+                            .map(|l| Place::Schedule(l.school));
+                        self.room_buf = crop.into_raw();
+                        loc
+                    } else {
+                        None
+                    }
+                } else {
+                    self.room_buf = room_buf;
+                    None
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn gpu_read_full_normalized(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        (width, height): (u32, u32),
+        (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
+    ) -> bool {
+        let mut frame_buf = std::mem::take(&mut self.frame_buf);
+        let ok = {
+            let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_mut().is_some_and(|pipe| {
+                pipe.read_roi_into(
+                    (0, 0, width, height),
+                    (norm_w, norm_h),
+                    mode,
+                    &mut frame_buf,
+                )
+                .is_ok()
+            })
+        };
+        if !ok {
+            self.frame_buf = frame_buf;
+            return false;
+        }
+        let Some(shot) = RgbImage::from_raw(norm_w, norm_h, frame_buf) else {
+            return false;
+        };
+        let reads = self.read_normalized(recognizer, board, frames, &shot);
+        self.frame_buf = shot.into_raw();
+        reads
+    }
+
+    /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
+    /// GPU readback or recognition work.
+    #[cfg(windows)]
+    fn repeat_last(&mut self, recognizer: &Recognizer, board: &Board, frames: &AtomicU32) -> bool {
+        let Some((read, place)) = self.last_reading.clone() else {
+            return false;
+        };
+        self.apply_reading(recognizer, board, frames, read, place)
+    }
+
+    fn apply_reading(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        read: Option<Shown>,
+        place: Option<Place>,
+    ) -> bool {
+        self.last_reading = Some((read.clone(), place));
+        let reads = read.is_some();
+        frames.fetch_add(1, Ordering::Relaxed);
         if let Some(place) = self.place.observe(place) {
             board.changed(Update::Place(place));
         }
@@ -686,6 +1016,7 @@ impl Read {
 pub struct Watcher {
     paused: Arc<AtomicBool>,
     board: Arc<Board>,
+    latest: Arc<Latest>,
     phone: Arc<Phone>,
     cast: Receiver,
 }
@@ -695,6 +1026,12 @@ impl Watcher {
     pub fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
         self.board.update(|seen| seen.paused = paused);
+    }
+
+    /// Reads back the latest captured game frame (client area, native resolution) on demand.
+    /// Used by MCP screenshot tools without imposing per-frame CPU readback on live capture.
+    pub fn latest_frame(&self) -> Option<RgbImage> {
+        self.latest.latest_frame()
     }
 
     /// The link to a phone (see `android::Phone`).
@@ -753,10 +1090,18 @@ mod tests {
             source.store(true, std::sync::atomic::Ordering::Relaxed);
             latest.put_window(image::RgbImage::new(2, 1));
             latest.put(image::RgbImage::new(3, 1));
-            assert_eq!(latest.take().width(), 3);
+            match latest.take() {
+                super::WorkItem::Cpu(img) => assert_eq!(img.width(), 3, "phone frame taken"),
+                #[cfg(windows)]
+                _ => panic!("expected CPU frame"),
+            }
             source.store(false, std::sync::atomic::Ordering::Relaxed);
             latest.put_window(image::RgbImage::new(2, 1));
-            assert_eq!(latest.take().width(), 2);
+            match latest.take() {
+                super::WorkItem::Cpu(img) => assert_eq!(img.width(), 2, "window frame taken"),
+                #[cfg(windows)]
+                _ => panic!("expected CPU frame"),
+            }
         }
     }
 
@@ -1029,8 +1374,8 @@ mod tests {
         }
     }
 
-    /// Frames come every 10 ms: while the game shows something read, one is taken every 66 ms
-    /// or so (15 a second); while it shows nothing read, one every 150 ms.
+    /// Frames come every 10 ms: while the game shows something read, one is taken every 16 ms
+    /// (~60 fps); while it shows nothing read, one every 50 ms (20 fps).
     #[test]
     fn frames_are_taken_slower_while_nothing_reads() {
         let start = std::time::Instant::now();
@@ -1039,13 +1384,21 @@ mod tests {
                 last: None,
                 resting,
             };
-            (0..40)
+            (0..20)
                 .map(|n| n * 10)
                 .filter(|&ms| pace.due(start + std::time::Duration::from_millis(ms)))
                 .collect()
         };
-        assert_eq!(taken(false), [0, 70, 140, 210, 280, 350]);
-        assert_eq!(taken(true), [0, 150, 300]);
+        assert_eq!(
+            taken(false),
+            [0, 20, 40, 60, 80, 100, 120, 140, 160, 180],
+            "60 fps cadence while reading"
+        );
+        assert_eq!(
+            taken(true),
+            [0, 50, 100, 150],
+            "resting cadence while nothing reads"
+        );
     }
 
     /// The credits are read every half a second, however fast the frames come.

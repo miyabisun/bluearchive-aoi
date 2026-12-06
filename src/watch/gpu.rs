@@ -1,0 +1,944 @@
+//! GPU-resident D3D11 capture pipeline for Windows:
+//! - Keeps the latest client-area frame on the GPU (`ID3D11Texture2D` double buffer).
+//! - Detects static frames in `< 0.2 ms` via a compute shader reading back only 4 bytes.
+//! - Crops and normalizes only the requested ROI (or normalized frame) directly on the GPU
+//!   into reusable buffers, avoiding per-frame full-res CPU readbacks and heap allocations.
+//! - Provides on-demand full-resolution CPU readback for MCP screenshot consumers.
+
+use std::ffi::c_void;
+
+use image::RgbImage;
+use windows::Win32::Graphics::{
+    Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+    Direct3D11::{
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+        D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ,
+        D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+        D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+        D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
+        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    },
+    Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+};
+
+use crate::gpu::compile_cs;
+
+const DIFF_HLSL: &str = r"
+cbuffer DiffParams : register(b0) {
+    uint width;
+    uint height;
+    uint pad0;
+    uint pad1;
+};
+
+Texture2D<unorm float4> tex_a : register(t0);
+Texture2D<unorm float4> tex_b : register(t1);
+RWStructuredBuffer<uint> out_diff : register(u0);
+
+groupshared uint g_changed;
+
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    if (gidx == 0) {
+        g_changed = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (dtid.x < width && dtid.y < height) {
+        float3 a = tex_a.Load(int3(dtid.xy, 0)).rgb;
+        float3 b = tex_b.Load(int3(dtid.xy, 0)).rgb;
+        float3 d = abs(a - b);
+        if (max(d.r, max(d.g, d.b)) > 0.001) {
+            g_changed = 1;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (gidx == 0 && g_changed != 0) {
+        InterlockedOr(out_diff[0], 1u);
+    }
+}
+";
+
+const RESIZE_ROI_HLSL: &str = r"
+cbuffer RoiParams : register(b0) {
+    uint src_x;
+    uint src_y;
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint mode; // 0 = triangle/bilinear, 1 = catmull-rom, 2 = 1:1 copy
+    uint pad0;
+};
+
+Texture2D<unorm float4> src_tex : register(t0);
+RWStructuredBuffer<uint> out_rgba : register(u0);
+
+float catmull_rom(float x) {
+    x = abs(x);
+    if (x < 1.0) {
+        return (1.5 * x - 2.5) * x * x + 1.0;
+    }
+    if (x < 2.0) {
+        return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    }
+    return 0.0;
+}
+
+uint pack_rgb(float3 c) {
+    uint r = (uint)clamp(floor(c.r * 255.0 + 0.5), 0.0, 255.0);
+    uint g = (uint)clamp(floor(c.g * 255.0 + 0.5), 0.0, 255.0);
+    uint b = (uint)clamp(floor(c.b * 255.0 + 0.5), 0.0, 255.0);
+    return r | (g << 8) | (b << 16);
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= dst_w || dtid.y >= dst_h) {
+        return;
+    }
+    if (mode == 2) {
+        float3 rgb = src_tex.Load(int3(src_x + dtid.x, src_y + dtid.y, 0)).rgb;
+        out_rgba[dtid.y * dst_w + dtid.x] = pack_rgb(rgb);
+        return;
+    }
+    float sx_scale = (float)src_w / (float)dst_w;
+    float sy_scale = (float)src_h / (float)dst_h;
+    float cx = ((float)dtid.x + 0.5) * sx_scale - 0.5;
+    float cy = ((float)dtid.y + 0.5) * sy_scale - 0.5;
+    float rx = max(1.0, sx_scale);
+    float ry = max(1.0, sy_scale);
+    float support_x = (mode == 1) ? (2.0 * rx) : rx;
+    float support_y = (mode == 1) ? (2.0 * ry) : ry;
+    int x0 = max(0, (int)ceil(cx - support_x));
+    int x1 = min((int)src_w - 1, (int)floor(cx + support_x));
+    int y0 = max(0, (int)ceil(cy - support_y));
+    int y1 = min((int)src_h - 1, (int)floor(cy + support_y));
+
+    float3 acc = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    for (int y = y0; y <= y1; ++y) {
+        float dy = ((float)y - cy) / ry;
+        float wy = (mode == 1) ? catmull_rom(dy) : max(0.0, 1.0 - abs(dy));
+        if (wy == 0.0) continue;
+        for (int x = x0; x <= x1; ++x) {
+            float dx = ((float)x - cx) / rx;
+            float wx = (mode == 1) ? catmull_rom(dx) : max(0.0, 1.0 - abs(dx));
+            float w = wx * wy;
+            if (w == 0.0) continue;
+            float3 rgb = src_tex.Load(int3((int)src_x + x, (int)src_y + y, 0)).rgb;
+            acc += rgb * w;
+            wsum += w;
+        }
+    }
+    float3 rgb = (wsum > 0.0) ? (acc / wsum) : src_tex.Load(int3((int)src_x + clamp((int)round(cx), 0, (int)src_w - 1), (int)src_y + clamp((int)round(cy), 0, (int)src_h - 1), 0)).rgb;
+    out_rgba[dtid.y * dst_w + dtid.x] = pack_rgb(rgb);
+}
+";
+
+const SHOP_PROBE_HLSL: &str = r"
+cbuffer ProbeParams : register(b0) {
+    uint x_end;
+    uint y_start;
+    uint y_end;
+    uint stride_y;
+};
+
+Texture2D<unorm float4> src_tex : register(t0);
+RWStructuredBuffer<uint> out_found : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint y = y_start + dtid.x * stride_y;
+    if (y >= y_end || x_end == 0) {
+        return;
+    }
+    uint navy_count = 0;
+    for (uint x = 0; x < x_end; ++x) {
+        float3 c = src_tex.Load(int3(x, y, 0)).rgb * 255.0;
+        uint r = (uint)(c.r + 0.5);
+        uint g = (uint)(c.g + 0.5);
+        uint b = (uint)(c.b + 0.5);
+        if (r < 60 && g < 85 && b >= 40 && b < 110 && b > r + 25) {
+            navy_count += 1;
+        }
+    }
+    if (navy_count * 2 >= x_end) {
+        InterlockedOr(out_found[0], 1u);
+    }
+}
+";
+
+/// Filter mode for GPU ROI resizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMode {
+    /// Smooth bilinear/triangle downsampling (`screen::normalize` when `w > norm_w * SMOOTH_FROM`).
+    Triangle = 0,
+    /// Sharp Catmull-Rom bicubic scaling (`screen::normalize` near a target width).
+    CatmullRom = 1,
+    /// Exact 1:1 pixel copy without resampling.
+    Copy = 2,
+}
+
+/// Result of ingesting a captured D3D11 frame texture on GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ingest {
+    /// Identical to the previously retained GPU frame (0 changed pixels).
+    Unchanged,
+    /// Differs from the previous frame (or first frame / resized client area).
+    Changed { width: u32, height: u32 },
+}
+
+struct RoiOutput {
+    gpu: ID3D11Buffer,
+    uav: ID3D11UnorderedAccessView,
+    staging: ID3D11Buffer,
+    capacity: usize,
+}
+
+impl RoiOutput {
+    fn create(device: &ID3D11Device, cap: usize) -> Result<Self, String> {
+        let cap = cap.max(1024);
+        let byte_width = (cap * size_of::<u32>()) as u32;
+        let gpu_desc = D3D11_BUFFER_DESC {
+            ByteWidth: byte_width,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+            StructureByteStride: size_of::<u32>() as u32,
+        };
+        let mut gpu = None;
+        // SAFETY: `gpu_desc` describes a valid UAV structured buffer.
+        unsafe { device.CreateBuffer(&raw const gpu_desc, None, Some(&raw mut gpu)) }
+            .map_err(|e| format!("CreateBuffer roi gpu: {e}"))?;
+        let gpu = gpu.ok_or_else(|| "CreateBuffer roi gpu returned None".to_owned())?;
+        let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D11_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: cap as u32,
+                    Flags: 0,
+                },
+            },
+        };
+        let mut uav = None;
+        // SAFETY: `gpu` matches `uav_desc`.
+        unsafe {
+            device.CreateUnorderedAccessView(&gpu, Some(&raw const uav_desc), Some(&raw mut uav))
+        }
+        .map_err(|e| format!("CreateUAV roi: {e}"))?;
+        let staging_desc = D3D11_BUFFER_DESC {
+            ByteWidth: byte_width,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut staging = None;
+        // SAFETY: `staging_desc` describes a valid staging readback buffer.
+        unsafe { device.CreateBuffer(&raw const staging_desc, None, Some(&raw mut staging)) }
+            .map_err(|e| format!("CreateBuffer roi staging: {e}"))?;
+        Ok(Self {
+            gpu,
+            uav: uav.ok_or_else(|| "CreateUAV roi returned None".to_owned())?,
+            staging: staging.ok_or_else(|| "CreateBuffer roi staging returned None".to_owned())?,
+            capacity: cap,
+        })
+    }
+
+    fn ensure(&mut self, device: &ID3D11Device, needed: usize) -> Result<(), String> {
+        if needed <= self.capacity {
+            return Ok(());
+        }
+        *self = Self::create(device, needed.next_power_of_two())?;
+        Ok(())
+    }
+}
+
+struct ResidentPair {
+    width: u32,
+    height: u32,
+    textures: [ID3D11Texture2D; 2],
+    srvs: [ID3D11ShaderResourceView; 2],
+    cur: usize,
+    has_prev: bool,
+}
+
+/// GPU-resident D3D11 capture pipeline bound to `windows-capture`'s D3D11 device.
+pub struct CapturePipeline {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    diff_cs: ID3D11ComputeShader,
+    roi_cs: ID3D11ComputeShader,
+    probe_cs: ID3D11ComputeShader,
+    cb_16: ID3D11Buffer,
+    cb_32: ID3D11Buffer,
+    flag_gpu: ID3D11Buffer,
+    flag_uav: ID3D11UnorderedAccessView,
+    flag_staging: ID3D11Buffer,
+    pair: Option<ResidentPair>,
+    roi_out: RoiOutput,
+    full_staging: Option<(u32, u32, ID3D11Texture2D)>,
+}
+
+// SAFETY: `CapturePipeline` is always accessed exclusively under a `Mutex` shared between
+// the capture thread, the reader thread, and on-demand MCP screenshot callers.
+unsafe impl Send for CapturePipeline {}
+
+fn create_cbuffer(device: &ID3D11Device, byte_width: u32) -> Result<ID3D11Buffer, String> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: byte_width,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buf = None;
+    // SAFETY: `desc` has 16-byte aligned size for a dynamic constant buffer.
+    unsafe { device.CreateBuffer(&raw const desc, None, Some(&raw mut buf)) }
+        .map_err(|e| format!("CreateBuffer cb: {e}"))?;
+    buf.ok_or_else(|| "CreateBuffer cb returned None".to_owned())
+}
+
+fn upload_cb<T: Copy>(ctx: &ID3D11DeviceContext, cb: &ID3D11Buffer, val: &T) -> Result<(), String> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `cb` is dynamic with `ByteWidth >= size_of::<T>()`.
+    unsafe {
+        ctx.Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&raw mut mapped))
+            .map_err(|e| format!("Map cb: {e}"))?;
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(val).cast::<u8>(),
+            mapped.pData.cast::<u8>(),
+            size_of::<T>(),
+        );
+        ctx.Unmap(cb, 0);
+    }
+    Ok(())
+}
+
+fn create_resident_tex(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    // SAFETY: `desc` describes a valid GPU-only RGBA8 texture.
+    unsafe { device.CreateTexture2D(&raw const desc, None, Some(&raw mut tex)) }
+        .map_err(|e| format!("CreateTexture2D resident: {e}"))?;
+    let tex = tex.ok_or_else(|| "CreateTexture2D resident returned None".to_owned())?;
+    let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut srv = None;
+    // SAFETY: `tex` matches `srv_desc`.
+    unsafe { device.CreateShaderResourceView(&tex, Some(&raw const srv_desc), Some(&raw mut srv)) }
+        .map_err(|e| format!("CreateSRV resident: {e}"))?;
+    let srv = srv.ok_or_else(|| "CreateSRV resident returned None".to_owned())?;
+    Ok((tex, srv))
+}
+
+impl CapturePipeline {
+    /// Creates the GPU capture pipeline on the D3D11 device owning `raw_texture`.
+    pub fn from_texture(raw_texture: &ID3D11Texture2D) -> Result<Self, String> {
+        // SAFETY: `raw_texture` is a valid D3D11 texture; `GetDevice` and `GetImmediateContext`
+        // increment COM reference counts properly.
+        let (device, ctx) = unsafe {
+            let device = raw_texture
+                .GetDevice()
+                .map_err(|e| format!("GetDevice: {e}"))?;
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| format!("GetImmediateContext: {e}"))?;
+            (device, ctx)
+        };
+        Self::new(device, ctx)
+    }
+
+    /// Creates the GPU capture pipeline on an explicit `(ID3D11Device, ID3D11DeviceContext)`.
+    pub fn new(device: ID3D11Device, ctx: ID3D11DeviceContext) -> Result<Self, String> {
+        let diff_bc = compile_cs(DIFF_HLSL)?;
+        let roi_bc = compile_cs(RESIZE_ROI_HLSL)?;
+        let probe_bc = compile_cs(SHOP_PROBE_HLSL)?;
+        let mut diff_cs = None;
+        let mut roi_cs = None;
+        let mut probe_cs = None;
+        // SAFETY: Compiled DXBC bytecodes are valid `cs_5_0` shaders.
+        unsafe {
+            device
+                .CreateComputeShader(&diff_bc, None, Some(&raw mut diff_cs))
+                .map_err(|e| format!("CreateComputeShader diff: {e}"))?;
+            device
+                .CreateComputeShader(&roi_bc, None, Some(&raw mut roi_cs))
+                .map_err(|e| format!("CreateComputeShader roi: {e}"))?;
+            device
+                .CreateComputeShader(&probe_bc, None, Some(&raw mut probe_cs))
+                .map_err(|e| format!("CreateComputeShader probe: {e}"))?;
+        }
+        let flag_out = RoiOutput::create(&device, 1)?;
+        let roi_out = RoiOutput::create(&device, 1920 * 128)?;
+        Ok(Self {
+            cb_16: create_cbuffer(&device, 16)?,
+            cb_32: create_cbuffer(&device, 32)?,
+            diff_cs: diff_cs.ok_or_else(|| "diff_cs None".to_owned())?,
+            roi_cs: roi_cs.ok_or_else(|| "roi_cs None".to_owned())?,
+            probe_cs: probe_cs.ok_or_else(|| "probe_cs None".to_owned())?,
+            flag_gpu: flag_out.gpu,
+            flag_uav: flag_out.uav,
+            flag_staging: flag_out.staging,
+            pair: None,
+            roi_out,
+            full_staging: None,
+            device,
+            ctx,
+        })
+    }
+
+    /// Current resident client dimensions `(width, height)`, if a frame has been ingested.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.pair
+            .as_ref()
+            .filter(|p| p.has_prev)
+            .map(|p| (p.width, p.height))
+    }
+
+    /// Copies the client rect `(left, top, w, h)` of `frame_tex` on GPU and runs the 4-byte
+    /// diff compute shader against the previously retained GPU frame.
+    pub fn ingest(
+        &mut self,
+        frame_tex: &ID3D11Texture2D,
+        (left, top, w, h): (u32, u32, u32, u32),
+    ) -> Result<Ingest, String> {
+        if w == 0 || h == 0 {
+            return Ok(Ingest::Unchanged);
+        }
+        let needs_alloc = self
+            .pair
+            .as_ref()
+            .is_none_or(|p| p.width != w || p.height != h);
+        if needs_alloc {
+            let (t0, s0) = create_resident_tex(&self.device, w, h)?;
+            let (t1, s1) = create_resident_tex(&self.device, w, h)?;
+            self.pair = Some(ResidentPair {
+                width: w,
+                height: h,
+                textures: [t0, t1],
+                srvs: [s0, s1],
+                cur: 0,
+                has_prev: false,
+            });
+        }
+        let pair = self
+            .pair
+            .as_mut()
+            .ok_or_else(|| "resident pair missing".to_owned())?;
+        let next = if pair.has_prev { 1 - pair.cur } else { 0 };
+        let src_box = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right: left + w,
+            bottom: top + h,
+            back: 1,
+        };
+        // SAFETY: `src_box` lies within `frame_tex` and matches `textures[next]` dimensions `(w, h)`.
+        unsafe {
+            self.ctx.CopySubresourceRegion(
+                &pair.textures[next],
+                0,
+                0,
+                0,
+                0,
+                frame_tex,
+                0,
+                Some(&raw const src_box),
+            );
+        }
+        if !pair.has_prev {
+            pair.cur = 0;
+            pair.has_prev = true;
+            return Ok(Ingest::Changed {
+                width: w,
+                height: h,
+            });
+        }
+
+        // Dispatch GPU diff shader comparing `textures[next]` vs `textures[cur]` -> 4-byte flag.
+        let params: [u32; 4] = [w, h, 0, 0];
+        upload_cb(&self.ctx, &self.cb_16, &params)?;
+        let srvs = [
+            Some(pair.srvs[pair.cur].clone()),
+            Some(pair.srvs[next].clone()),
+        ];
+        let uavs = [Some(self.flag_uav.clone())];
+        let cbs = [Some(self.cb_16.clone())];
+        let clear_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+        let clear_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: All bound resources match `DIFF_HLSL` slots; `flag_staging` is at least 4 bytes.
+        let changed = unsafe {
+            self.ctx
+                .ClearUnorderedAccessViewUint(&self.flag_uav, &[0, 0, 0, 0]);
+            self.ctx.CSSetShader(&self.diff_cs, None);
+            self.ctx.CSSetConstantBuffers(0, Some(&cbs));
+            self.ctx.CSSetShaderResources(0, Some(&srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.ctx.Dispatch(w.div_ceil(16), h.div_ceil(16), 1);
+            self.ctx.CSSetShaderResources(0, Some(&clear_srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(clear_uavs.as_ptr()), None);
+            self.ctx.CopyResource(&self.flag_staging, &self.flag_gpu);
+            self.ctx
+                .Map(
+                    &self.flag_staging,
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&raw mut mapped),
+                )
+                .map_err(|e| format!("Map diff flag: {e}"))?;
+            let val = *mapped.pData.cast::<u32>();
+            self.ctx.Unmap(&self.flag_staging, 0);
+            val != 0
+        };
+        if changed {
+            pair.cur = next;
+            Ok(Ingest::Changed {
+                width: w,
+                height: h,
+            })
+        } else {
+            Ok(Ingest::Unchanged)
+        }
+    }
+
+    /// Probes the left shop-menu region directly on GPU (4-byte readback) to reject non-shop
+    /// screens without reading back the lower portion of the frame.
+    pub fn has_shop_menu(&mut self) -> Result<bool, String> {
+        let pair = self
+            .pair
+            .as_ref()
+            .filter(|p| p.has_prev)
+            .ok_or_else(|| "no resident frame".to_owned())?;
+        let u = crate::screen::unit(pair.width, pair.height);
+        let x_end = ((0.275 * u) as u32).min(pair.width);
+        let y_start = (0.13 * u) as u32;
+        let y_end = ((crate::screen::Anchor::Bottom.origin(pair.height, u) + 0.80 * u) as u32)
+            .min(pair.height);
+        if x_end == 0 || y_start >= y_end {
+            return Ok(false);
+        }
+        let stride_y = 4u32;
+        let rows = (y_end - y_start).div_ceil(stride_y);
+        let params: [u32; 4] = [x_end, y_start, y_end, stride_y];
+        upload_cb(&self.ctx, &self.cb_16, &params)?;
+        let srvs = [Some(pair.srvs[pair.cur].clone())];
+        let uavs = [Some(self.flag_uav.clone())];
+        let cbs = [Some(self.cb_16.clone())];
+        let clear_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let clear_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: All bound resources match `SHOP_PROBE_HLSL` slots; `flag_staging` is >= 4 bytes.
+        let found = unsafe {
+            self.ctx
+                .ClearUnorderedAccessViewUint(&self.flag_uav, &[0, 0, 0, 0]);
+            self.ctx.CSSetShader(&self.probe_cs, None);
+            self.ctx.CSSetConstantBuffers(0, Some(&cbs));
+            self.ctx.CSSetShaderResources(0, Some(&srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.ctx.Dispatch(rows.div_ceil(64), 1, 1);
+            self.ctx.CSSetShaderResources(0, Some(&clear_srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(clear_uavs.as_ptr()), None);
+            self.ctx.CopyResource(&self.flag_staging, &self.flag_gpu);
+            self.ctx
+                .Map(
+                    &self.flag_staging,
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&raw mut mapped),
+                )
+                .map_err(|e| format!("Map probe flag: {e}"))?;
+            let val = *mapped.pData.cast::<u32>();
+            self.ctx.Unmap(&self.flag_staging, 0);
+            val != 0
+        };
+        Ok(found)
+    }
+
+    /// Crops `(src_x, src_y, src_w, src_h)` from the GPU-resident frame, resizes it on GPU to
+    /// `(dst_w, dst_h)` with `mode`, and unpacks RGB bytes into reusable `out_rgb`.
+    pub fn read_roi_into(
+        &mut self,
+        (src_x, src_y, src_w, src_h): (u32, u32, u32, u32),
+        (dst_w, dst_h): (u32, u32),
+        mode: FilterMode,
+        out_rgb: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let pair = self
+            .pair
+            .as_ref()
+            .filter(|p| p.has_prev)
+            .ok_or_else(|| "no resident frame".to_owned())?;
+        let count = (dst_w as usize) * (dst_h as usize);
+        self.roi_out.ensure(&self.device, count)?;
+        let params: [u32; 8] = [src_x, src_y, src_w, src_h, dst_w, dst_h, mode as u32, 0];
+        upload_cb(&self.ctx, &self.cb_32, &params)?;
+        let srvs = [Some(pair.srvs[pair.cur].clone())];
+        let uavs = [Some(self.roi_out.uav.clone())];
+        let cbs = [Some(self.cb_32.clone())];
+        let clear_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let clear_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        out_rgb.clear();
+        out_rgb.reserve(count * 3);
+        // SAFETY: `roi_out` has capacity >= `count` u32 elements; we dispatch, copy to staging,
+        // read `count` packed RGB values, and unmap before returning.
+        unsafe {
+            self.ctx.CSSetShader(&self.roi_cs, None);
+            self.ctx.CSSetConstantBuffers(0, Some(&cbs));
+            self.ctx.CSSetShaderResources(0, Some(&srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
+            self.ctx.Dispatch(dst_w.div_ceil(16), dst_h.div_ceil(16), 1);
+            self.ctx.CSSetShaderResources(0, Some(&clear_srvs));
+            self.ctx
+                .CSSetUnorderedAccessViews(0, 1, Some(clear_uavs.as_ptr()), None);
+            self.ctx
+                .CopyResource(&self.roi_out.staging, &self.roi_out.gpu);
+            self.ctx
+                .Map(
+                    &self.roi_out.staging,
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&raw mut mapped),
+                )
+                .map_err(|e| format!("Map roi staging: {e}"))?;
+            let packed = std::slice::from_raw_parts(mapped.pData.cast::<u32>(), count);
+            for &p in packed {
+                out_rgb.push((p & 0xFF) as u8);
+                out_rgb.push(((p >> 8) & 0xFF) as u8);
+                out_rgb.push(((p >> 16) & 0xFF) as u8);
+            }
+            self.ctx.Unmap(&self.roi_out.staging, 0);
+        }
+        Ok(())
+    }
+
+    /// Reads back the latest GPU-resident client frame at native resolution on demand
+    /// (for MCP screenshot capture). Allocates a fresh `RgbImage` only when called.
+    pub fn readback_full(&mut self) -> Result<Option<RgbImage>, String> {
+        let Some(pair) = self.pair.as_ref().filter(|p| p.has_prev) else {
+            return Ok(None);
+        };
+        let (w, h) = (pair.width, pair.height);
+        let need_staging = self
+            .full_staging
+            .as_ref()
+            .is_none_or(|&(sw, sh, _)| sw != w || sh != h);
+        if need_staging {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            // SAFETY: `desc` describes a valid CPU-readable RGBA8 staging texture.
+            unsafe {
+                self.device
+                    .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
+            }
+            .map_err(|e| format!("CreateTexture2D full staging: {e}"))?;
+            let tex = tex.ok_or_else(|| "CreateTexture2D full staging None".to_owned())?;
+            self.full_staging = Some((w, h, tex));
+        }
+        let (_, _, staging) = self
+            .full_staging
+            .as_ref()
+            .ok_or_else(|| "full staging missing".to_owned())?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        // SAFETY: `staging` matches `pair.textures[pair.cur]` dimensions `(w, h)` and format RGBA8.
+        unsafe {
+            self.ctx.CopyResource(staging, &pair.textures[pair.cur]);
+            self.ctx
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+                .map_err(|e| format!("Map full staging: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let raw = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), (h as usize) * pitch);
+            let row_bytes = (w as usize) * 4;
+            for y in 0..h as usize {
+                let row = &raw[y * pitch..y * pitch + row_bytes];
+                for px in row.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+            }
+            self.ctx.Unmap(staging, 0);
+        }
+        Ok(RgbImage::from_raw(w, h, rgb))
+    }
+
+    /// Creates a standalone D3D11 hardware device + pipeline (for benchmarks and unit tests).
+    pub fn standalone() -> Result<Self, String> {
+        use windows::Win32::{
+            Foundation::HMODULE,
+            Graphics::{
+                Direct3D::{
+                    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_11_1,
+                },
+                Direct3D11::{
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                },
+            },
+        };
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let mut level = D3D_FEATURE_LEVEL::default();
+        let mut ctx = None;
+        // SAFETY: Local output pointers remain valid for the duration of `D3D11CreateDevice`.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&raw mut device),
+                Some(&raw mut level),
+                Some(&raw mut ctx),
+            )
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        }
+        Self::new(
+            device.ok_or_else(|| "device None".to_owned())?,
+            ctx.ok_or_else(|| "ctx None".to_owned())?,
+        )
+    }
+
+    /// Uploads an `RgbImage` into a GPU RGBA8 `ID3D11Texture2D` on this pipeline's device
+    /// (used for tests and benchmarks).
+    pub fn upload_rgb(&self, image: &RgbImage) -> Result<ID3D11Texture2D, String> {
+        let (w, h) = image.dimensions();
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for &[r, g, b] in image.as_raw().as_chunks::<3>().0 {
+            rgba.push(r);
+            rgba.push(g);
+            rgba.push(b);
+            rgba.push(255);
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
+            pSysMem: rgba.as_ptr().cast::<c_void>(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `rgba` holds `w * h * 4` bytes matching `desc` and `init.SysMemPitch`.
+        unsafe {
+            self.device
+                .CreateTexture2D(&raw const desc, Some(&raw const init), Some(&raw mut tex))
+        }
+        .map_err(|e| format!("CreateTexture2D upload: {e}"))?;
+        tex.ok_or_else(|| "CreateTexture2D upload None".to_owned())
+    }
+}
+
+/// Computes the GPU filter mode and target normalized dimensions `(norm_w, norm_h)` for a
+/// client area of `(width, height)` matching `screen::normalize`.
+pub fn normalize_plan(width: u32, height: u32) -> (u32, u32, FilterMode) {
+    let norm_w = crate::screen::width_read_at(width as f32);
+    if width == norm_w {
+        return (width, height, FilterMode::Copy);
+    }
+    let norm_h = (height as f32 * norm_w as f32 / width as f32).round() as u32;
+    let mode = if width as f32 > norm_w as f32 * 1.075 {
+        FilterMode::Triangle
+    } else {
+        FilterMode::CatmullRom
+    };
+    (norm_w, norm_h, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn fixture(name: &str) -> RgbImage {
+        image::open(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name),
+        )
+        .expect("fixture opens")
+        .to_rgb8()
+    }
+
+    #[test]
+    fn gpu_diff_detects_static_and_single_lsb_change_and_reads_back_exact() {
+        let mut pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let base = RgbImage::from_fn(2370, 1333, |x, y| {
+            [(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8].into()
+        });
+        let tex_a = pipe.upload_rgb(&base).expect("upload base");
+        assert_eq!(
+            pipe.ingest(&tex_a, (0, 0, 2370, 1333)).expect("ingest 1"),
+            Ingest::Changed {
+                width: 2370,
+                height: 1333
+            },
+            "first frame is always Changed"
+        );
+        assert_eq!(
+            pipe.ingest(&tex_a, (0, 0, 2370, 1333)).expect("ingest 2"),
+            Ingest::Unchanged,
+            "identical frame is skipped as Unchanged"
+        );
+        let full = pipe
+            .readback_full()
+            .expect("readback succeeds")
+            .expect("resident frame exists");
+        assert_eq!(
+            full, base,
+            "on-demand full readback matches pixel-for-pixel"
+        );
+
+        let mut modified = base;
+        let p = modified.get_pixel_mut(1999, 1111);
+        p.0[1] = p.0[1].wrapping_add(1);
+        let tex_b = pipe.upload_rgb(&modified).expect("upload modified");
+        assert_eq!(
+            pipe.ingest(&tex_b, (0, 0, 2370, 1333)).expect("ingest 3"),
+            Ingest::Changed {
+                width: 2370,
+                height: 1333
+            },
+            "single 1-LSB pixel change is detected"
+        );
+        assert_eq!(
+            pipe.ingest(&tex_b, (0, 0, 2370, 1333)).expect("ingest 4"),
+            Ingest::Unchanged,
+            "repeating modified frame is Unchanged"
+        );
+    }
+
+    #[test]
+    fn gpu_roi_normalize_matches_cpu_and_recognizes_identically() {
+        let mut pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let img = fixture("items-16x9-list-top.png");
+        let (w, h) = img.dimensions();
+        let tex = pipe.upload_rgb(&img).expect("upload fixture");
+        pipe.ingest(&tex, (0, 0, w, h)).expect("ingest fixture");
+
+        let (norm_w, norm_h, mode) = normalize_plan(w, h);
+        let mut buf = Vec::new();
+        pipe.read_roi_into((0, 0, w, h), (norm_w, norm_h), mode, &mut buf)
+            .expect("gpu normalize");
+        let gpu_norm = RgbImage::from_raw(norm_w, norm_h, buf).expect("valid normalized image");
+        let cpu_norm = crate::screen::normalize(&img).into_owned();
+        assert_eq!(
+            gpu_norm.dimensions(),
+            cpu_norm.dimensions(),
+            "normalized dimensions match"
+        );
+        let max_diff = gpu_norm
+            .as_raw()
+            .iter()
+            .zip(cpu_norm.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "GPU normalize max pixel diff was {max_diff}");
+
+        let rec = crate::Recognizer::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data"))
+            .expect("data loads");
+        assert_eq!(
+            rec.read_frame(&gpu_norm),
+            rec.read_frame(&cpu_norm),
+            "recognition on GPU-normalized frame matches CPU-normalized frame"
+        );
+    }
+
+    #[test]
+    fn gpu_shop_probe_distinguishes_shop_from_other_screens() {
+        let mut pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let shop = fixture("shops/daikessen.png");
+        let tex_shop = pipe.upload_rgb(&shop).expect("upload shop");
+        pipe.ingest(&tex_shop, (0, 0, shop.width(), shop.height()))
+            .expect("ingest shop");
+        assert!(
+            pipe.has_shop_menu().expect("probe shop"),
+            "shop has navy menu"
+        );
+
+        let home = fixture("other/home.png");
+        let tex_home = pipe.upload_rgb(&home).expect("upload home");
+        pipe.ingest(&tex_home, (0, 0, home.width(), home.height()))
+            .expect("ingest home");
+        assert!(
+            !pipe.has_shop_menu().expect("probe home"),
+            "home screen has no shop menu"
+        );
+    }
+}

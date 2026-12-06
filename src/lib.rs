@@ -16,6 +16,7 @@ pub mod cursor;
 pub mod equipment;
 pub mod export;
 pub mod glyph;
+pub mod gpu;
 pub mod grid;
 pub mod ground;
 pub mod icon;
@@ -200,17 +201,17 @@ pub struct Recognizer {
     equipment: Catalog,
     /// The references of the lists' counts (see `quantity`).
     counts: glyph::Fonts,
-    /// The sort buttons in the default order (`data/sort-default.png`).
-    sort_template: RgbImage,
-    /// Each list's screen title (`data/title-*.png`).
-    titles: Vec<(List, RgbImage)>,
+    /// The sort buttons in the default order (`data/sort-default.png`), pre-normalized.
+    sort_template: screen::PreparedSort,
+    /// Each list's screen title (`data/title-*.png`), pre-normalized.
+    list_kinds: [List; 2],
+    /// Pre-normalized titles in order: `[Items, Equipment, Student]`.
+    all_titles: [screen::PreparedTemplate; 3],
     students: Vec<(i64, String)>,
     /// The ids of Aoi's own whose students SchaleDB now lists, with SchaleDB's.
     renamed: Vec<(i64, i64)>,
-    /// The student screen's title and its selected "基本情報" tab.
-    /// The student screen's title, its selected 基本情報 tab, and the same tab
-    /// while another is selected.
-    student_screen: (RgbImage, RgbImage, RgbImage),
+    /// The student screen's selected 基本情報 tab, and the same tab while another is selected.
+    student_tabs: (screen::PreparedTemplate, screen::PreparedTemplate),
     /// The references of the texts read, at each of `screen::WIDTHS`, the
     /// window's first.
     texts: Vec<Texts>,
@@ -348,17 +349,18 @@ impl Recognizer {
             boxes: json(read, "schaledb/boxes.json")?,
             equipment: equipment::catalog(read)?,
             counts: bank(glyph::bank::COUNTS.0, glyph::bank::COUNTS.1)?.fonts(),
-            sort_template: template("sort-default.png")?,
-            titles: vec![
-                (List::Items, template("title-items.png")?),
-                (List::Equipment, template("title-equipment.png")?),
+            sort_template: screen::PreparedSort::new(&template("sort-default.png")?),
+            list_kinds: [List::Items, List::Equipment],
+            all_titles: [
+                screen::PreparedTemplate::new(&template("title-items.png")?),
+                screen::PreparedTemplate::new(&template("title-equipment.png")?),
+                screen::PreparedTemplate::new(&template("title-students.png")?),
             ],
             students,
             renamed,
-            student_screen: (
-                template("title-students.png")?,
-                template("student-tab.png")?,
-                template("student-tab-other.png")?,
+            student_tabs: (
+                screen::PreparedTemplate::new(&template("student-tab.png")?),
+                screen::PreparedTemplate::new(&template("student-tab-other.png")?),
             ),
             texts,
         })
@@ -383,6 +385,14 @@ impl Recognizer {
         ]
         .into_iter()
         .find_map(|(name, kind)| self.prices.is_kind(entry.id, name).then_some(kind))
+    }
+
+    /// Pre-uploads icon templates for items, equipment, and shops to the GPU backend.
+    pub fn warm_gpu(&self) -> bool {
+        let a = self.items.matcher().warm_gpu();
+        let b = self.equipment.matcher().warm_gpu();
+        let c = self.goods.warm_gpu();
+        a && b && c
     }
 
     /// The work tab against the items and equipment held and the credits.
@@ -1082,13 +1092,58 @@ impl Recognizer {
         (&texts.glyphs, &texts.fonts)
     }
 
+    /// Checks only a top-bar strip ROI (`norm_w` wide) to tell whether the frame may be a list
+    /// or student screen before reading back the full frame from GPU.
+    #[cfg(windows)]
+    pub(crate) fn top_strip_is_target(&self, top_strip: &RgbImage) -> bool {
+        let approx_unit = (screen::unit(top_strip.width(), top_strip.height())
+            * screen::STUDENT_UNIT)
+            .round() as u32;
+        let scores = screen::match_titles(top_strip, approx_unit, &self.all_titles);
+        scores[0].max(scores[1]) >= LIST_TITLE_GATE || scores[2] >= screen::TITLE_MATCH
+    }
+
+    /// Reads only the raw top-left title word from a top-bar strip ROI (`norm_w` wide).
+    #[cfg(windows)]
+    pub(crate) fn read_title_raw(&self, top_strip: &RgbImage) -> Option<&'static str> {
+        title::read_raw(top_strip, &self.texts(top_strip).glyphs)
+    }
+
+    /// Reads the schedule dialog's first room from a cropped `ROOM_AREA` ROI drawn at width
+    /// `norm_w` and height `norm_h`.
+    #[cfg(windows)]
+    pub(crate) fn read_first_room_in_crop(
+        &self,
+        crop: &RgbImage,
+        (norm_w, norm_h): (u32, u32),
+    ) -> Option<&'static schedule::Location> {
+        let u = screen::unit(norm_w, norm_h);
+        let width = screen::width_read_at(u * 16.0 / 9.0);
+        let texts = self
+            .texts
+            .iter()
+            .find(|t| t.width == width)
+            .unwrap_or(&self.texts[0]);
+        schedule::first_room_in_crop(crop, u, &texts.glyphs)
+    }
+
     /// Reads whatever the frame shows that can be read: a list in its default
     /// order, the student screen's 基本情報 tab, or a shop.
+    ///
+    /// Checks the small top-left title ROI first so non-target screens reject
+    /// without scanning the full frame for cards.
     pub fn read_frame(&self, image: &RgbImage) -> Option<Frame> {
-        if let Some((list, cells, start)) = self.read_list(image) {
+        let approx_unit =
+            (screen::unit(image.width(), image.height()) * screen::STUDENT_UNIT).round() as u32;
+        let scores = screen::match_titles(image, approx_unit, &self.all_titles);
+        if scores[0].max(scores[1]) >= LIST_TITLE_GATE
+            && let Some((list, cells, start)) = self.read_list_after_title_gate(image)
+        {
             return Some(Frame::List(list, cells, start));
         }
-        if let Some((id, training)) = self.read_student(image) {
+        if scores[2] >= screen::TITLE_MATCH
+            && let Some((id, training)) = self.read_student_after_title(image)
+        {
             return Some(Frame::Student(id, training));
         }
         self.read_shop(image).map(Frame::Shop)
@@ -1104,21 +1159,34 @@ impl Recognizer {
     /// (level, rarity, bond) on its other tabs, where a student is levelled up;
     /// any other screen gives `None`.
     pub fn read_student(&self, image: &RgbImage) -> Option<(Option<i64>, student::Training)> {
-        let (title, tab, other_tab) = &self.student_screen;
         let unit =
             (screen::unit(image.width(), image.height()) * screen::STUDENT_UNIT).round() as u32;
-        screen::title(image, unit, std::slice::from_ref(title))?;
-        let basic = screen::student_tab(image, tab);
-        if !basic && !screen::student_tab(image, other_tab) {
+        screen::title_prepared(image, unit, std::slice::from_ref(&self.all_titles[2]))?;
+        self.read_student_after_title(image)
+    }
+
+    fn read_student_after_title(
+        &self,
+        image: &RgbImage,
+    ) -> Option<(Option<i64>, student::Training)> {
+        let (tab, other_tab) = &self.student_tabs;
+        let basic = screen::student_tab_prepared(image, tab);
+        if !basic && !screen::student_tab_prepared(image, other_tab) {
             return None;
         }
         let texts = self.texts(image);
-        let id = student::name::read(image, &texts.glyphs, &texts.glyphs.index.names);
-        let training = if basic {
-            student::read(image, &texts.fonts)
-        } else {
-            student::plate(image, &texts.fonts)
-        };
+        // Run name recognition and training field OCR concurrently across two cores.
+        let (id, training) = std::thread::scope(|scope| {
+            let name_task = scope
+                .spawn(|| student::name::read(image, &texts.glyphs, &texts.glyphs.index.names));
+            let training = if basic {
+                student::read(image, &texts.fonts)
+            } else {
+                student::plate(image, &texts.fonts)
+            };
+            let id = name_task.join().expect("student name worker panicked");
+            (id, training)
+        });
         Some((id, training))
     }
 
@@ -1145,12 +1213,22 @@ impl Recognizer {
     /// order gives `None`. A card not cut leaves a cell told nothing where it
     /// stood (see `catalog::with_breaks`).
     pub fn read_list(&self, image: &RgbImage) -> Option<(List, Vec<Cell>, bool)> {
-        let (panel, cards) = grid::find(image)?;
-        if !screen::sorted_by_default(image, panel.card_height, &self.sort_template) {
+        let approx_unit =
+            (screen::unit(image.width(), image.height()) * screen::STUDENT_UNIT).round() as u32;
+        let scores = screen::match_titles(image, approx_unit, &self.all_titles[..2]);
+        if scores[0].max(scores[1]) < LIST_TITLE_GATE {
             return None;
         }
-        let pictures: Vec<RgbImage> = self.titles.iter().map(|(_, t)| t.clone()).collect();
-        let list = self.titles[screen::title(image, panel.card_height, &pictures)?].0;
+        self.read_list_after_title_gate(image)
+    }
+
+    fn read_list_after_title_gate(&self, image: &RgbImage) -> Option<(List, Vec<Cell>, bool)> {
+        let (panel, cards) = grid::find(image)?;
+        if !screen::sorted_by_default_prepared(image, panel.card_height, &self.sort_template) {
+            return None;
+        }
+        let idx = screen::title_prepared(image, panel.card_height, &self.all_titles[..2])?;
+        let list = self.list_kinds[idx];
         let cells = self
             .catalog(list)
             .read_cards(image, &cards, &self.counts, None);
@@ -1158,6 +1236,9 @@ impl Recognizer {
         Some((list, cells, panel.shows_start))
     }
 }
+
+/// Preliminary title NCC gate before running full card-grid detection.
+const LIST_TITLE_GATE: f32 = 0.70;
 
 /// The unique weapon's level cap at its 4th star.
 const WEAPON_TOP: usize = 60;

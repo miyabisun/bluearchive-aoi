@@ -49,14 +49,19 @@ impl Card {
     }
 }
 
-fn is_background(image: &RgbImage, x: u32, y: u32) -> bool {
-    is_colour(image.get_pixel(x, y).0, BACKGROUND, BACKGROUND_TOLERANCE)
+#[inline]
+fn is_bg_rgb(r: u8, g: u8, b: u8) -> bool {
+    const SPAN: u8 = BACKGROUND_TOLERANCE * 2;
+    (r.wrapping_sub(BACKGROUND[0] - BACKGROUND_TOLERANCE) <= SPAN)
+        & (g.wrapping_sub(BACKGROUND[1] - BACKGROUND_TOLERANCE) <= SPAN)
+        & (b.wrapping_sub(BACKGROUND[2] - BACKGROUND_TOLERANCE) <= SPAN)
 }
 
+#[inline]
 fn is_colour(p: [u8; 3], colour: [u8; 3], tolerance: u8) -> bool {
-    p.iter()
-        .zip(colour)
-        .all(|(&a, b)| a.abs_diff(b) <= tolerance)
+    p[0].abs_diff(colour[0]) <= tolerance
+        && p[1].abs_diff(colour[1]) <= tolerance
+        && p[2].abs_diff(colour[2]) <= tolerance
 }
 
 /// The flat colour of the remaining-time badge ("16日") time-limited items wear.
@@ -71,27 +76,66 @@ pub fn badge_bottom(image: &RgbImage, card: &Card) -> Option<u32> {
     let height = card.height as f32;
     let first = (card.top as f32 - 0.1 * height).max(0.0) as u32;
     let last = ((card.top as f32 + 0.35 * height) as u32).min(image.height());
+    let (raw, stride, img_w) = (image.as_raw(), image.width() as usize * 3, image.width());
+    let need = BADGE_ROW_SHARE * card.width;
     (first..last)
-        .filter(|&y| {
+        .rev()
+        .find(|&y| {
             let shift = card.shift_at(y as f32);
             let from = (card.left + shift).max(0.0) as u32;
-            let to = ((card.left + card.width + shift) as u32).min(image.width());
-            let badge = (from..to)
-                .filter(|&x| is_colour(image.get_pixel(x, y).0, BADGE, BADGE_TOLERANCE))
-                .count();
-            badge as f32 >= BADGE_ROW_SHARE * card.width
+            let to = ((card.left + card.width + shift) as u32).min(img_w);
+            if from >= to {
+                return false;
+            }
+            let row = &raw
+                [y as usize * stride + from as usize * 3..y as usize * stride + to as usize * 3];
+            let mut badge = 0usize;
+            for &[r, g, b] in row.as_chunks::<3>().0 {
+                if is_colour([r, g, b], BADGE, BADGE_TOLERANCE) {
+                    badge += 1;
+                }
+            }
+            badge as f32 >= need
         })
-        .max()
         .map(|y| y + 3)
 }
 
-/// Longest horizontal run of background pixels in row `y`, as `(start, len)`.
-fn longest_run(image: &RgbImage, y: u32) -> (u32, u32) {
-    let (mut best, mut start, mut len) = ((0, 0), 0, 0);
-    for x in 0..image.width() {
-        if is_background(image, x, y) {
+/// Horizontal stride used to pre-filter rows before running exact `longest_run`.
+/// Any contiguous run of length `L` hits at least `L / RUN_STRIDE - 1` strided samples.
+const RUN_STRIDE: usize = 16;
+
+/// Whether row `y` can contain a background run of length at least `min_len`.
+#[inline]
+fn row_has_long_run(row: &[u8], width: usize, min_len: usize) -> bool {
+    let min_hits = (min_len / RUN_STRIDE).saturating_sub(1);
+    if min_hits == 0 {
+        return true;
+    }
+    let step = RUN_STRIDE * 3;
+    let mut hits = 0usize;
+    let mut offset = 0usize;
+    let limit = width * 3;
+    while offset + 3 <= limit {
+        if is_bg_rgb(row[offset], row[offset + 1], row[offset + 2]) {
+            hits += 1;
+            if hits >= min_hits {
+                return true;
+            }
+        } else {
+            hits = 0;
+        }
+        offset += step;
+    }
+    false
+}
+
+/// Longest horizontal run of background pixels in row slice `row`, as `(start, len)`.
+fn longest_run_row(row: &[u8]) -> (u32, u32) {
+    let (mut best, mut start, mut len) = ((0u32, 0u32), 0u32, 0u32);
+    for (x, &[r, g, b]) in row.as_chunks::<3>().0.iter().enumerate() {
+        if is_bg_rgb(r, g, b) {
             if len == 0 {
-                start = x;
+                start = x as u32;
             }
             len += 1;
             if len > best.1 {
@@ -139,27 +183,57 @@ const PANEL_ROWS: usize = 3;
 
 /// The panel and its card rows `(top, bottom)`, when the frame shows the list.
 fn layout(image: &RgbImage) -> Option<(Panel, Vec<(u32, u32)>)> {
-    let runs: Vec<(u32, u32)> = (0..image.height()).map(|y| longest_run(image, y)).collect();
+    let (width, height) = image.dimensions();
+    let stride = width as usize * 3;
+    let raw = image.as_raw();
+    let min_panel = width / 4;
+    // Keep rows within the `alike` tolerance of `min_panel` so clustering matches exact scan.
+    let probe_min = (min_panel as usize).saturating_sub(2);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in 0..height as usize {
+        let row = &raw[y * stride..(y + 1) * stride];
+        if row_has_long_run(row, width as usize, probe_min) {
+            let run = longest_run_row(row);
+            if run.1 >= min_panel.saturating_sub(2) {
+                runs.push(run);
+            }
+        }
+    }
     // The panel's run, the longest that several rows share: a stray row of its
     // colour elsewhere is one row alone.
     let alike = |a: &(u32, u32), b: &(u32, u32)| a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2;
     let &(panel_left, panel_width) = runs
         .iter()
-        .filter(|r| runs.iter().filter(|o| alike(r, o)).count() >= PANEL_ROWS)
+        .filter(|r| r.1 >= min_panel && runs.iter().filter(|o| alike(r, o)).count() >= PANEL_ROWS)
         .max_by_key(|r| r.1)?;
-    if panel_width < image.width() / 4 {
-        return None;
-    }
     let panel_right = panel_left + panel_width;
 
-    let gap_rows: Vec<bool> = (0..image.height())
-        .map(|y| {
-            let bg = (panel_left..panel_right)
-                .filter(|&x| is_background(image, x, y))
-                .count();
-            bg as f32 >= GAP_ROW_SHARE * panel_width as f32
-        })
-        .collect();
+    // Exact early-exit threshold for `bg as f32 >= GAP_ROW_SHARE * panel_width as f32`.
+    let threshold = GAP_ROW_SHARE * panel_width as f32;
+    let mut min_bg = threshold as usize;
+    while (min_bg as f32) < threshold {
+        min_bg += 1;
+    }
+    let max_non_bg = (panel_width as usize).saturating_sub(min_bg);
+    let left_byte = panel_left as usize * 3;
+    let right_byte = panel_right as usize * 3;
+
+    let mut gap_rows = vec![false; height as usize];
+    for (y, flag) in gap_rows.iter_mut().enumerate() {
+        let slice = &raw[y * stride + left_byte..y * stride + right_byte];
+        let mut non_bg = 0usize;
+        let mut is_gap = true;
+        for &[r, g, b] in slice.as_chunks::<3>().0 {
+            if !is_bg_rgb(r, g, b) {
+                non_bg += 1;
+                if non_bg > max_non_bg {
+                    is_gap = false;
+                    break;
+                }
+            }
+        }
+        *flag = is_gap;
+    }
     let gaps = spans(&gap_rows);
     // Card rows lie between two gaps; the viewport edges count as gaps too. A badge
     // spilling into a gap splits it, leaving a sliver that is no row.
@@ -262,20 +336,39 @@ fn cards_in_row(
 ) -> Vec<Card> {
     let mid = top as f32 + height as f32 / 2.0;
     // The middle of the row avoids the rounded corners.
-    let ys: Vec<u32> = (top + height / 5..top + height * 4 / 5).collect();
-    let gap_columns: Vec<bool> = (panel_left..panel_right)
-        .map(|x| {
-            let bg = ys
-                .iter()
-                .filter(|&&y| {
-                    let sx = x as f32 - SHEAR * (y as f32 - mid);
-                    sx >= 0.0 && (sx as u32) < image.width() && is_background(image, sx as u32, y)
-                })
-                .count();
-            bg * 10 >= ys.len() * 9
-        })
-        .collect();
-    let card_columns: Vec<bool> = gap_columns.iter().map(|g| !g).collect();
+    let y_start = top + height / 5;
+    let y_end = (top + height * 4 / 5).min(image.height());
+    let panel_width = (panel_right - panel_left) as usize;
+    let img_w = image.width() as i32;
+    let stride = image.width() as usize * 3;
+    let raw = image.as_raw();
+
+    // Row-major strided scan keeps pixel reads sequential in L1 cache. Since SHEAR = 3/16
+    // and mid is a half-integer, offset is an exact multiple of 1/32 in f32.
+    let mut bg_counts = vec![0u32; panel_width];
+    let mut sampled_rows = 0usize;
+    for y in (y_start..y_end).step_by(2) {
+        sampled_rows += 1;
+        let offset = -SHEAR * (y as f32 - mid);
+        let shift = offset.floor() as i32;
+        let row = &raw[y as usize * stride..(y as usize + 1) * stride];
+        let x_begin = (panel_left as i32).max(-shift);
+        let x_finish = (panel_right as i32).min(img_w - shift);
+        if x_begin >= x_finish {
+            continue;
+        }
+        let dst_start = (x_begin - panel_left as i32) as usize;
+        let src_start = (x_begin + shift) as usize * 3;
+        let count = (x_finish - x_begin) as usize;
+        let src = &row[src_start..src_start + count * 3];
+        let dst = &mut bg_counts[dst_start..dst_start + count];
+        for (slot, &[r, g, b]) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+            *slot += u32::from(is_bg_rgb(r, g, b));
+        }
+    }
+
+    let min_bg = (sampled_rows * 9).div_ceil(10) as u32;
+    let card_columns: Vec<bool> = bg_counts.iter().map(|&bg| bg < min_bg).collect();
     let spans: Vec<(f32, f32)> = spans(&card_columns)
         .into_iter()
         .filter(|(a, b)| b - a >= height / 2)

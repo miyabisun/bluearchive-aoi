@@ -44,10 +44,13 @@ bytes = "1"
 # Scaling each frame to the width it is read at (`screen::normalize`) with SIMD: 6.x needed a
 # newer Rust than the 1.96 the gate built with when this was taken up.
 fast_image_resize = "5.5"
+# Batched GEMM for CPU fallback of icon NCC matching.
+matrixmultiply = "0.3"
 
-# Capturing the game's window: Blue Archive runs on Windows only.
+# Capturing the game's window and running D3D11 compute shaders on Windows.
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [lints.clippy]

@@ -209,11 +209,8 @@ pub fn name_ink(image: &RgbImage) -> Option<Ink> {
     ink.bounds().map(|_| ink)
 }
 
-/// The letters of the first line of the first room's name on its card; `None`
-/// where the area shows no line of letters clear of its edges.
-pub fn room_ink(image: &RgbImage) -> Option<Ink> {
-    let u = screen::unit(image.width(), image.height());
-    let (x0, y0, x1, y1) = student::rect(image, ROOM_AREA)?;
+/// The letters of the first line of the first room's name inside `rect` drawn at unit `u`.
+fn room_ink_in(image: &RgbImage, (x0, y0, x1, y1): (u32, u32, u32, u32), u: f32) -> Option<Ink> {
     let least = (LINE * u).round().max(1.0) as usize;
     let (top, bottom) = first_line(&rows(image, (x0, y0, x1, y1)), least)?;
     // A row of ground above and below the line: what touches the edges is
@@ -225,6 +222,14 @@ pub fn room_ink(image: &RgbImage) -> Option<Ink> {
     let speck = (SPECK * u * u).round().max(1.0) as usize;
     let ink = Ink::parts(image, (x0, top - 1, x1, bottom + 1), dark, speck);
     ink.bounds().map(|_| ink)
+}
+
+/// The letters of the first line of the first room's name on its card; `None`
+/// where the area shows no line of letters clear of its edges.
+pub fn room_ink(image: &RgbImage) -> Option<Ink> {
+    let u = screen::unit(image.width(), image.height());
+    let rect = student::rect(image, ROOM_AREA)?;
+    room_ink_in(image, rect, u)
 }
 
 /// The location among `LOCATIONS` that `ink` is the word of among `words`
@@ -251,6 +256,12 @@ pub fn named(image: &RgbImage, glyphs: &Bank) -> Option<&'static Location> {
 /// The location whose first room the dialog's top left card names.
 pub fn first_room(image: &RgbImage, glyphs: &Bank) -> Option<&'static Location> {
     told(&room_ink(image)?, &glyphs.index.rooms, glyphs)
+}
+
+/// Like `first_room`, reading directly from a cropped `ROOM_AREA` ROI drawn at unit `u`.
+pub fn first_room_in_crop(crop: &RgbImage, u: f32, glyphs: &Bank) -> Option<&'static Location> {
+    let ink = room_ink_in(crop, (0, 0, crop.width(), crop.height()), u)?;
+    told(&ink, &glyphs.index.rooms, glyphs)
 }
 
 #[cfg(test)]
