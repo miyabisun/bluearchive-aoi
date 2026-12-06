@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc, PoisonError,
+        Arc, TryLockError,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -21,11 +21,7 @@ use windows_capture::{
     window::Window,
 };
 
-use super::{
-    Board, Game, Latest, Sight,
-    gpu::{CapturePipeline, Ingest},
-};
-use crate::tally::CONFIRM;
+use super::{Board, Game, Latest, Sight, gpu::CapturePipeline};
 
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for, and the frame rate measured.
@@ -87,8 +83,6 @@ struct Capture {
     latest: Arc<Latest>,
     /// The game's window handle.
     window: isize,
-    /// Consecutive unchanged frames sent as lightweight repeats so `CONFIRM` settles.
-    still_streak: u8,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
@@ -97,11 +91,7 @@ impl GraphicsCaptureApiHandler for Capture {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         let (latest, window) = ctx.flags;
-        Ok(Self {
-            latest,
-            window,
-            still_streak: 0,
-        })
+        Ok(Self { latest, window })
     }
 
     fn on_frame_arrived(
@@ -123,31 +113,34 @@ impl GraphicsCaptureApiHandler for Capture {
         // D3D11 texture on the capture session's device.
         let raw_tex = unsafe { frame.as_raw_texture() };
         let gpu_result = {
-            let mut guard = self
-                .latest
-                .gpu
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if guard.is_none()
-                && let Ok(pipe) = CapturePipeline::from_texture(raw_tex)
-            {
-                *guard = Some(pipe);
+            let mut guard = match self.latest.gpu.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => {
+                    // Never block the WGC callback while the reader or MCP holds the GPU mutex;
+                    // `pair.cur` stays unchanged so the next 16 ms frame sees any diff.
+                    return Ok(());
+                }
+                Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            };
+            // SAFETY: `raw_tex` is a valid D3D11 texture for the duration of `on_frame_arrived`.
+            let tex_device = unsafe { raw_tex.GetDevice().ok() };
+            let same_device = guard
+                .as_ref()
+                .is_some_and(|pipe| tex_device.as_ref().is_none_or(|dev| pipe.same_device(dev)));
+            if !same_device {
+                *guard = CapturePipeline::from_texture(raw_tex).ok();
             }
-            guard.as_mut().map(|pipe| pipe.ingest(raw_tex, client))
+            let res = guard.as_mut().map(|pipe| {
+                pipe.ingest(raw_tex, client)
+                    .map(|ingest| (ingest, pipe.dimensions()))
+            });
+            if matches!(res, Some(Err(_))) {
+                *guard = None;
+            }
+            res
         };
-        if let Some(Ok(ingest)) = gpu_result {
-            match ingest {
-                Ingest::Unchanged => {
-                    if self.still_streak < CONFIRM {
-                        self.still_streak += 1;
-                        self.latest.put_gpu_still();
-                    }
-                }
-                Ingest::Changed { width, height } => {
-                    self.still_streak = 0;
-                    self.latest.put_gpu_changed(width, height);
-                }
-            }
+        if let Some(Ok((ingest, dims))) = gpu_result {
+            self.latest.submit_gpu(ingest, dims);
             return Ok(());
         }
 

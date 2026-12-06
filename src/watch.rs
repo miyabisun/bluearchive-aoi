@@ -245,7 +245,7 @@ impl Pace {
 /// Work queued for the reader thread.
 enum WorkItem {
     /// A CPU-resident frame (Android ADB, RTMP stream, or Windows CPU fallback).
-    Cpu(RgbImage),
+    Cpu(Arc<RgbImage>),
     /// A changed Windows GPU-resident frame (reader pulls only the needed ROIs).
     #[cfg(windows)]
     GpuChanged { width: u32, height: u32 },
@@ -254,18 +254,82 @@ enum WorkItem {
     GpuStillRepeat,
 }
 
+/// Decision made when submitting an ingested GPU frame to the reader slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuQueueAction {
+    /// Do not enqueue anything (slot still occupied, no dimensions, or `CONFIRM` settled).
+    Skip,
+    /// Queue a changed frame for ROI readback on the reader thread.
+    Changed { width: u32, height: u32 },
+    /// Queue a zero-readback repeat so `CONFIRM` settles.
+    StillRepeat,
+}
+
+/// Pure state machine tracking `CONFIRM` repeat convergence and pause/source resync
+/// for GPU-resident frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GpuSync {
+    /// Consecutive unchanged frames actually accepted into the reader slot since the last
+    /// `Changed` frame.
+    still_streak: u8,
+    /// Whether the next valid frame must force a fresh GPU readback even if unchanged.
+    need_resync: bool,
+}
+
+impl GpuSync {
+    /// Marks that the next valid GPU frame must force a fresh readback and resets `still_streak`.
+    fn mark_resync(&mut self) {
+        self.need_resync = true;
+        self.still_streak = 0;
+    }
+
+    /// Decides what to enqueue for an ingested GPU frame given whether the frame changed,
+    /// its current resident dimensions `(width, height)`, and whether the reader slot is empty.
+    fn next_action(
+        &mut self,
+        changed: bool,
+        dims: Option<(u32, u32)>,
+        slot_empty: bool,
+    ) -> GpuQueueAction {
+        if changed || self.need_resync {
+            if let Some((width, height)) = dims {
+                self.need_resync = false;
+                self.still_streak = 0;
+                return GpuQueueAction::Changed { width, height };
+            }
+            return GpuQueueAction::Skip;
+        }
+        if self.still_streak < CONFIRM && slot_empty {
+            self.still_streak += 1;
+            GpuQueueAction::StillRepeat
+        } else {
+            GpuQueueAction::Skip
+        }
+    }
+}
+
+/// Reader queue slot paired with GPU repeat/resync state under one mutex so capture, pause,
+/// and reader transitions cannot race on `still_streak` or `need_resync`.
+#[derive(Default)]
+struct Slot {
+    item: Option<WorkItem>,
+    sync: GpuSync,
+}
+
 /// The newest frame, replaced by every new one until the reader takes it.
 #[derive(Default)]
 struct Latest {
-    frame: Mutex<Option<WorkItem>>,
+    frame: Mutex<Slot>,
     ready: Condvar,
     /// Most recent CPU-delivered frame (Android / RTMP / fallback) for on-demand readback.
-    last_cpu: Mutex<Option<RgbImage>>,
+    last_cpu: Mutex<Option<Arc<RgbImage>>>,
     /// GPU-resident D3D11 capture pipeline shared with the reader and on-demand MCP readback.
     #[cfg(windows)]
     gpu: Arc<Mutex<Option<gpu::CapturePipeline>>>,
     /// Frames replaced before the reader took them.
     dropped: AtomicU32,
+    /// Whether reading is paused by the user (shared with `Phone`).
+    paused: Arc<AtomicBool>,
     /// Whether a phone's screen comes in, by ADB or from a streaming app:
     /// then the game's window is left out, one game read at a time.
     phone: AtomicBool,
@@ -274,6 +338,46 @@ struct Latest {
 }
 
 impl Latest {
+    /// Whether reading is currently paused.
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Pauses or resumes reading, ensuring resume forces a fresh GPU readback even on a
+    /// static screen.
+    fn set_paused(&self, paused: bool) {
+        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        if paused {
+            self.paused.store(true, Ordering::Release);
+            slot.item = None;
+            slot.sync.mark_resync();
+        } else {
+            if self.paused.load(Ordering::Acquire) {
+                slot.sync.mark_resync();
+            }
+            self.paused.store(false, Ordering::Release);
+        }
+        drop(slot);
+        if paused {
+            self.rest(true);
+        } else {
+            let mut pace = self.pace.lock().unwrap_or_else(PoisonError::into_inner);
+            pace.last = None;
+            pace.resting = false;
+        }
+    }
+
+    /// Forces the next valid GPU frame to reload from GPU even if unchanged, and drops any
+    /// queued `GpuStillRepeat` that could otherwise replay a stale reading.
+    fn mark_resync(&self) {
+        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.sync.mark_resync();
+        #[cfg(windows)]
+        if matches!(slot.item, Some(WorkItem::GpuStillRepeat)) {
+            slot.item = None;
+        }
+    }
+
     /// Whether a frame come now is taken (see `Pace`): asked before the work of making it.
     fn due(&self) -> bool {
         self.pace
@@ -282,10 +386,13 @@ impl Latest {
             .due(Instant::now())
     }
 
-    /// Whether a frame of the game's window come now is taken: none while a phone's
-    /// screen comes in.
+    /// Whether a frame of the game's window come now is taken: none while paused or while a
+    /// phone's screen comes in.
     fn window_due(&self) -> bool {
-        !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) && self.due()
+        !self.is_paused()
+            && !self.phone.load(Ordering::Relaxed)
+            && !self.cast.load(Ordering::Relaxed)
+            && self.due()
     }
 
     /// Frames are taken slower from now (`resting`), or as fast as they are read.
@@ -296,29 +403,55 @@ impl Latest {
             .resting = resting;
     }
 
-    /// Puts a CPU frame of the game's window, unless a phone's screen comes in.
+    /// Puts a CPU frame of the game's window, unless paused or a phone's screen comes in.
     fn put_window(&self, frame: RgbImage) {
-        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
+        if !self.is_paused()
+            && !self.phone.load(Ordering::Relaxed)
+            && !self.cast.load(Ordering::Relaxed)
+        {
             self.put(frame);
         }
     }
 
-    /// Queues a changed GPU-resident frame for ROI readback on the reader thread.
+    /// Submits an ingested GPU frame to the reader slot, advancing `still_streak` only when
+    /// a repeat is actually queued and forcing a full reload after pause/resync.
     #[cfg(windows)]
-    fn put_gpu_changed(&self, width: u32, height: u32) {
-        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
-            self.put_item(WorkItem::GpuChanged { width, height });
+    fn submit_gpu(&self, ingest: gpu::Ingest, dims: Option<(u32, u32)>) -> bool {
+        if self.is_paused()
+            || self.phone.load(Ordering::Relaxed)
+            || self.cast.load(Ordering::Relaxed)
+        {
+            return false;
         }
-    }
-
-    /// Queues a zero-readback repeat for an unchanged GPU frame settling `CONFIRM`.
-    #[cfg(windows)]
-    fn put_gpu_still(&self) {
-        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
-            let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(WorkItem::GpuStillRepeat);
+        let (changed, dims) = match ingest {
+            gpu::Ingest::Changed { width, height } => (true, Some((width, height))),
+            gpu::Ingest::Unchanged => (false, dims),
+        };
+        let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_paused()
+            || self.phone.load(Ordering::Relaxed)
+            || self.cast.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let slot_empty = slot.item.is_none();
+        match slot.sync.next_action(changed, dims, slot_empty) {
+            GpuQueueAction::Skip => false,
+            GpuQueueAction::Changed { width, height } => {
+                if slot
+                    .item
+                    .replace(WorkItem::GpuChanged { width, height })
+                    .is_some()
+                {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
                 self.ready.notify_one();
+                true
+            }
+            GpuQueueAction::StillRepeat => {
+                slot.item = Some(WorkItem::GpuStillRepeat);
+                self.ready.notify_one();
+                true
             }
         }
     }
@@ -327,16 +460,15 @@ impl Latest {
     #[cfg(windows)]
     fn clear_gpu(&self) {
         *self.gpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.mark_resync();
     }
 
     fn put(&self, frame: RgbImage) {
-        *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame.clone());
-        self.put_item(WorkItem::Cpu(frame));
-    }
-
-    fn put_item(&self, item: WorkItem) {
+        let shared = Arc::new(frame);
+        *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&shared));
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.replace(item).is_some() {
+        slot.sync.mark_resync();
+        if slot.item.replace(WorkItem::Cpu(shared)).is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         self.ready.notify_one();
@@ -345,7 +477,7 @@ impl Latest {
     fn take(&self) -> WorkItem {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(frame) = slot.take() {
+            if let Some(frame) = slot.item.take() {
                 return frame;
             }
             slot = self
@@ -371,7 +503,8 @@ impl Latest {
         self.last_cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_deref()
+            .cloned()
     }
 }
 
@@ -501,12 +634,11 @@ pub fn start(
     });
     let latest = Arc::new(Latest::default());
     let frames = Arc::new(AtomicU32::new(0));
-    let paused = Arc::new(AtomicBool::new(false));
     let phone = {
         let (latest, windowed, board) = (latest.clone(), latest.clone(), board.clone());
         Arc::new(Phone::new(
             phone_dir,
-            paused.clone(),
+            latest.paused.clone(),
             move |frame| {
                 if latest.due() {
                     latest.put(frame);
@@ -515,13 +647,15 @@ pub fn start(
             move |link| {
                 let streaming = matches!(link, Link::Streaming { .. });
                 windowed.phone.store(streaming, Ordering::Relaxed);
+                if !streaming {
+                    windowed.mark_resync();
+                }
                 board.update(|seen| seen.phone = streaming);
                 board.changed(Update::Phone(link.clone()));
             },
         ))
     };
     let watcher = Watcher {
-        paused,
         board: board.clone(),
         latest: latest.clone(),
         phone: phone.clone(),
@@ -531,15 +665,17 @@ pub fn start(
     // The reader: the newest frame into the tally.
     {
         let (board, latest, frames) = (board.clone(), latest.clone(), frames.clone());
-        let paused = watcher.paused.clone();
         thread::spawn(move || {
             // Pre-upload icon templates to GPU once on the reader thread.
             let _ = recognizer.warm_gpu();
             let mut read = Read::seeded(kept);
             loop {
                 let item = latest.take();
-                // Paused, frames are taken and dropped unread.
-                if paused.load(Ordering::Relaxed) {
+                // Paused, frames are taken and dropped unread; clear cached reading so resume
+                // reloads the live screen instead of replaying stale state.
+                if latest.is_paused() {
+                    read.clear_last_reading();
+                    latest.mark_resync();
                     latest.rest(true);
                     continue;
                 }
@@ -578,6 +714,9 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>) -> Receiver {
         move |cast| {
             let receiving = matches!(cast, Cast::Receiving { .. });
             windowed.cast.store(receiving, Ordering::Relaxed);
+            if !receiving {
+                windowed.mark_resync();
+            }
             board.update(|seen| seen.cast = receiving);
             board.changed(Update::Cast(cast.clone()));
         },
@@ -737,6 +876,11 @@ impl Read {
         self.apply_reading(recognizer, board, frames, read, place)
     }
 
+    /// Clears any cached reading so subsequent `GpuStillRepeat` frames cannot replay stale data.
+    fn clear_last_reading(&mut self) {
+        self.last_reading = None;
+    }
+
     /// Processes a Windows GPU-resident frame by reading back only the small top-bar ROI first
     /// and avoiding full-frame readback on non-target screens.
     #[cfg(windows)]
@@ -748,6 +892,7 @@ impl Read {
         gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
         (width, height): (u32, u32),
     ) -> bool {
+        self.last_reading = None;
         // Window client areas <= 16:9 have safe_area (0, width); reject too-small without GPU read.
         if width > height
             && u64::from(width) * 9 <= u64::from(height) * 16
@@ -1014,7 +1159,6 @@ impl Read {
 /// The watcher as the window controls it: its reading paused or not, the
 /// link to a phone, and waiting for a streaming app.
 pub struct Watcher {
-    paused: Arc<AtomicBool>,
     board: Arc<Board>,
     latest: Arc<Latest>,
     phone: Arc<Phone>,
@@ -1024,7 +1168,7 @@ pub struct Watcher {
 impl Watcher {
     /// Pauses the reading, frames dropped unread, or resumes it.
     pub fn pause(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.latest.set_paused(paused);
         self.board.update(|seen| seen.paused = paused);
     }
 
@@ -1412,6 +1556,243 @@ mod tests {
                 super::credits_due(&mut last, start + std::time::Duration::from_millis(ms))
             })
             .collect();
-        assert_eq!(read, [0, 500, 1000]);
+        assert_eq!(read, [0, 500, 1000], "credits sampled every 500 ms");
+    }
+
+    /// `GpuSync` must only increment `still_streak` when the reader slot is empty so `CONFIRM`
+    /// repeats are never lost while an earlier `GpuChanged` or `GpuStillRepeat` is still queued.
+    #[test]
+    fn gpu_sync_does_not_waste_still_streak_when_slot_is_occupied() {
+        use super::{CONFIRM, GpuQueueAction, GpuSync};
+
+        let mut sync = GpuSync::default();
+        assert_eq!(
+            sync.next_action(true, Some((1920, 1080)), true),
+            GpuQueueAction::Changed {
+                width: 1920,
+                height: 1080,
+            },
+            "changed frame emits Changed"
+        );
+        // Reader has not consumed the changed frame yet: unchanged frames must not advance streak.
+        for _ in 0..5 {
+            assert_eq!(
+                sync.next_action(false, Some((1920, 1080)), false),
+                GpuQueueAction::Skip,
+                "occupied slot skips without advancing still_streak"
+            );
+        }
+        // Once the reader drains each item, all CONFIRM repeats must still be emitted.
+        for i in 0..CONFIRM {
+            assert_eq!(
+                sync.next_action(false, Some((1920, 1080)), true),
+                GpuQueueAction::StillRepeat,
+                "repeat #{i} emitted when slot is empty"
+            );
+            // Extra unchanged frames while this repeat is still in the slot must be skipped.
+            assert_eq!(
+                sync.next_action(false, Some((1920, 1080)), false),
+                GpuQueueAction::Skip,
+                "occupied slot during repeat #{i} does not burn streak"
+            );
+        }
+        assert_eq!(
+            sync.next_action(false, Some((1920, 1080)), true),
+            GpuQueueAction::Skip,
+            "once CONFIRM repeats have been accepted, further unchanged frames skip"
+        );
+    }
+
+    /// After pause/resync, the first valid frame forces a fresh `Changed` readback even if GPU
+    /// diff reports `Unchanged`, whether capture was settled or mid-streak.
+    #[test]
+    fn gpu_sync_resync_forces_changed_on_first_static_frame_after_pause() {
+        use super::{CONFIRM, GpuQueueAction, GpuSync};
+
+        let mut sync = GpuSync::default();
+        let _ = sync.next_action(true, Some((1920, 1080)), true);
+        for _ in 0..CONFIRM {
+            assert_eq!(
+                sync.next_action(false, Some((1920, 1080)), true),
+                GpuQueueAction::StillRepeat,
+                "settles CONFIRM repeats"
+            );
+        }
+        assert_eq!(
+            sync.next_action(false, Some((1920, 1080)), true),
+            GpuQueueAction::Skip,
+            "static screen is settled before pause"
+        );
+
+        // Pause -> resume: resync stays armed while dimensions are unavailable (e.g. minimized).
+        sync.mark_resync();
+        assert_eq!(
+            sync.next_action(false, None, true),
+            GpuQueueAction::Skip,
+            "missing dimensions do not clear resync"
+        );
+        assert_eq!(
+            sync.next_action(false, Some((1920, 1080)), true),
+            GpuQueueAction::Changed {
+                width: 1920,
+                height: 1080,
+            },
+            "first valid unchanged frame after pause forces Changed reload"
+        );
+
+        // Mid-streak pause: next unchanged frame after resume must force Changed, not StillRepeat.
+        assert_eq!(
+            sync.next_action(false, Some((1920, 1080)), true),
+            GpuQueueAction::StillRepeat,
+            "one repeat queued before mid-streak pause"
+        );
+        sync.mark_resync();
+        assert_eq!(
+            sync.next_action(false, Some((1920, 1080)), true),
+            GpuQueueAction::Changed {
+                width: 1920,
+                height: 1080,
+            },
+            "mid-streak pause forces Changed instead of replaying stale reading"
+        );
+    }
+
+    /// End-to-end `Latest` check on Windows: `CONFIRM` settles even when the slot is busy,
+    /// `paused` stops GPU intake, and resume reloads a static screen as `GpuChanged`.
+    #[cfg(windows)]
+    #[test]
+    fn latest_gpu_confirm_converges_despite_occupied_slot_and_resyncs_after_pause() {
+        use super::{CONFIRM, Latest, WorkItem, gpu::Ingest};
+
+        let latest = Latest::default();
+        let dims = Some((1920, 1080));
+        assert!(
+            latest.submit_gpu(
+                Ingest::Changed {
+                    width: 1920,
+                    height: 1080,
+                },
+                dims,
+            ),
+            "initial Changed frame is queued"
+        );
+        for _ in 0..5 {
+            assert!(
+                !latest.submit_gpu(Ingest::Unchanged, dims),
+                "Unchanged frames do not overwrite unconsumed GpuChanged"
+            );
+        }
+        assert!(
+            matches!(
+                latest.take(),
+                WorkItem::GpuChanged {
+                    width: 1920,
+                    height: 1080
+                }
+            ),
+            "reader receives the initial GpuChanged"
+        );
+
+        for i in 0..CONFIRM {
+            assert!(
+                latest.submit_gpu(Ingest::Unchanged, dims),
+                "repeat #{i} is accepted once slot is empty"
+            );
+            assert!(
+                !latest.submit_gpu(Ingest::Unchanged, dims),
+                "duplicate repeat while slot is full is skipped"
+            );
+            assert!(
+                matches!(latest.take(), WorkItem::GpuStillRepeat),
+                "reader receives repeat #{i}"
+            );
+        }
+        assert!(
+            !latest.submit_gpu(Ingest::Unchanged, dims),
+            "settled static screen skips after CONFIRM repeats"
+        );
+
+        // Pause drops intake and gates `window_due`; resume forces GpuChanged on static screen.
+        latest.set_paused(true);
+        assert!(!latest.window_due(), "window_due is false while paused");
+        assert!(
+            !latest.submit_gpu(Ingest::Unchanged, dims),
+            "submit_gpu ignores frames while paused"
+        );
+        latest.set_paused(false);
+        assert!(latest.window_due(), "window_due resumes immediately");
+        assert!(
+            latest.submit_gpu(Ingest::Unchanged, dims),
+            "first static frame after resume is queued"
+        );
+        assert!(
+            matches!(
+                latest.take(),
+                WorkItem::GpuChanged {
+                    width: 1920,
+                    height: 1080
+                }
+            ),
+            "first static frame after resume forces GpuChanged reload"
+        );
+
+        // Pause while a GpuStillRepeat is pending clears it and forces reload on resume.
+        assert!(
+            latest.submit_gpu(Ingest::Unchanged, dims),
+            "first repeat after resync is queued"
+        );
+        latest.set_paused(true);
+        latest.set_paused(false);
+        assert!(
+            latest.submit_gpu(Ingest::Unchanged, dims),
+            "resync after mid-streak pause queues frame"
+        );
+        assert!(
+            matches!(
+                latest.take(),
+                WorkItem::GpuChanged {
+                    width: 1920,
+                    height: 1080
+                }
+            ),
+            "stale pending GpuStillRepeat is cleared and replaced by GpuChanged"
+        );
+    }
+
+    /// CPU frames (Android / RTMP / fallback) are shared by `Arc` without cloning per frame;
+    /// a pixel copy happens only when `latest_frame` is explicitly requested.
+    #[test]
+    fn cpu_frames_are_shared_without_cloning_until_latest_frame_is_requested() {
+        use std::sync::Arc;
+
+        fn unwrap_cpu(item: super::WorkItem) -> Option<Arc<image::RgbImage>> {
+            match item {
+                super::WorkItem::Cpu(img) => Some(img),
+                #[cfg(windows)]
+                _ => None,
+            }
+        }
+
+        let latest = super::Latest::default();
+        let frame =
+            image::RgbImage::from_fn(4, 3, |x, y| [(x * 10) as u8, (y * 20) as u8, 99].into());
+        let expected = frame.clone();
+        latest.put(frame);
+        let queued = unwrap_cpu(latest.take()).expect("expected CPU work item");
+        let cached = latest
+            .last_cpu
+            .lock()
+            .expect("last_cpu lock")
+            .clone()
+            .expect("last_cpu stores the frame");
+        assert!(
+            Arc::ptr_eq(&queued, &cached),
+            "queued CPU frame and last_cpu share the same Arc allocation"
+        );
+        assert_eq!(
+            latest.latest_frame().as_ref(),
+            Some(&expected),
+            "latest_frame returns an identical RgbImage on demand"
+        );
     }
 }

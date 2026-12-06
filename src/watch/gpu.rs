@@ -8,20 +8,24 @@
 use std::ffi::c_void;
 
 use image::RgbImage;
-use windows::Win32::Graphics::{
-    Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
-    Direct3D11::{
-        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-        D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ,
-        D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC,
-        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
-        D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
-        D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-        D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
-        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+use windows::{
+    Win32::Graphics::{
+        Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+        Direct3D11::{
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+            D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_CPU_ACCESS_READ,
+            D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+            D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+            D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+            D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+            D3D11_USAGE_STAGING, ID3D11Buffer, ID3D11ComputeShader, ID3D11Device,
+            ID3D11DeviceContext, ID3D11Multithread, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11UnorderedAccessView,
+        },
+        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
     },
-    Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+    core::Interface,
 };
 
 use crate::gpu::compile_cs;
@@ -52,7 +56,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
         float3 b = tex_b.Load(int3(dtid.xy, 0)).rgb;
         float3 d = abs(a - b);
         if (max(d.r, max(d.g, d.b)) > 0.001) {
-            g_changed = 1;
+            InterlockedOr(g_changed, 1u);
         }
     }
 
@@ -387,6 +391,14 @@ impl CapturePipeline {
 
     /// Creates the GPU capture pipeline on an explicit `(ID3D11Device, ID3D11DeviceContext)`.
     pub fn new(device: ID3D11Device, ctx: ID3D11DeviceContext) -> Result<Self, String> {
+        let mt: ID3D11Multithread = ctx
+            .cast()
+            .map_err(|e| format!("QueryInterface ID3D11Multithread: {e}"))?;
+        // SAFETY: Enabling D3D11 multithread protection on the immediate context serializes
+        // internal WGC capture calls against reader and on-demand MCP readbacks.
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
         let diff_bc = compile_cs(DIFF_HLSL)?;
         let roi_bc = compile_cs(RESIZE_ROI_HLSL)?;
         let probe_bc = compile_cs(SHOP_PROBE_HLSL)?;
@@ -422,6 +434,11 @@ impl CapturePipeline {
             device,
             ctx,
         })
+    }
+
+    /// Whether this pipeline is bound to the same D3D11 device as `other`.
+    pub fn same_device(&self, other: &ID3D11Device) -> bool {
+        self.device == *other
     }
 
     /// Current resident client dimensions `(width, height)`, if a frame has been ingested.
@@ -939,6 +956,35 @@ mod tests {
         assert!(
             !pipe.has_shop_menu().expect("probe home"),
             "home screen has no shop menu"
+        );
+    }
+
+    #[test]
+    fn d3d11_multithread_protection_is_enabled() {
+        let pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let mt: ID3D11Multithread = pipe
+            .ctx
+            .cast()
+            .expect("immediate context implements ID3D11Multithread");
+        // SAFETY: `GetMultithreadProtected` has no preconditions on a valid `ID3D11Multithread`.
+        let protected = unsafe { mt.GetMultithreadProtected().as_bool() };
+        assert!(
+            protected,
+            "D3D11 immediate context must have multithread protection enabled"
+        );
+    }
+
+    #[test]
+    fn same_device_distinguishes_matching_and_different_devices() {
+        let pipe_a = CapturePipeline::standalone().expect("first D3D11 pipeline initializes");
+        let pipe_b = CapturePipeline::standalone().expect("second D3D11 pipeline initializes");
+        assert!(
+            pipe_a.same_device(&pipe_a.device),
+            "pipeline matches its own D3D11 device"
+        );
+        assert!(
+            !pipe_a.same_device(&pipe_b.device),
+            "pipeline rejects a distinct D3D11 device"
         );
     }
 }
