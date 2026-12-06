@@ -637,6 +637,7 @@ dependencies = [
  "nusb",
  "openh264",
  "qrcode",
+ "raw-window-handle",
  "rml_rtmp",
  "serde",
  "serde_json",

@@ -22,6 +22,7 @@ use windows_capture::{
 };
 
 use super::{Board, Game, Latest, Sight, gpu::CapturePipeline};
+use crate::live::{CaptureBackend, CaptureSource, FrameMeta, LiveState};
 
 const GAME: &str = "BlueArchive.exe";
 /// How often the game's window is looked for, and the frame rate measured.
@@ -29,11 +30,31 @@ const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Where a window's client area lies in the capture's frames, in physical
-/// pixels whatever DPI awareness the process runs with: left, top, width,
-/// height. A frame holds the window's visible frame (DWM's extended frame
-/// bounds): the title bar above the client area and a border around it.
-fn client_area(window: isize) -> Option<(u32, u32, u32, u32)> {
+/// Physical-pixel geometry of the game window's client area, used for both WGC cropping
+/// and aligning Aoi's transparent overlay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientArea {
+    /// Offset and size `(left, top, width, height)` inside the WGC capture texture.
+    pub crop: (u32, u32, u32, u32),
+    /// Desktop coordinates `(x, y)` of the client area's top-left corner in physical pixels.
+    pub origin: (i32, i32),
+    /// Client area dimensions `(width, height)` in physical pixels.
+    pub size: (u32, u32),
+    /// Whether this window is currently the foreground window.
+    pub in_front: bool,
+}
+
+/// Whether `window` is currently the foreground window.
+fn in_front(window: isize) -> bool {
+    // SAFETY: `GetForegroundWindow` takes no arguments and its returned handle is only compared.
+    let front = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    front as isize == window
+}
+
+/// Where a window's client area lies in the capture's frames and on the desktop, in physical
+/// pixels whatever DPI awareness the process runs with. A frame holds the window's visible frame
+/// (DWM's extended frame bounds): the title bar above the client area and a border around it.
+pub(crate) fn client_area(window: isize) -> Option<ClientArea> {
     use windows_sys::Win32::{
         Foundation::{POINT, RECT},
         Graphics::{
@@ -71,27 +92,39 @@ fn client_area(window: isize) -> Option<(u32, u32, u32, u32)> {
     if !ok {
         return None;
     }
-    Some((
-        offset(origin.x, frame.left)?,
-        offset(origin.y, frame.top)?,
-        offset(client.right, client.left)?,
-        offset(client.bottom, client.top)?,
-    ))
+    let width = offset(client.right, client.left)?;
+    let height = offset(client.bottom, client.top)?;
+    Some(ClientArea {
+        crop: (
+            offset(origin.x, frame.left)?,
+            offset(origin.y, frame.top)?,
+            width,
+            height,
+        ),
+        origin: (origin.x, origin.y),
+        size: (width, height),
+        in_front: in_front(window),
+    })
 }
 
 struct Capture {
     latest: Arc<Latest>,
+    live: LiveState,
     /// The game's window handle.
     window: isize,
 }
 
 impl GraphicsCaptureApiHandler for Capture {
-    type Flags = (Arc<Latest>, isize);
+    type Flags = (Arc<Latest>, LiveState, isize);
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let (latest, window) = ctx.flags;
-        Ok(Self { latest, window })
+        let (latest, live, window) = ctx.flags;
+        Ok(Self {
+            latest,
+            live,
+            window,
+        })
     }
 
     fn on_frame_arrived(
@@ -103,9 +136,11 @@ impl GraphicsCaptureApiHandler for Capture {
             return Ok(());
         }
         let (width, height) = (frame.width(), frame.height());
-        let client = client_area(self.window)
-            .filter(|&(l, t, w, h)| l + w <= width && t + h <= height)
-            .unwrap_or((0, 0, width, height));
+        let area = client_area(self.window)
+            .filter(|a| a.crop.0 + a.crop.2 <= width && a.crop.1 + a.crop.3 <= height);
+        let client = area.map_or((0, 0, width, height), |a| a.crop);
+        let origin = area.map(|a| a.origin);
+        let front = area.map_or_else(|| in_front(self.window), |a| a.in_front);
 
         // Fast GPU-resident path: keep the D3D11 texture on GPU and skip unchanged frames
         // via a 4-byte compute diff readback.
@@ -140,6 +175,17 @@ impl GraphicsCaptureApiHandler for Capture {
             res
         };
         if let Some(Ok((ingest, dims))) = gpu_result {
+            let frame_changed = matches!(ingest, super::gpu::Ingest::Changed { .. });
+            let size = dims.unwrap_or((client.2, client.3));
+            self.live.record_frame(FrameMeta {
+                source: CaptureSource::Window,
+                origin,
+                size,
+                in_front: front,
+                backend: CaptureBackend::Gpu,
+                frame_changed,
+                now: Instant::now(),
+            });
             self.latest.submit_gpu(ingest, dims);
             return Ok(());
         }
@@ -150,6 +196,15 @@ impl GraphicsCaptureApiHandler for Capture {
         let pixels = buffer.as_nopadding_buffer()?;
         let rgb = super::client_rgb(pixels, width, (left, top, w, h));
         if let Some(image) = RgbImage::from_raw(w, h, rgb) {
+            self.live.record_frame(FrameMeta {
+                source: CaptureSource::Window,
+                origin,
+                size: (w, h),
+                in_front: front,
+                backend: CaptureBackend::Cpu,
+                frame_changed: true,
+                now: Instant::now(),
+            });
             self.latest.put_window(image);
         }
         Ok(())
@@ -208,6 +263,7 @@ fn game_window() -> Option<Window> {
 fn capture(
     window: Window,
     latest: Arc<Latest>,
+    live: LiveState,
 ) -> Result<CaptureControl<Capture, CaptureError>, String> {
     let settings = Settings::new(
         window,
@@ -217,7 +273,7 @@ fn capture(
         MinimumUpdateIntervalSettings::Custom(super::READING),
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        (latest, window.as_raw_hwnd() as isize),
+        (latest, live, window.as_raw_hwnd() as isize),
     );
     Capture::start_free_threaded(settings).map_err(|err| err.to_string())
 }
@@ -257,8 +313,8 @@ fn run_at_full_speed() {
 }
 
 /// Looks for the game's window every `LOOK_INTERVAL`, captures it into
-/// `latest`, and tells the frame rate of the `frames` read.
-pub(super) fn look(board: &Board, latest: &Arc<Latest>, frames: &AtomicU32) {
+/// `latest`, updates `live` geometry/lifecycle, and tells the frame rate of the `frames` read.
+pub(super) fn look(board: &Board, latest: &Arc<Latest>, live: &LiveState, frames: &AtomicU32) {
     run_at_full_speed();
     let mut session: Option<(Window, CaptureControl<Capture, CaptureError>)> = None;
     let mut since = Instant::now();
@@ -273,6 +329,7 @@ pub(super) fn look(board: &Board, latest: &Arc<Latest>, frames: &AtomicU32) {
                 let _ = control.stop();
             }
             latest.clear_gpu();
+            live.note_source_gone(CaptureSource::Window);
             // The phone's screen and the pause outlast the game's window.
             board.update(|seen| {
                 seen.game = Game::Absent;
@@ -282,14 +339,35 @@ pub(super) fn look(board: &Board, latest: &Arc<Latest>, frames: &AtomicU32) {
         if session.is_none()
             && let Some(window) = game_window()
         {
-            match capture(window, latest.clone()) {
+            let hwnd = window.as_raw_hwnd() as isize;
+            match capture(window, latest.clone(), live.clone()) {
                 Ok(control) => {
                     session = Some((window, control));
                     latest.dropped.store(0, Ordering::Relaxed);
+                    let area = client_area(hwnd);
+                    live.note_source_found(
+                        CaptureSource::Window,
+                        area.map(|a| a.origin),
+                        area.map(|a| a.size),
+                        area.map_or_else(|| in_front(hwnd), |a| a.in_front),
+                    );
                     board.update(|seen| seen.game = Game::Captured);
                 }
-                Err(message) => board.update(|seen| seen.game = Game::Failed(message)),
+                Err(message) => {
+                    live.note_capture_error(Some(message.clone()));
+                    board.update(|seen| seen.game = Game::Failed(message));
+                }
             }
+        } else if let Some((window, _)) = session.as_ref()
+            && latest.is_paused()
+        {
+            let hwnd = window.as_raw_hwnd() as isize;
+            let area = client_area(hwnd);
+            live.note_window_geometry(
+                area.map(|a| a.origin),
+                area.map(|a| a.size),
+                area.map_or_else(|| in_front(hwnd), |a| a.in_front),
+            );
         }
         let fps = frames.swap(0, Ordering::Relaxed) as f32 / since.elapsed().as_secs_f32();
         since = Instant::now();

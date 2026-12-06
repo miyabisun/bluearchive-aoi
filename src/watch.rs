@@ -29,6 +29,9 @@ use crate::{
     broadcast::{Cast, Receiver},
     keep::{Kept, now},
     ledger::{self, Ledger},
+    live::{
+        CaptureBackend, CaptureSource, FrameMeta, FrameSource, LiveState, RecognitionDiagnostics,
+    },
     quantity::Count,
     schedule, screen,
     shop::{Seen as ShopSeen, Shelves, ShopRow},
@@ -192,6 +195,7 @@ type Report = dyn Fn(&Status, Option<Update>) + Send + Sync;
 /// Keeps what is seen and reports the status whenever it changes.
 struct Board {
     seen: Mutex<(Seen, Option<Status>)>,
+    live: LiveState,
     report: Box<Report>,
 }
 
@@ -201,12 +205,16 @@ impl Board {
         change(&mut guard.0);
         let now = status(&guard.0);
         if guard.1.as_ref() != Some(&now) {
+            self.live.set_status(now.clone());
             (self.report)(&now, None);
             guard.1 = Some(now);
         }
     }
 
     fn changed(&self, update: Update) {
+        if let Update::Place(place) = &update {
+            self.live.set_place(*place);
+        }
         let guard = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         (self.report)(&status(&guard.0), Some(update));
     }
@@ -488,24 +496,63 @@ impl Latest {
         }
     }
 
-    /// On-demand CPU readback of the latest captured frame (native client resolution).
-    fn latest_frame(&self) -> Option<RgbImage> {
+    /// Returns whether a captured frame is currently available without triggering GPU readback.
+    fn has_frame(&self) -> bool {
         let external = self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed);
         #[cfg(windows)]
         if !external {
-            let mut guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pipe) = guard.as_mut()
-                && let Ok(Some(image)) = pipe.readback_full()
+            let guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(|pipe| pipe.dimensions().is_some())
             {
-                return Some(image);
+                return true;
             }
         }
         let _ = external;
         self.last_cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// On-demand CPU readback of the latest captured frame (native client resolution),
+    /// propagating GPU readback errors to callers such as MCP tools.
+    fn try_latest_frame(&self) -> Result<Option<RgbImage>, String> {
+        let external = self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        if !external {
+            let mut guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pipe) = guard.as_mut()
+                && let Some(image) = pipe.readback_full()?
+            {
+                return Ok(Some(image));
+            }
+        }
+        let _ = external;
+        Ok(self
+            .last_cpu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
-            .cloned()
+            .cloned())
+    }
+
+    /// On-demand CPU readback of the latest captured frame (native client resolution).
+    fn latest_frame(&self) -> Option<RgbImage> {
+        self.try_latest_frame().ok().flatten()
+    }
+}
+
+struct LatestFrames(Arc<Latest>);
+
+impl FrameSource for LatestFrames {
+    fn capture_game(&self) -> Result<Option<RgbImage>, String> {
+        self.0.try_latest_frame()
+    }
+
+    fn has_frame(&self) -> bool {
+        self.0.has_frame()
     }
 }
 
@@ -629,31 +676,58 @@ pub fn start(
     phone_dir: PathBuf,
     report: impl Fn(&Status, Option<Update>) + Send + Sync + 'static,
 ) -> Watcher {
+    start_observing(recognizer, kept, phone_dir, LiveState::new(), report)
+}
+
+/// Starts watching while publishing live frame/window/recognition metadata into `live`
+/// and wiring on-demand frame readback for local HTTP MCP consumers.
+pub fn start_observing(
+    recognizer: Arc<Recognizer>,
+    kept: Kept,
+    phone_dir: PathBuf,
+    live: LiveState,
+    report: impl Fn(&Status, Option<Update>) + Send + Sync + 'static,
+) -> Watcher {
     let board = Arc::new(Board {
         seen: Mutex::new((Seen::default(), None)),
+        live: live.clone(),
         report: Box::new(report),
     });
     let latest = Arc::new(Latest::default());
+    live.set_frame_source(Some(Arc::new(LatestFrames(Arc::clone(&latest)))));
     let frames = Arc::new(AtomicU32::new(0));
     let phone = {
         let (latest, windowed, board) = (latest.clone(), latest.clone(), board.clone());
+        let (live_frame, live_link) = (live.clone(), live.clone());
         Arc::new(Phone::new(
             phone_dir,
             latest.paused.clone(),
             move |frame| {
                 if latest.due() {
+                    live_frame.record_frame(FrameMeta {
+                        source: CaptureSource::Phone,
+                        origin: None,
+                        size: frame.dimensions(),
+                        in_front: false,
+                        backend: CaptureBackend::Cpu,
+                        frame_changed: true,
+                        now: Instant::now(),
+                    });
                     latest.put(frame);
                 }
             },
             move |link| {
                 let streaming = matches!(link, Link::Streaming { .. });
                 windowed.phone.store(streaming, Ordering::Relaxed);
-                if !streaming {
+                if streaming {
+                    live_link.note_source_found(CaptureSource::Phone, None, None, false);
+                } else {
                     *windowed
                         .last_cpu
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = None;
                     windowed.mark_resync();
+                    live_link.note_source_gone(CaptureSource::Phone);
                 }
                 board.update(|seen| seen.phone = streaming);
                 board.changed(Update::Phone(link.clone()));
@@ -664,7 +738,7 @@ pub fn start(
         board: board.clone(),
         latest: latest.clone(),
         phone: phone.clone(),
-        cast: receiver(&latest, &board),
+        cast: receiver(&latest, &board, &live),
     };
 
     // The reader: the newest frame into the tally.
@@ -701,30 +775,43 @@ pub fn start(
     phone.start();
     // The watcher: the game's window into a capture, and the frame rate.
     #[cfg(windows)]
-    thread::spawn(move || window::look(&board, &latest, &frames));
+    thread::spawn(move || window::look(&board, &latest, &live, &frames));
     #[cfg(not(windows))]
     board.update(|seen| seen.game = Game::NoSource);
     watcher
 }
 
 /// Waits for a streaming app, its frames read as a phone's.
-fn receiver(latest: &Arc<Latest>, board: &Arc<Board>) -> Receiver {
+fn receiver(latest: &Arc<Latest>, board: &Arc<Board>, live: &LiveState) -> Receiver {
     let (latest, windowed, board) = (latest.clone(), latest.clone(), board.clone());
+    let (live_frame, live_cast) = (live.clone(), live.clone());
     Receiver::new(
         move |frame| {
             if latest.due() {
+                live_frame.record_frame(FrameMeta {
+                    source: CaptureSource::Cast,
+                    origin: None,
+                    size: frame.dimensions(),
+                    in_front: false,
+                    backend: CaptureBackend::Cpu,
+                    frame_changed: true,
+                    now: Instant::now(),
+                });
                 latest.put(frame);
             }
         },
         move |cast| {
             let receiving = matches!(cast, Cast::Receiving { .. });
             windowed.cast.store(receiving, Ordering::Relaxed);
-            if !receiving {
+            if receiving {
+                live_cast.note_source_found(CaptureSource::Cast, None, None, false);
+            } else {
                 *windowed
                     .last_cpu
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = None;
                 windowed.mark_resync();
+                live_cast.note_source_gone(CaptureSource::Cast);
             }
             board.update(|seen| seen.cast = receiving);
             board.changed(Update::Cast(cast.clone()));
@@ -876,6 +963,14 @@ impl Read {
     ) -> bool {
         if screen::too_small(shot) {
             self.last_reading = None;
+            board.live.record_reading(
+                None,
+                None,
+                RecognitionDiagnostics {
+                    last_read_kind: "too_small",
+                    ..Default::default()
+                },
+            );
             board.update(|seen| seen.sight = Sight::TooSmall);
             return false;
         }
@@ -929,6 +1024,14 @@ impl Read {
             && screen::unit(width, height) * 16.0 / 9.0 < 1500.0
         {
             self.last_reading = None;
+            board.live.record_reading(
+                None,
+                None,
+                RecognitionDiagnostics {
+                    last_read_kind: "too_small",
+                    ..Default::default()
+                },
+            );
             board.update(|seen| seen.sight = Sight::TooSmall);
             return false;
         }
@@ -1147,15 +1250,10 @@ impl Read {
         if let Some(place) = self.place.observe(place) {
             board.changed(Update::Place(place));
         }
+        let (screen, diagnostics) = diagnostics_of(read.as_ref());
+        board.live.record_reading(screen, place, diagnostics);
         board.update(|seen| {
-            seen.sight = read.as_ref().map_or(Sight::Other, |frame| {
-                Sight::Screen(match frame {
-                    Shown::List(List::Items, ..) => Screen::Items,
-                    Shown::List(List::Equipment, ..) => Screen::Equipment,
-                    Shown::Student(..) => Screen::Students,
-                    Shown::Shop(_) => Screen::Shops,
-                })
-            });
+            seen.sight = screen.map_or(Sight::Other, Sight::Screen);
         });
         self.ledger.frame();
         match read {
@@ -1192,6 +1290,51 @@ impl Read {
             _ => {}
         }
         reads
+    }
+}
+
+fn diagnostics_of(read: Option<&Shown>) -> (Option<Screen>, RecognitionDiagnostics) {
+    match read {
+        Some(Shown::List(list, cells, _)) => {
+            let (screen, kind) = match list {
+                List::Items => (Screen::Items, "items"),
+                List::Equipment => (Screen::Equipment, "equipment"),
+            };
+            (
+                Some(screen),
+                RecognitionDiagnostics {
+                    last_read_kind: kind,
+                    last_list_cells: Some(cells.len()),
+                    last_list_identified: Some(cells.iter().filter(|c| c.id.is_some()).count()),
+                    last_list_counted: Some(cells.iter().filter(|c| c.quantity.is_some()).count()),
+                    ..Default::default()
+                },
+            )
+        }
+        Some(Shown::Student(id, _)) => (
+            Some(Screen::Students),
+            RecognitionDiagnostics {
+                last_read_kind: "student",
+                last_student_id: *id,
+                ..Default::default()
+            },
+        ),
+        Some(Shown::Shop(seen)) => (
+            Some(Screen::Shops),
+            RecognitionDiagnostics {
+                last_read_kind: "shop",
+                last_shop_name: Some(seen.shop),
+                last_shop_offers: Some(seen.offers.len()),
+                ..Default::default()
+            },
+        ),
+        None => (
+            None,
+            RecognitionDiagnostics {
+                last_read_kind: "other",
+                ..Default::default()
+            },
+        ),
     }
 }
 
@@ -1833,5 +1976,33 @@ mod tests {
             Some(&expected),
             "latest_frame returns an identical RgbImage on demand"
         );
+    }
+
+    #[test]
+    fn latest_frames_adapter_reports_availability_and_reads_on_demand() {
+        use std::sync::Arc;
+
+        use crate::live::FrameSource;
+
+        let latest = Arc::new(super::Latest::default());
+        let source = super::LatestFrames(Arc::clone(&latest));
+        assert!(!source.has_frame(), "no frame before put");
+        assert_eq!(
+            source.capture_game().expect("empty capture succeeds"),
+            None,
+            "capture_game returns None when empty"
+        );
+
+        let frame = image::RgbImage::from_pixel(8, 6, image::Rgb([12, 34, 56]));
+        latest.put(frame.clone());
+        assert!(source.has_frame(), "has_frame becomes true after put");
+        assert_eq!(
+            source.capture_game().expect("capture succeeds").as_ref(),
+            Some(&frame),
+            "capture_game returns the stored frame"
+        );
+
+        latest.set_paused(true);
+        assert!(!source.has_frame(), "pausing clears retained CPU frame");
     }
 }

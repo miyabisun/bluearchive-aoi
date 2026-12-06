@@ -20,6 +20,7 @@ use crate::{
     ground::{Behind, Ground},
     keep::{self, Kept, ReadAt, now},
     kinds::Kinds,
+    live::{DataCounts, LiveState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
@@ -373,11 +374,22 @@ impl Live {
     }
 }
 
+fn counts_from_snapshot(snapshot: &Snapshot) -> DataCounts {
+    DataCounts {
+        items: snapshot.items.len(),
+        equipment: snapshot.equipment.len(),
+        shops: snapshot.shops.len(),
+        students: snapshot.students.len(),
+        credits: snapshot.credits,
+    }
+}
+
 /// What the window works with: the snapshot the watcher keeps current, and what the
 /// window's commands need. Every change is signalled, so the window takes the new snapshot.
 pub struct Core {
     latest: Mutex<Arc<Snapshot>>,
     live: Mutex<Live>,
+    live_state: LiveState,
     recognizer: Arc<Recognizer>,
     pub places: Places,
     /// Windows' arrow cursor in the colour chosen; none where it is left alone (the tests).
@@ -399,9 +411,12 @@ impl Core {
     ) -> Self {
         let starting = Snapshot::starting(&recognizer, kept, keep_error);
         let live = Live::from_snapshot(&starting);
+        let live_state = LiveState::new();
+        live_state.set_counts(counts_from_snapshot(&starting));
         Self {
             latest: Mutex::new(Arc::new(starting)),
             live: Mutex::new(live),
+            live_state,
             recognizer,
             places,
             highlight: cursor.then(Highlight::start),
@@ -410,13 +425,19 @@ impl Core {
         }
     }
 
+    /// Shared live observation handle for on-demand MCP state and screenshot queries.
+    pub fn live_state(&self) -> LiveState {
+        self.live_state.clone()
+    }
+
     /// Starts reading the game (its phone's key and the phone paired sit beside what is kept).
     pub fn watch(self: &Arc<Self>, kept: Kept, phone_dir: PathBuf) {
         let core = Arc::downgrade(self);
-        let watcher = watch::start(
+        let watcher = watch::start_observing(
             self.recognizer.clone(),
             kept,
             phone_dir,
+            self.live_state.clone(),
             move |status, update| {
                 if let Some(core) = core.upgrade() {
                     match update {
@@ -480,11 +501,13 @@ impl Core {
             snapshot.cast = live.cast.clone();
         }
         let result = change(snapshot, self);
+        let counts = counts_from_snapshot(snapshot);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             *live = Live::from_snapshot(snapshot);
         }
         drop(guard);
+        self.live_state.set_counts(counts);
         let _ = self.changed.unbounded_send(());
         result
     }
@@ -599,6 +622,7 @@ impl Core {
 
     /// Pauses reading the game, or resumes it; the status tells which.
     pub fn set_paused(&self, paused: bool) {
+        self.live_state.set_paused(paused);
         if let Some(watcher) = self.watcher.get() {
             watcher.pause(paused);
         }
@@ -728,6 +752,42 @@ mod tests {
         assert!(
             Arc::ptr_eq(&a, &b),
             "repeated Core::snapshot() calls must share the same Arc without deep cloning"
+        );
+    }
+
+    #[test]
+    fn core_live_state_tracks_counts_and_paused_transitions() {
+        let recognizer = Arc::new(Recognizer::embedded().expect("embedded data loads"));
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let dir = std::env::temp_dir().join(format!("aoi-app-live-test-{}", std::process::id()));
+        let places = Places {
+            state: dir.join("state.json"),
+            latest: dir.join("aoi.yaml"),
+            settings: dir.join("settings.json"),
+            exports: dir,
+        };
+        let mut kept = Kept::default();
+        let first_item = recognizer.catalog(List::Items).entries()[0].id;
+        kept.items
+            .insert(first_item, crate::quantity::Count::Exact(10));
+        kept.credits = Some(500_000);
+        let core = Core::new(recognizer, places, &kept, None, tx, false);
+        let live = core.live_state();
+        let json = live.state_json();
+        assert_eq!(json["counts"]["items"], 1, "initial kept item count synced");
+        assert_eq!(json["counts"]["credits"], 500_000, "initial credits synced");
+        assert_eq!(json["paused"], false, "not paused initially");
+
+        core.set_paused(true);
+        let paused = live.state_json();
+        assert_eq!(paused["status"], "paused", "set_paused updates live status");
+        assert_eq!(paused["paused"], true, "set_paused updates paused flag");
+
+        core.set_paused(false);
+        assert_eq!(
+            live.state_json()["paused"],
+            false,
+            "resuming clears paused flag"
         );
     }
 }

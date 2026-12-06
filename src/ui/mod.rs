@@ -825,6 +825,20 @@ pub fn opening_place<D: Copy>(
     Some((*display, bounds))
 }
 
+#[cfg(windows)]
+fn window_hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn window_hwnd(_window: &Window) -> Option<isize> {
+    None
+}
+
 /// Opens the window over what `core` keeps, its changes signalled on `changes`: where it was left
 /// (`opening_place`), or else centred on the primary monitor.
 pub fn open(
@@ -860,6 +874,7 @@ pub fn open(
             ..Default::default()
         },
         |window, cx| {
+            core.live_state().set_aoi_window_hwnd(window_hwnd(window));
             cx.set_global(Theme::chosen(settings.theme, window.appearance()));
             let aoi = cx.new(|cx| Aoi::new(core, changes, settings, window, cx));
             aoi.focus_handle(cx).focus(window, cx);
@@ -881,12 +896,19 @@ pub fn run(recognizer: Arc<Recognizer>, places: Places) {
             let phone_dir = places
                 .state
                 .parent()
-                .map_or_default(std::path::Path::to_path_buf);
+                .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf);
             let core = Arc::new(Core::new(recognizer, places, &kept, trouble, changed, true));
             core.watch(kept, phone_dir);
+            let live_state = core.live_state();
+            let mcp_server =
+                std::sync::Mutex::new(crate::http_mcp::start_live_default(live_state.clone()));
             let _ = open(core, changes, settings, cx);
-            cx.on_window_closed(|cx, _| {
+            cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    live_state.set_aoi_window_hwnd(None);
+                    if let Ok(mut guard) = mcp_server.lock() {
+                        guard.take();
+                    }
                     cx.quit();
                 }
             })
