@@ -23,7 +23,10 @@ use windows::{
             ID3D11DeviceContext, ID3D11Multithread, ID3D11ShaderResourceView, ID3D11Texture2D,
             ID3D11UnorderedAccessView,
         },
-        Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+        Dxgi::{
+            Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+            IDXGIDevice3,
+        },
     },
     core::Interface,
 };
@@ -197,6 +200,11 @@ pub enum Ingest {
     Changed { width: u32, height: u32 },
 }
 
+/// Idle capacity of the GPU ROI readback buffer (enough for the top-bar strip, ~1 MB).
+const ROI_IDLE_CAP: usize = 1920 * 128;
+/// Allocation granularity for growing `RoiOutput` without doubling full-frame buffers.
+const ROI_GROW_STEP: usize = 16_384;
+
 struct RoiOutput {
     gpu: ID3D11Buffer,
     uav: ID3D11UnorderedAccessView,
@@ -262,7 +270,16 @@ impl RoiOutput {
         if needed <= self.capacity {
             return Ok(());
         }
-        *self = Self::create(device, needed.next_power_of_two())?;
+        let cap = needed.max(1024).next_multiple_of(ROI_GROW_STEP);
+        *self = Self::create(device, cap)?;
+        Ok(())
+    }
+
+    fn shrink_to_idle(&mut self, device: &ID3D11Device) -> Result<(), String> {
+        if self.capacity <= ROI_IDLE_CAP * 2 {
+            return Ok(());
+        }
+        *self = Self::create(device, ROI_IDLE_CAP)?;
         Ok(())
     }
 }
@@ -290,7 +307,6 @@ pub struct CapturePipeline {
     flag_staging: ID3D11Buffer,
     pair: Option<ResidentPair>,
     roi_out: RoiOutput,
-    full_staging: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
 // SAFETY: `CapturePipeline` is always accessed exclusively under a `Mutex` shared between
@@ -418,7 +434,7 @@ impl CapturePipeline {
                 .map_err(|e| format!("CreateComputeShader probe: {e}"))?;
         }
         let flag_out = RoiOutput::create(&device, 1)?;
-        let roi_out = RoiOutput::create(&device, 1920 * 128)?;
+        let roi_out = RoiOutput::create(&device, ROI_IDLE_CAP)?;
         Ok(Self {
             cb_16: create_cbuffer(&device, 16)?,
             cb_32: create_cbuffer(&device, 32)?,
@@ -430,10 +446,24 @@ impl CapturePipeline {
             flag_staging: flag_out.staging,
             pair: None,
             roi_out,
-            full_staging: None,
             device,
             ctx,
         })
+    }
+
+    /// Shrinks the GPU/staging ROI readback buffer back to strip size when full-frame
+    /// readbacks are no longer active and flushes/trims deferred D3D11 driver allocations.
+    pub fn shrink_roi(&mut self) {
+        if self.roi_out.shrink_to_idle(&self.device).is_ok() {
+            // SAFETY: Flushing the immediate context commits deferred buffer destruction,
+            // and `IDXGIDevice3::Trim` asks the DXGI driver to release pooled scratch memory.
+            unsafe {
+                self.ctx.Flush();
+                if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+                    dxgi.Trim();
+                }
+            }
+        }
     }
 
     /// Whether this pipeline is bound to the same D3D11 device as `other`.
@@ -677,53 +707,43 @@ impl CapturePipeline {
     }
 
     /// Reads back the latest GPU-resident client frame at native resolution on demand
-    /// (for MCP screenshot capture). Allocates a fresh `RgbImage` only when called.
+    /// (for MCP screenshot capture). Allocates a transient staging texture and drops it
+    /// immediately so idle processes do not retain a 12+ MB staging buffer.
     pub fn readback_full(&mut self) -> Result<Option<RgbImage>, String> {
         let Some(pair) = self.pair.as_ref().filter(|p| p.has_prev) else {
             return Ok(None);
         };
         let (w, h) = (pair.width, pair.height);
-        let need_staging = self
-            .full_staging
-            .as_ref()
-            .is_none_or(|&(sw, sh, _)| sw != w || sh != h);
-        if need_staging {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex = None;
-            // SAFETY: `desc` describes a valid CPU-readable RGBA8 staging texture.
-            unsafe {
-                self.device
-                    .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
-            }
-            .map_err(|e| format!("CreateTexture2D full staging: {e}"))?;
-            let tex = tex.ok_or_else(|| "CreateTexture2D full staging None".to_owned())?;
-            self.full_staging = Some((w, h, tex));
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `desc` describes a valid CPU-readable RGBA8 staging texture.
+        unsafe {
+            self.device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
         }
-        let (_, _, staging) = self
-            .full_staging
-            .as_ref()
-            .ok_or_else(|| "full staging missing".to_owned())?;
+        .map_err(|e| format!("CreateTexture2D full staging: {e}"))?;
+        let staging = tex.ok_or_else(|| "CreateTexture2D full staging None".to_owned())?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
         // SAFETY: `staging` matches `pair.textures[pair.cur]` dimensions `(w, h)` and format RGBA8.
         unsafe {
-            self.ctx.CopyResource(staging, &pair.textures[pair.cur]);
+            self.ctx.CopyResource(&staging, &pair.textures[pair.cur]);
             self.ctx
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
                 .map_err(|e| format!("Map full staging: {e}"))?;
             let pitch = mapped.RowPitch as usize;
             let raw = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), (h as usize) * pitch);
@@ -734,7 +754,16 @@ impl CapturePipeline {
                     rgb.extend_from_slice(&px[..3]);
                 }
             }
-            self.ctx.Unmap(staging, 0);
+            self.ctx.Unmap(&staging, 0);
+        }
+        drop(staging);
+        // SAFETY: Flushing the immediate context and trimming DXGI releases the transient
+        // staging texture instead of holding it in the driver pool.
+        unsafe {
+            self.ctx.Flush();
+            if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
         }
         Ok(RgbImage::from_raw(w, h, rgb))
     }

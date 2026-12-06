@@ -352,10 +352,32 @@ pub fn restart() -> ! {
     std::process::exit(0);
 }
 
+/// Lightweight watcher state updated frequently (status ticks, place, phone, cast)
+/// without cloning the full `Snapshot` data tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Live {
+    pub status: Status,
+    pub place: Option<Place>,
+    pub phone: Link,
+    pub cast: Cast,
+}
+
+impl Live {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            status: snapshot.status.clone(),
+            place: snapshot.place,
+            phone: snapshot.phone.clone(),
+            cast: snapshot.cast.clone(),
+        }
+    }
+}
+
 /// What the window works with: the snapshot the watcher keeps current, and what the
 /// window's commands need. Every change is signalled, so the window takes the new snapshot.
 pub struct Core {
-    latest: Mutex<Snapshot>,
+    latest: Mutex<Arc<Snapshot>>,
+    live: Mutex<Live>,
     recognizer: Arc<Recognizer>,
     pub places: Places,
     /// Windows' arrow cursor in the colour chosen; none where it is left alone (the tests).
@@ -375,8 +397,11 @@ impl Core {
         changed: UnboundedSender<()>,
         cursor: bool,
     ) -> Self {
+        let starting = Snapshot::starting(&recognizer, kept, keep_error);
+        let live = Live::from_snapshot(&starting);
         Self {
-            latest: Mutex::new(Snapshot::starting(&recognizer, kept, keep_error)),
+            latest: Mutex::new(Arc::new(starting)),
+            live: Mutex::new(live),
             recognizer,
             places,
             highlight: cursor.then(Highlight::start),
@@ -394,22 +419,72 @@ impl Core {
             phone_dir,
             move |status, update| {
                 if let Some(core) = core.upgrade() {
-                    core.update(|snapshot, core| {
-                        snapshot.apply(&core.recognizer, &core.places, status, update);
-                    });
+                    match update {
+                        None => {
+                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
+                            live.status = status.clone();
+                            drop(live);
+                            let _ = core.changed.unbounded_send(());
+                        }
+                        Some(Update::Place(place)) => {
+                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
+                            live.status = status.clone();
+                            live.place = place;
+                            drop(live);
+                            let _ = core.changed.unbounded_send(());
+                        }
+                        Some(Update::Phone(link)) => {
+                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
+                            live.status = status.clone();
+                            live.phone = link;
+                            drop(live);
+                            let _ = core.changed.unbounded_send(());
+                        }
+                        Some(Update::Cast(cast)) => {
+                            let mut live = core.live.lock().unwrap_or_else(PoisonError::into_inner);
+                            live.status = status.clone();
+                            live.cast = cast;
+                            drop(live);
+                            let _ = core.changed.unbounded_send(());
+                        }
+                        Some(data_update) => {
+                            core.update(|snapshot, core| {
+                                snapshot.apply(
+                                    &core.recognizer,
+                                    &core.places,
+                                    status,
+                                    Some(data_update),
+                                );
+                            });
+                        }
+                    }
                 }
             },
         );
         let _ = self.watcher.set(watcher);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Arc<Snapshot>> {
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Changes the snapshot and signals it.
     pub fn update<T>(&self, change: impl FnOnce(&mut Snapshot, &Self) -> T) -> T {
-        let result = change(&mut self.lock(), self);
+        let mut guard = self.lock();
+        let snapshot = Arc::make_mut(&mut guard);
+        {
+            let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            snapshot.status = live.status.clone();
+            snapshot.place = live.place;
+            snapshot.phone = live.phone.clone();
+            snapshot.cast = live.cast.clone();
+        }
+        let result = change(snapshot, self);
+        {
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            *live = Live::from_snapshot(snapshot);
+        }
+        drop(guard);
         let _ = self.changed.unbounded_send(());
         result
     }
@@ -419,9 +494,17 @@ impl Core {
         &self.recognizer
     }
 
-    /// The snapshot now.
-    pub fn snapshot(&self) -> Snapshot {
-        self.lock().clone()
+    /// The shared snapshot now (zero-copy `Arc` clone).
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.lock())
+    }
+
+    /// The lightweight live watcher state now.
+    pub fn live(&self) -> Live {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Marks the student `id` for training up to `target`, or unmarks them
@@ -622,4 +705,29 @@ pub fn run() {
     let recognizer = Arc::new(Recognizer::embedded().expect("the built-in data is broken"));
     let places = places().expect("the app's folders are known");
     crate::ui::run(recognizer, places);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_snapshot_shares_arc_without_deep_copy() {
+        let recognizer = Arc::new(Recognizer::embedded().expect("embedded data loads"));
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let dir = std::env::temp_dir().join(format!("aoi-app-test-{}", std::process::id()));
+        let places = Places {
+            state: dir.join("state.json"),
+            latest: dir.join("aoi.yaml"),
+            settings: dir.join("settings.json"),
+            exports: dir,
+        };
+        let core = Core::new(recognizer, places, &Kept::default(), None, tx, false);
+        let a = core.snapshot();
+        let b = core.snapshot();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "repeated Core::snapshot() calls must share the same Arc without deep cloning"
+        );
+    }
 }

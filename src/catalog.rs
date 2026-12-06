@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -16,7 +16,7 @@ use crate::{
     Cell, Item, Row,
     glyph::Fonts,
     grid,
-    icon::{IconMatcher, Mask, Rarity},
+    icon::{IconBank, IconMatcher, Mask, Rarity},
     order,
     quantity::{self, Count},
 };
@@ -116,16 +116,16 @@ fn drawn(image: &RgbImage, card: &grid::Card, missing: Option<usize>) -> u64 {
 /// How many cards' tellings are kept: a list shows 20 to 25 cards, so the last few frames'.
 const TOLD_KEPT: usize = 128;
 
-/// The cards told apart lately, the oldest first out.
+/// The cards told apart lately, keyed by 256-bit digest, the oldest first out.
 #[derive(Default)]
 struct Told {
-    by_look: HashMap<Vec<u8>, Result<usize, Vec<usize>>>,
-    order: VecDeque<Vec<u8>>,
+    by_look: HashMap<[u8; 32], Result<usize, Vec<usize>>>,
+    order: VecDeque<[u8; 32]>,
 }
 
 impl Told {
-    fn keep(&mut self, look: Vec<u8>, told: Result<usize, Vec<usize>>) {
-        if self.by_look.insert(look.clone(), told).is_none() {
+    fn keep(&mut self, look: [u8; 32], told: Result<usize, Vec<usize>>) {
+        if self.by_look.insert(look, told).is_none() {
             self.order.push_back(look);
             if self.order.len() > TOLD_KEPT
                 && let Some(oldest) = self.order.pop_front()
@@ -143,13 +143,37 @@ impl Catalog {
         rules: Rules,
         picture: impl Fn(&str) -> Result<RgbaImage, String>,
     ) -> Result<Self, String> {
-        let mut icons: Vec<&str> = entries.iter().map(|e| e.icon.as_str()).collect();
+        let mut icons: Vec<String> = entries.iter().map(|e| e.icon.clone()).collect();
         icons.sort_unstable();
         icons.dedup();
-        let images = icons
+        let icon_refs: Vec<&str> = icons.iter().map(String::as_str).collect();
+        let images = icon_refs
             .iter()
             .map(|name| picture(name))
             .collect::<Result<Vec<_>, _>>()?;
+        let matcher = IconMatcher::new(&images, rarities(&entries, &icon_refs), rules.mask);
+        Ok(Self::with_matcher(entries, rules, &icon_refs, matcher))
+    }
+
+    /// The catalog of `entries`, sharing `bank` under `mask_idx` over the leading `icons`.
+    pub(crate) fn from_shared(
+        entries: Vec<Item>,
+        rules: Rules,
+        icons: &[&str],
+        bank: Arc<IconBank>,
+        mask_idx: usize,
+    ) -> Self {
+        let matcher =
+            IconMatcher::from_shared(bank, mask_idx, icons.len(), rarities(&entries, icons));
+        Self::with_matcher(entries, rules, icons, matcher)
+    }
+
+    fn with_matcher(
+        entries: Vec<Item>,
+        rules: Rules,
+        icons: &[&str],
+        matcher: IconMatcher,
+    ) -> Self {
         let icon_ignored = icons
             .iter()
             .map(|name| {
@@ -171,8 +195,8 @@ impl Catalog {
                 keys
             })
             .collect();
-        Ok(Self {
-            matcher: IconMatcher::new(&images, rarities(&entries, &icons), rules.mask),
+        Self {
+            matcher,
             icon_keys,
             icon_ignored,
             entries,
@@ -181,7 +205,7 @@ impl Catalog {
             told_apart: AtomicUsize::new(0),
             read_anew: AtomicUsize::new(0),
             reads: Mutex::new(Reads::default()),
-        })
+        }
     }
 
     /// How many cards this catalog has told apart by comparing their icons since it was made. A
@@ -197,6 +221,35 @@ impl Catalog {
     /// read lately, where that one was, is taken as that one was read, and not counted.
     pub fn cards_read(&self) -> usize {
         self.read_anew.load(Ordering::Relaxed)
+    }
+
+    /// Approximate heap bytes occupied by this catalog's `told` and `reads` caches.
+    pub(crate) fn cache_heap_bytes(&self) -> usize {
+        let told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let told_bytes: usize = told
+            .by_look
+            .values()
+            .map(|v| match v {
+                Ok(_) => 0,
+                Err(t) => t.capacity() * size_of::<usize>(),
+            })
+            .sum::<usize>()
+            + told.by_look.capacity()
+                * (size_of::<[u8; 32]>() + size_of::<Result<usize, Vec<usize>>>())
+            + told.order.capacity() * size_of::<[u8; 32]>();
+        drop(told);
+        let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let reads_bytes: usize = reads
+            .by_drawn
+            .values()
+            .map(|c| match &c.told {
+                Ok(_) => 0,
+                Err(t) => t.capacity() * size_of::<usize>(),
+            })
+            .sum::<usize>()
+            + reads.by_drawn.capacity() * (size_of::<u64>() + size_of::<ReadCard>())
+            + reads.order.capacity() * size_of::<u64>();
+        told_bytes + reads_bytes
     }
 
     /// Underlying icon matcher (used for backend parity tests and benchmarks).
@@ -238,13 +291,11 @@ impl Catalog {
         let candidates: Vec<usize> = (0..self.icon_keys.len())
             .filter(|&i| Some(i) != missing)
             .collect();
-        let missing_bytes = missing.map_or(u64::MAX, |m| m as u64).to_le_bytes();
         let prep_card = |i: usize| {
             let card = &cards[i];
             let badge = grid::badge_bottom(image, card);
             let look = IconMatcher::look(image, card, badge);
-            let mut key = look.bytes();
-            key.extend_from_slice(&missing_bytes);
+            let key = look.digest(missing);
             let quantity = quantity::read(counts, image, card);
             (badge, look, key, quantity)
         };
@@ -276,7 +327,7 @@ impl Catalog {
                 .collect()
         };
         let mut unique_looks = Vec::new();
-        let mut unique_keys: Vec<Vec<u8>> = Vec::new();
+        let mut unique_keys: Vec<[u8; 32]> = Vec::new();
         let mut slot_to_unique: Vec<Option<usize>> = vec![None; prepared.len()];
         for (slot, (_, look, key, _)) in prepared.iter().enumerate() {
             if cached[slot].is_some() {
@@ -287,7 +338,7 @@ impl Catalog {
             } else {
                 let pos = unique_looks.len();
                 unique_looks.push(look.clone());
-                unique_keys.push(key.clone());
+                unique_keys.push(*key);
                 slot_to_unique[slot] = Some(pos);
             }
         }

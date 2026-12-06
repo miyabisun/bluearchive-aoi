@@ -28,6 +28,7 @@ fn main() {
     let data = root.join("data");
     let mut names = Vec::new();
     files(&data, &data, &mut names);
+    names.sort();
     let mut code = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
     for name in &names {
         let path = data.join(name).to_string_lossy().replace('\\', "/");

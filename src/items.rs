@@ -2,14 +2,15 @@
 //! cut from screenshots), consumables first, the time-limited event items left
 //! out.
 
-use image::RgbaImage;
+use std::sync::Arc;
+
 use serde::Deserialize;
 
 use crate::{
-    Item, Read,
+    DataSource, Item,
     catalog::{Catalog, ListKey, Rules},
-    icon::Mask,
-    json, picture,
+    icon::{IconBank, IconLoader, Mask},
+    json_source, picture_source,
     shop::{self, Goods},
 };
 
@@ -44,11 +45,6 @@ pub const RULES: Rules = Rules {
     },
 };
 
-pub fn catalog(read: &Read) -> Result<Catalog, String> {
-    let (items, icon) = with_icons(read)?;
-    Catalog::new(items, RULES, icon)
-}
-
 /// A currency of the SchaleDB snapshot (`data/schaledb/currency.json`).
 #[derive(Deserialize)]
 struct Currency {
@@ -57,13 +53,30 @@ struct Currency {
     icon: String,
 }
 
-/// The shops' goods and what tells them apart on a card: the items, and the
-/// equipment list's entries and the currencies whose names `sold` takes
-/// (チタン撃針, クレジットポイント), which the item list lacks; these take ids
-/// past the items' (`shop::EQUIPMENT_GOODS`, `shop::CURRENCY_GOODS`).
-pub fn goods(read: &Read, sold: impl Fn(&str) -> bool) -> Result<(Vec<Item>, Goods), String> {
-    let (mut goods, icon) = with_icons(read)?;
-    let equipment: Vec<Item> = json::<Vec<Item>>(read, "schaledb/equipment.json")?
+/// Builds the item catalog and shop goods together, sharing one `IconBank` across both
+/// masks (`RULES.mask` and `shop::SLOT_MASK`) so every item icon is decoded once in parallel.
+pub(crate) fn catalog_and_goods(
+    source: &DataSource,
+    sold: impl Fn(&str) -> bool,
+) -> Result<(Catalog, Vec<Item>, Goods), String> {
+    let mut items: Vec<Item> = json_source(source, "schaledb/items.json")?;
+    let extras: Vec<Item> = json_source(source, "extra/items.json")?;
+    if let Some(both) = extras.iter().find(|e| items.iter().any(|i| i.id == e.id)) {
+        return Err(format!(
+            "SchaleDB now has id {} ({}); remove it from data/extra",
+            both.id, both.name
+        ));
+    }
+    let extra_icons: Vec<String> = extras.iter().map(|e| e.icon.clone()).collect();
+    items.extend(extras);
+
+    let mut item_icons: Vec<String> = items.iter().map(|e| e.icon.clone()).collect();
+    item_icons.sort_unstable();
+    item_icons.dedup();
+    let item_icon_count = item_icons.len();
+
+    let mut shop_goods = items.clone();
+    let equipment: Vec<Item> = json_source::<Vec<Item>>(source, "schaledb/equipment.json")?
         .into_iter()
         .filter(|e| sold(&e.name))
         .map(|e| Item {
@@ -72,9 +85,9 @@ pub fn goods(read: &Read, sold: impl Fn(&str) -> bool) -> Result<(Vec<Item>, Goo
         })
         .collect();
     let equipment_icons: Vec<String> = equipment.iter().map(|e| e.icon.clone()).collect();
-    goods.extend(equipment);
-    goods.extend(
-        json::<Vec<Currency>>(read, "schaledb/currency.json")?
+    shop_goods.extend(equipment);
+    shop_goods.extend(
+        json_source::<Vec<Currency>>(source, "schaledb/currency.json")?
             .into_iter()
             .filter(|c| sold(&c.name))
             .map(|c| Item {
@@ -86,36 +99,44 @@ pub fn goods(read: &Read, sold: impl Fn(&str) -> bool) -> Result<(Vec<Item>, Goo
                 rarity: None,
             }),
     );
-    let matcher = Goods::new(&goods, |name: &str| {
-        if equipment_icons.iter().any(|e| e == name) {
-            picture(read, &format!("schaledb/equipment-icons/{name}.webp"))
-        } else {
-            icon(name)
-        }
-    })?;
-    Ok((goods, matcher))
-}
 
-/// An icon's picture, or why it could not be read.
-type Picture = Result<RgbaImage, String>;
+    // Put item icons first (`0..item_icon_count`), followed by any extra shop-only icons.
+    let mut extra_shop_icons: Vec<String> = shop_goods
+        .iter()
+        .map(|g| g.icon.clone())
+        .filter(|name| item_icons.binary_search(name).is_err())
+        .collect();
+    extra_shop_icons.sort_unstable();
+    extra_shop_icons.dedup();
 
-/// SchaleDB's items and those it lacks, and their icons by name.
-fn with_icons<'a>(read: &'a Read) -> Result<(Vec<Item>, impl Fn(&str) -> Picture + 'a), String> {
-    let mut items: Vec<Item> = json(read, "schaledb/items.json")?;
-    let extras: Vec<Item> = json(read, "extra/items.json")?;
-    if let Some(both) = extras.iter().find(|e| items.iter().any(|i| i.id == e.id)) {
-        return Err(format!(
-            "SchaleDB now has id {} ({}); remove it from data/extra",
-            both.id, both.name
-        ));
-    }
-    let extra_icons: Vec<String> = extras.iter().map(|e| e.icon.clone()).collect();
-    items.extend(extras);
-    Ok((items, move |name: &str| {
-        if extra_icons.iter().any(|e| e == name) {
-            picture(read, &format!("extra/icons/{name}.png"))
-        } else {
-            picture(read, &format!("schaledb/icons/{name}.webp"))
-        }
-    }))
+    let mut all_icons = item_icons;
+    all_icons.extend(extra_shop_icons);
+
+    let icon_paths: Arc<Vec<String>> = Arc::new(
+        all_icons
+            .iter()
+            .map(|name| {
+                if equipment_icons.iter().any(|e| e == name) {
+                    format!("schaledb/equipment-icons/{name}.webp")
+                } else if extra_icons.iter().any(|e| e == name) {
+                    format!("extra/icons/{name}.png")
+                } else {
+                    format!("schaledb/icons/{name}.webp")
+                }
+            })
+            .collect(),
+    );
+
+    let loader_source = source.clone();
+    let loader_paths = Arc::clone(&icon_paths);
+    let loader: IconLoader =
+        Arc::new(move |idx: usize| picture_source(&loader_source, &loader_paths[idx]));
+
+    let bank = IconBank::build_streaming(all_icons.len(), &[RULES.mask, shop::SLOT_MASK], loader)?;
+    let all_refs: Vec<&str> = all_icons.iter().map(String::as_str).collect();
+    let item_refs = &all_refs[..item_icon_count];
+
+    let catalog = Catalog::from_shared(items, RULES, item_refs, Arc::clone(&bank), 0);
+    let goods = Goods::from_shared(&shop_goods, &all_refs, bank, 1);
+    Ok((catalog, shop_goods, goods))
 }

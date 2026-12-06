@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use image::{RgbImage, RgbaImage, imageops};
@@ -19,8 +19,7 @@ use crate::{
         word::{self, Ink},
     },
     grid::Card,
-    icon::Rarity,
-    icon::{IconMatcher, Mask},
+    icon::{IconBank, IconMatcher, Mask, Rarity},
     price::{Price, Prices},
     quantity::Count,
     screen::{self, Anchor},
@@ -83,7 +82,7 @@ const HELD_ROWS: f32 = 0.025;
 const SLOT_CENTRE: f32 = -0.0575;
 const SLOT_HEIGHT: f32 = 0.13;
 /// The bar covers the slot's bottom, the "xN" count with it.
-const SLOT_MASK: Mask = Mask {
+pub(crate) const SLOT_MASK: Mask = Mask {
     left: 0.0,
     top: 0.8,
 };
@@ -290,6 +289,39 @@ impl Goods {
         })
     }
 
+    /// The goods among `items`, sharing `bank` under `mask_idx` over `icons`.
+    pub(crate) fn from_shared(
+        items: &[Item],
+        icons: &[&str],
+        bank: Arc<IconBank>,
+        mask_idx: usize,
+    ) -> Self {
+        Self {
+            matcher: IconMatcher::from_shared(
+                bank,
+                mask_idx,
+                icons.len(),
+                catalog::rarities(items, icons),
+            ),
+            drawn: icons
+                .iter()
+                .map(|name| {
+                    items
+                        .iter()
+                        .filter(|i| i.icon == *name)
+                        .map(|i| i.id)
+                        .collect()
+                })
+                .collect(),
+            last: Mutex::new(None),
+        }
+    }
+
+    /// Underlying icon matcher.
+    pub(crate) fn matcher(&self) -> &IconMatcher {
+        &self.matcher
+    }
+
     /// Pre-uploads the shop goods icon templates to the GPU backend.
     pub fn warm_gpu(&self) -> bool {
         self.matcher.warm_gpu()
@@ -308,6 +340,17 @@ impl Goods {
         fonts: &Fonts,
         prices: &Prices,
     ) -> Option<Seen> {
+        self.read_with(image, || (glyphs, fonts), prices)
+    }
+
+    /// Like `read`, resolving `(glyphs, fonts)` lazily only after confirming the frame has a
+    /// shop menu and offer bars so non-shop frames do not trigger glyph bank loading.
+    pub(crate) fn read_with<'a>(
+        &self,
+        image: &RgbImage,
+        refs: impl FnOnce() -> (&'a Bank, &'a Fonts),
+        prices: &Prices,
+    ) -> Option<Seen> {
         let entry = menu_entry(image)?;
         let bars = bars(image);
         if bars.is_empty() {
@@ -320,6 +363,7 @@ impl Goods {
         {
             return seen.clone();
         }
+        let (glyphs, fonts) = refs();
         let seen = self.read_afresh(image, (glyphs, fonts), prices, entry, &bars);
         *last = Some((from, seen.clone()));
         seen

@@ -578,6 +578,26 @@ impl Moving {
 pub struct Fonts(pub BTreeMap<String, BTreeMap<char, Vec<Vec<f32>>>>);
 
 impl Fonts {
+    /// Approximate heap bytes occupied by this font table.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(style, chars)| {
+                style.capacity()
+                    + chars
+                        .values()
+                        .map(|refs| {
+                            refs.capacity() * size_of::<Vec<f32>>()
+                                + refs
+                                    .iter()
+                                    .map(|r| r.capacity() * size_of::<f32>())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
     /// The text the `shapes` spell in `style`, if every one is close to a
     /// reference and clearly nearer to it than to any other character.
     pub fn read(&self, style: &str, shapes: &[Vec<f32>]) -> Option<String> {

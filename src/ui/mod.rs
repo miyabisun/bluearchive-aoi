@@ -44,13 +44,15 @@ use gpui::{
 
 use crate::{
     Recognizer,
-    app::{Core, Places, Snapshot, UpdateCheck},
+    app::{Core, Live, Places, Snapshot, UpdateCheck},
     settings::{Placement, Settings},
     view,
 };
 
 use self::{
-    icons::{Assets, Glyph, glyph},
+    icons::{
+        Assets, BoundedImageCache, BoundedImageCacheProvider, Glyph, MAX_CACHED_IMAGES, glyph,
+    },
     text_input::TextInput,
     theme::{FONT, FS_CAPTION, FS_MD, FS_SM, RADIUS_SM, SP_1, SP_2, SP_3, SP_4, Theme},
     widgets::text,
@@ -156,8 +158,12 @@ pub struct StarMenu {
 
 pub struct Aoi {
     core: Arc<Core>,
-    /// The snapshot shown, taken from `core` on every change.
-    shown: Snapshot,
+    /// The shared snapshot shown, updated by zero-copy `Arc` swap on data changes.
+    shown: Arc<Snapshot>,
+    /// Lightweight live watcher state (status, place, phone, cast).
+    live: Live,
+    /// Bounded LRU image cache shared across all tabs to cap decoded `RenderImage` memory.
+    image_cache: Entity<BoundedImageCache>,
     settings: Settings,
     tab: Tab,
     items_sub: items::Sub,
@@ -214,6 +220,8 @@ impl Aoi {
         cx.subscribe(&query, |_, _, _: &text_input::Changed, cx| cx.notify())
             .detach();
         let shown = core.snapshot();
+        let live = core.live();
+        let image_cache = BoundedImageCache::new(MAX_CACHED_IMAGES, cx);
         let cursor_shown = core.set_cursor(settings.cursor.palette());
         let changes = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while changes.next().await.is_some() {
@@ -236,6 +244,8 @@ impl Aoi {
         Self {
             core,
             shown,
+            live,
+            image_cache,
             settings,
             tab: Tab::Items,
             items_sub: items::Sub::All,
@@ -271,6 +281,7 @@ impl Aoi {
     /// game.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.shown = self.core.snapshot();
+        self.live = self.core.live();
         if self.shown.plan_version != self.paid_for {
             self.paid_for = self.shown.plan_version;
             self.payments.clear();
@@ -286,7 +297,7 @@ impl Aoi {
     /// in the game hid where it was (the user's 2026-11-08 「既にaoiのお仕事タブ内では、その項目を
     /// 開いているのであれば、スクロールも行わない」); none of it while the menu says not to.
     fn follow_work(&mut self) {
-        let fold = view::work_fold(self.shown.place, &self.shown.month_end);
+        let fold = view::work_fold(self.live.place, &self.shown.month_end);
         if fold == self.followed {
             return;
         }
@@ -501,12 +512,12 @@ impl Aoi {
                     }))
             }));
         let status = view::status_view(
-            &self.shown.status,
-            self.shown.place,
-            &self.shown.phone,
-            &self.shown.cast,
+            &self.live.status,
+            self.live.place,
+            &self.live.phone,
+            &self.live.cast,
         );
-        let paused = matches!(self.shown.status, crate::watch::Status::Paused);
+        let paused = matches!(self.live.status, crate::watch::Status::Paused);
         let (lamp, words) = match status.tone {
             view::Tone::Active => (theme.accent, theme.on_surface),
             view::Tone::Danger => (theme.danger, theme.danger),
@@ -611,7 +622,7 @@ impl Aoi {
     /// export, and the update.
     fn notices(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let mut notices = Vec::new();
-        if let crate::watch::Status::Failed { message } = &self.shown.status {
+        if let crate::watch::Status::Failed { message } = &self.live.status {
             notices
                 .push(widgets::error(theme, "capture-error", message.clone()).into_any_element());
         }
@@ -750,17 +761,14 @@ impl Render for Aoi {
                     .pt(SP_4)
                     .px(SP_3)
                     .children(notices)
-                    // The tab's pictures are kept while it shows, and dropped as another opens.
+                    // Bounded LRU image cache caps decoded icon memory across all tabs and scrolling.
                     .child(
-                        gpui::image_cache(gpui::retain_all(SharedString::from(format!(
-                            "images-{:?}-{:?}-{:?}-{}",
-                            self.tab, self.items_sub, self.equipment_sub, self.settings_open
-                        ))))
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(content),
+                        gpui::image_cache(BoundedImageCacheProvider(self.image_cache.clone()))
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(content),
                     ),
             )
             .when_some(self.toast.clone(), |root, toast| {

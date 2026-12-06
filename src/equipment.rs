@@ -2,11 +2,13 @@
 //! order (enhancement orbs, weapon parts, T1 equipment, blueprints by category
 //! and tier, then the universal blueprints).
 
+use std::sync::Arc;
+
 use crate::{
-    Item, Read,
+    DataSource, Item,
     catalog::{Catalog, ListKey, Rules},
-    icon::Mask,
-    json, picture,
+    icon::{IconBank, IconLoader, Mask},
+    json_source, picture_source,
 };
 
 fn key(item: &Item) -> ListKey {
@@ -44,12 +46,31 @@ pub const RULES: Rules = Rules {
 /// The game draws a few icons unlike SchaleDB (bigger, so a thin cord no longer
 /// lines up); those are cut from screenshots into `data/extra/equipment-icons`
 /// and used instead.
-pub fn catalog(read: &Read) -> Result<Catalog, String> {
-    let equipment: Vec<Item> = json(read, "schaledb/equipment.json")?;
-    Catalog::new(equipment, RULES, |name| {
-        picture(read, &format!("extra/equipment-icons/{name}.png"))
-            .or_else(|_| picture(read, &format!("schaledb/equipment-icons/{name}.webp")))
-    })
+pub(crate) fn catalog(source: &DataSource) -> Result<Catalog, String> {
+    let equipment: Vec<Item> = json_source(source, "schaledb/equipment.json")?;
+    let mut icons: Vec<String> = equipment.iter().map(|e| e.icon.clone()).collect();
+    icons.sort_unstable();
+    icons.dedup();
+    let paths: Arc<Vec<String>> = Arc::new(
+        icons
+            .iter()
+            .map(|name| {
+                let extra = format!("extra/equipment-icons/{name}.png");
+                if source.exists(&extra) {
+                    extra
+                } else {
+                    format!("schaledb/equipment-icons/{name}.webp")
+                }
+            })
+            .collect(),
+    );
+    let loader_source = source.clone();
+    let loader_paths = Arc::clone(&paths);
+    let loader: IconLoader =
+        Arc::new(move |idx: usize| picture_source(&loader_source, &loader_paths[idx]));
+    let bank = IconBank::build_streaming(icons.len(), &[RULES.mask], loader)?;
+    let refs: Vec<&str> = icons.iter().map(String::as_str).collect();
+    Ok(Catalog::from_shared(equipment, RULES, &refs, bank, 0))
 }
 
 #[cfg(test)]

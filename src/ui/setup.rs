@@ -45,12 +45,12 @@ impl Aoi {
     pub(super) fn feed(&self) -> Feed {
         self.settings.feed.unwrap_or_else(|| {
             if matches!(
-                self.shown.cast,
+                self.live.cast,
                 Cast::Waiting { .. } | Cast::Receiving { .. }
             ) {
                 Feed::Cast
             } else if matches!(
-                self.shown.phone,
+                self.live.phone,
                 Link::Pairing { .. }
                     | Link::Searching { .. }
                     | Link::Allowing
@@ -70,11 +70,11 @@ impl Aoi {
         self.settings.feed = Some(feed);
         self.keep_settings();
         let phone_on = matches!(
-            self.shown.phone,
+            self.live.phone,
             Link::Pairing { .. } | Link::Searching { .. } | Link::Allowing | Link::Streaming { .. }
         );
         let cast_on = matches!(
-            self.shown.cast,
+            self.live.cast,
             Cast::Waiting { .. } | Cast::Receiving { .. }
         );
         if feed != Feed::Phone && phone_on {
@@ -85,7 +85,7 @@ impl Aoi {
         }
         match feed {
             Feed::Window => {}
-            Feed::Phone => match self.shown.phone {
+            Feed::Phone => match self.live.phone {
                 Link::Unpaired | Link::Failed { .. } => self.core.pair_phone(true),
                 Link::Stopped { .. } => self.core.connect_phone(true),
                 _ => {}

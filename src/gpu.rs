@@ -12,16 +12,22 @@ pub enum Backend {
     Cpu,
 }
 
-/// Template matrices uploaded once per `IconMatcher` to the GPU backend.
-pub(crate) struct TemplateUpload<'a> {
+/// Shared packed template buffers uploaded once per `IconBank` to the GPU backend.
+pub(crate) struct BankUpload<'a> {
     pub num_templates: usize,
     pub coarse_pixels: usize,
-    pub mask_words: usize,
-    pub coarse_t_hat: &'a [f32],
-    pub coarse_mask_bits: &'a [u32],
-    pub coarse_meta: &'a [[f32; 2]],
-    pub fine_size: (u32, u32),
+    pub coarse_rgba: &'a [u32],
+    pub fine_bounds: &'a [[u32; 4]],
     pub fine_rgba: &'a [u32],
+}
+
+/// Per-mask template metadata uploaded once per `IconMatcher` view sharing a `GpuBank`.
+pub(crate) struct MaskUpload<'a> {
+    pub num_templates: usize,
+    pub mask_bit: u32,
+    pub mask_words: usize,
+    pub coarse_mask_bits: &'a [u32],
+    pub coarse_meta: &'a [[f32; 4]],
     pub fine_meta: &'a [[f32; 4]],
 }
 
@@ -53,10 +59,10 @@ mod d3d11 {
                     ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
                     ID3D11ShaderResourceView, ID3D11UnorderedAccessView,
                 },
-                Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                Dxgi::{Common::DXGI_FORMAT_UNKNOWN, IDXGIDevice3},
             },
         },
-        core::PCSTR,
+        core::{Interface, PCSTR},
     };
 
     const COARSE_HLSL: &str = r"
@@ -67,9 +73,9 @@ cbuffer Params : register(b0) {
     uint mask_words;
 };
 
-StructuredBuffer<float> t_hat : register(t0);
+StructuredBuffer<uint> coarse_rgba : register(t0);
 StructuredBuffer<uint> mask_bits : register(t1);
-StructuredBuffer<float2> t_meta : register(t2);
+StructuredBuffer<float4> t_meta : register(t2);
 StructuredBuffer<float> x_rgb : register(t3);
 StructuredBuffer<float2> x_px : register(t4);
 RWStructuredBuffer<float> out_scores : register(u0);
@@ -81,15 +87,16 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     if (t >= num_templates || b >= num_cards) {
         return;
     }
-    float2 meta = t_meta[t];
-    if (meta.y < 0.5) {
+    float4 meta = t_meta[t];
+    if (meta.w < 0.5) {
         out_scores[b * num_templates + t] = -1.0;
         return;
     }
-    uint t_rgb_base = t * num_pixels * 3;
+    uint t_px_base = t * num_pixels;
     uint b_rgb_base = b * num_pixels * 3;
     uint b_px_base = b * num_pixels;
     uint mask_base = t * mask_words;
+    float mean_t = meta.x;
     float dot_val = 0.0;
     float s1 = 0.0;
     float s2 = 0.0;
@@ -99,39 +106,41 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             uint bit = firstbitlow(bits);
             bits &= (bits - 1);
             uint p = w * 32 + bit;
+            uint pt = coarse_rgba[t_px_base + p];
+            float tr = (float)(pt & 0xFFu) - mean_t;
+            float tg = (float)((pt >> 8) & 0xFFu) - mean_t;
+            float tb = (float)((pt >> 16) & 0xFFu) - mean_t;
             uint k = p * 3;
-            dot_val += t_hat[t_rgb_base + k] * x_rgb[b_rgb_base + k]
-                     + t_hat[t_rgb_base + k + 1] * x_rgb[b_rgb_base + k + 1]
-                     + t_hat[t_rgb_base + k + 2] * x_rgb[b_rgb_base + k + 2];
+            dot_val += tr * x_rgb[b_rgb_base + k]
+                     + tg * x_rgb[b_rgb_base + k + 1]
+                     + tb * x_rgb[b_rgb_base + k + 2];
             float2 st = x_px[b_px_base + p];
             s1 += st.x;
             s2 += st.y;
         }
     }
-    float var_i = s2 - s1 * s1 * meta.x;
-    out_scores[b * num_templates + t] = (var_i > 0.0) ? (dot_val * rsqrt(var_i)) : -1.0;
+    float var_i = s2 - s1 * s1 * meta.z;
+    out_scores[b * num_templates + t] = (var_i > 0.0) ? ((dot_val * meta.y) * rsqrt(var_i)) : -1.0;
 }
 ";
 
     const FINE_HLSL: &str = r"
 cbuffer FineParams : register(b0) {
     uint num_jobs;
-    uint tpl_w;
-    uint tpl_h;
+    uint mask_bit;
     uint sample_w;
     uint sample_h;
-    uint pad0;
-    uint pad1;
-    uint pad2;
 };
 
 StructuredBuffer<uint> fine_rgba : register(t0);
 StructuredBuffer<float4> fine_meta : register(t1);
 StructuredBuffer<uint> samples_rgba : register(t2);
 StructuredBuffer<uint4> jobs : register(t3);
+StructuredBuffer<uint4> fine_bounds : register(t4);
 RWStructuredBuffer<float> out_scores : register(u0);
 
 groupshared float3 sh_acc[64];
+groupshared float3 sh_tpl[64];
 
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -143,36 +152,98 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint4 job = jobs[job_idx];
     uint sample_idx = job.x;
     uint tpl_idx = job.y;
-    uint ox = job.z;
-    uint oy = job.w;
+    uint ox = job.z & 0xFFFFu;
+    uint oy = job.z >> 16;
+    uint from_row = job.w;
 
-    float4 meta = fine_meta[tpl_idx];
-    if (meta.w < 0.5) {
+    uint4 bounds = fine_bounds[tpl_idx];
+    uint tpl_base = bounds.x;
+    uint x0 = bounds.y & 0xFFFFu;
+    uint y0 = bounds.y >> 16;
+    uint bw = bounds.z & 0xFFFFu;
+    uint bh = bounds.z >> 16;
+    uint box_pixels = bounds.w;
+    uint sample_base = sample_idx * sample_w * sample_h;
+
+    if (from_row == 0) {
+        float4 meta = fine_meta[tpl_idx];
+        if (meta.w < 0.5) {
+            if (lane == 0) {
+                out_scores[job_idx] = -1.0;
+            }
+            return;
+        }
+
+        float sti = 0.0;
+        float si = 0.0;
+        float sii = 0.0;
+        for (uint p = lane; p < box_pixels; p += 64) {
+            uint pt = fine_rgba[tpl_base + p];
+            if ((pt & mask_bit) != 0) {
+                float tr = (float)(pt & 0xFFu);
+                float tg = (float)((pt >> 8) & 0xFFu);
+                float tb = (float)((pt >> 16) & 0xFFu);
+                uint ly = p / bw;
+                uint lx = p - ly * bw;
+                uint ps = samples_rgba[sample_base + (oy + y0 + ly) * sample_w + (ox + x0 + lx)];
+                float xr = (float)(ps & 0xFFu);
+                float xg = (float)((ps >> 8) & 0xFFu);
+                float xb = (float)((ps >> 16) & 0xFFu);
+                sti += tr * xr + tg * xg + tb * xb;
+                si += xr + xg + xb;
+                sii += xr * xr + xg * xg + xb * xb;
+            }
+        }
+
+        sh_acc[lane] = float3(sti, si, sii);
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll]
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (lane < stride) {
+                sh_acc[lane] += sh_acc[lane + stride];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (lane == 0) {
+            float3 tot = sh_acc[0];
+            float var_i = tot.z - tot.y * tot.y * meta.z;
+            float num = (tot.x - meta.x * tot.y) * meta.y;
+            out_scores[job_idx] = (var_i > 0.0) ? (num * rsqrt(var_i)) : -1.0;
+        }
+        return;
+    }
+
+    uint start_ly = (from_row > y0) ? (from_row - y0) : 0u;
+    if (start_ly >= bh || bw == 0) {
         if (lane == 0) {
             out_scores[job_idx] = -1.0;
         }
         return;
     }
-
-    uint tpl_pixels = tpl_w * tpl_h;
-    uint tpl_base = tpl_idx * tpl_pixels;
-    uint sample_base = sample_idx * sample_w * sample_h;
-
+    uint start_p = start_ly * bw;
     float sti = 0.0;
     float si = 0.0;
     float sii = 0.0;
-    for (uint p = lane; p < tpl_pixels; p += 64) {
+    float n = 0.0;
+    float st = 0.0;
+    float stt = 0.0;
+    for (uint p = start_p + lane; p < box_pixels; p += 64) {
         uint pt = fine_rgba[tpl_base + p];
-        if ((pt & 0xFF000000u) != 0) {
+        if ((pt & mask_bit) != 0) {
             float tr = (float)(pt & 0xFFu);
             float tg = (float)((pt >> 8) & 0xFFu);
             float tb = (float)((pt >> 16) & 0xFFu);
-            uint py = p / tpl_w;
-            uint px = p - py * tpl_w;
-            uint ps = samples_rgba[sample_base + (oy + py) * sample_w + (ox + px)];
+            uint ly = p / bw;
+            uint lx = p - ly * bw;
+            uint ps = samples_rgba[sample_base + (oy + y0 + ly) * sample_w + (ox + x0 + lx)];
             float xr = (float)(ps & 0xFFu);
             float xg = (float)((ps >> 8) & 0xFFu);
             float xb = (float)((ps >> 16) & 0xFFu);
+            n += 3.0;
+            st += tr + tg + tb;
+            stt += tr * tr + tg * tg + tb * tb;
             sti += tr * xr + tg * xg + tb * xb;
             si += xr + xg + xb;
             sii += xr * xr + xg * xg + xb * xb;
@@ -180,21 +251,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     sh_acc[lane] = float3(sti, si, sii);
+    sh_tpl[lane] = float3(n, st, stt);
     GroupMemoryBarrierWithGroupSync();
 
     [unroll]
     for (uint stride = 32; stride > 0; stride >>= 1) {
         if (lane < stride) {
             sh_acc[lane] += sh_acc[lane + stride];
+            sh_tpl[lane] += sh_tpl[lane + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
     if (lane == 0) {
         float3 tot = sh_acc[0];
-        float var_i = tot.z - tot.y * tot.y * meta.z;
-        float num = (tot.x - meta.x * tot.y) * meta.y;
-        out_scores[job_idx] = (var_i > 0.0) ? (num * rsqrt(var_i)) : -1.0;
+        float3 tpl = sh_tpl[0];
+        float inv_n = 1.0 / max(tpl.x, 1.0);
+        float var_t = tpl.z - tpl.y * tpl.y * inv_n;
+        float var_i = tot.z - tot.y * tot.y * inv_n;
+        out_scores[job_idx] = (tpl.x >= 30.0 && var_t > 0.0 && var_i > 0.0)
+            ? ((tot.x - tpl.y * tot.y * inv_n) * rsqrt(var_t * var_i))
+            : -1.0;
     }
 }
 ";
@@ -625,7 +702,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             coarse_cs: coarse_cs?,
             fine_cs: fine_cs?,
             coarse_cb: create_cbuffer(&device, 16).ok()?,
-            fine_cb: create_cbuffer(&device, 32).ok()?,
+            fine_cb: create_cbuffer(&device, 16).ok()?,
             x_rgb: DynamicSrv::new(&device, 32 * 855, size_of::<f32>()).ok()?,
             x_px: DynamicSrv::new(&device, 32 * 285, size_of::<[f32; 2]>()).ok()?,
             samples_rgba: DynamicSrv::new(&device, 32 * 77 * 62, size_of::<u32>()).ok()?,
@@ -647,49 +724,78 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         hub().is_some()
     }
 
-    /// Immutable GPU buffers holding one `IconMatcher`'s coarse and fine templates.
-    pub struct GpuTemplates {
-        num_templates: u32,
+    /// Immutable GPU buffers holding one `IconBank`'s shared coarse and fine pixel data.
+    pub struct GpuBank {
         coarse_pixels: u32,
-        mask_words: u32,
-        fine_w: u32,
-        fine_h: u32,
         // Keep buffers alive for the lifetime of their SRVs.
         _buffers: SendSync<Vec<ID3D11Buffer>>,
-        coarse_t_hat_srv: SendSync<ID3D11ShaderResourceView>,
+        coarse_rgba_srv: SendSync<ID3D11ShaderResourceView>,
+        fine_bounds_srv: SendSync<ID3D11ShaderResourceView>,
+        fine_rgba_srv: SendSync<ID3D11ShaderResourceView>,
+    }
+
+    /// Small per-mask GPU metadata buffers attached to a shared `GpuBank`.
+    pub struct GpuMask {
+        num_templates: u32,
+        mask_bit: u32,
+        mask_words: u32,
+        _buffers: SendSync<Vec<ID3D11Buffer>>,
         coarse_mask_srv: SendSync<ID3D11ShaderResourceView>,
         coarse_meta_srv: SendSync<ID3D11ShaderResourceView>,
-        fine_rgba_srv: SendSync<ID3D11ShaderResourceView>,
         fine_meta_srv: SendSync<ID3D11ShaderResourceView>,
     }
 
-    impl GpuTemplates {
-        pub fn upload(spec: &super::TemplateUpload<'_>) -> Option<Self> {
+    impl GpuMask {
+        pub fn upload(spec: &super::MaskUpload<'_>) -> Option<Self> {
             let hub = hub()?;
             let dev = &hub.device.0;
-            let (b0, s0) = create_immutable_structured(dev, spec.coarse_t_hat).ok()?;
-            let (b1, s1) = create_immutable_structured(dev, spec.coarse_mask_bits).ok()?;
-            let (b2, s2) = create_immutable_structured(dev, spec.coarse_meta).ok()?;
-            let (b3, s3) = create_immutable_structured(dev, spec.fine_rgba).ok()?;
-            let (b4, s4) = create_immutable_structured(dev, spec.fine_meta).ok()?;
+            let (b0, s0) = create_immutable_structured(dev, spec.coarse_mask_bits).ok()?;
+            let (b1, s1) = create_immutable_structured(dev, spec.coarse_meta).ok()?;
+            let (b2, s2) = create_immutable_structured(dev, spec.fine_meta).ok()?;
             Some(Self {
                 num_templates: spec.num_templates as u32,
-                coarse_pixels: spec.coarse_pixels as u32,
+                mask_bit: spec.mask_bit,
                 mask_words: spec.mask_words as u32,
-                fine_w: spec.fine_size.0,
-                fine_h: spec.fine_size.1,
-                _buffers: SendSync(vec![b0, b1, b2, b3, b4]),
-                coarse_t_hat_srv: SendSync(s0),
-                coarse_mask_srv: SendSync(s1),
-                coarse_meta_srv: SendSync(s2),
-                fine_rgba_srv: SendSync(s3),
-                fine_meta_srv: SendSync(s4),
+                _buffers: SendSync(vec![b0, b1, b2]),
+                coarse_mask_srv: SendSync(s0),
+                coarse_meta_srv: SendSync(s1),
+                fine_meta_srv: SendSync(s2),
+            })
+        }
+    }
+
+    impl GpuBank {
+        pub fn upload(spec: &super::BankUpload<'_>) -> Option<Self> {
+            let _ = spec.num_templates;
+            let hub = hub()?;
+            let dev = &hub.device.0;
+            let (b0, s0) = create_immutable_structured(dev, spec.coarse_rgba).ok()?;
+            let (b1, s1) = create_immutable_structured(dev, spec.fine_bounds).ok()?;
+            let (b2, s2) = create_immutable_structured(dev, spec.fine_rgba).ok()?;
+            {
+                let guard = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+                // SAFETY: Holding `hub.state` serializes `Flush` and `Trim` with immediate context
+                // dispatches on the shared device, releasing transient upload staging memory safely.
+                unsafe {
+                    guard.0.ctx.Flush();
+                    if let Ok(dxgi) = dev.cast::<IDXGIDevice3>() {
+                        dxgi.Trim();
+                    }
+                }
+            }
+            Some(Self {
+                coarse_pixels: spec.coarse_pixels as u32,
+                _buffers: SendSync(vec![b0, b1, b2]),
+                coarse_rgba_srv: SendSync(s0),
+                fine_bounds_srv: SendSync(s1),
+                fine_rgba_srv: SendSync(s2),
             })
         }
 
-        /// Computes coarse NCC scores `[num_cards * num_templates]` on GPU.
+        /// Computes coarse NCC scores `[num_cards * mask.num_templates]` on GPU.
         pub fn score_coarse(
             &self,
+            mask: &GpuMask,
             num_cards: usize,
             x_rgb: &[f32],
             x_px: &[[f32; 2]],
@@ -698,21 +804,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             let dev = &hub.device.0;
             let mut guard = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
             let st = &mut guard.0;
-            let total = num_cards * self.num_templates as usize;
+            let total = num_cards * mask.num_templates as usize;
             st.x_rgb.upload(dev, &st.ctx, x_rgb)?;
             st.x_px.upload(dev, &st.ctx, x_px)?;
             st.output.ensure(dev, total)?;
             let params: [u32; 4] = [
-                self.num_templates,
+                mask.num_templates,
                 num_cards as u32,
                 self.coarse_pixels,
-                self.mask_words,
+                mask.mask_words,
             ];
             upload_cb(&st.ctx, &st.coarse_cb, &params)?;
             let srvs = [
-                Some(self.coarse_t_hat_srv.0.clone()),
-                Some(self.coarse_mask_srv.0.clone()),
-                Some(self.coarse_meta_srv.0.clone()),
+                Some(self.coarse_rgba_srv.0.clone()),
+                Some(mask.coarse_mask_srv.0.clone()),
+                Some(mask.coarse_meta_srv.0.clone()),
                 Some(st.x_rgb.srv.clone()),
                 Some(st.x_px.srv.clone()),
             ];
@@ -729,7 +835,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 st.ctx
                     .CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
                 st.ctx
-                    .Dispatch(self.num_templates.div_ceil(64), num_cards as u32, 1);
+                    .Dispatch(mask.num_templates.div_ceil(64), num_cards as u32, 1);
                 st.ctx.CSSetShaderResources(0, Some(&clear_srvs));
                 st.ctx
                     .CSSetUnorderedAccessViews(0, 1, Some(clear_uavs.as_ptr()), None);
@@ -740,6 +846,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         /// Computes fine NCC scores for `jobs` (`[sample_idx, tpl_idx, ox, oy]`) on GPU.
         pub fn score_fine(
             &self,
+            mask: &GpuMask,
             (sample_w, sample_h): (u32, u32),
             samples_rgba: &[u32],
             jobs: &[[u32; 4]],
@@ -754,26 +861,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             st.samples_rgba.upload(dev, &st.ctx, samples_rgba)?;
             st.jobs.upload(dev, &st.ctx, jobs)?;
             st.output.ensure(dev, jobs.len())?;
-            let params: [u32; 8] = [
-                jobs.len() as u32,
-                self.fine_w,
-                self.fine_h,
-                sample_w,
-                sample_h,
-                0,
-                0,
-                0,
-            ];
+            let params: [u32; 4] = [jobs.len() as u32, mask.mask_bit, sample_w, sample_h];
             upload_cb(&st.ctx, &st.fine_cb, &params)?;
             let srvs = [
                 Some(self.fine_rgba_srv.0.clone()),
-                Some(self.fine_meta_srv.0.clone()),
+                Some(mask.fine_meta_srv.0.clone()),
                 Some(st.samples_rgba.srv.clone()),
                 Some(st.jobs.srv.clone()),
+                Some(self.fine_bounds_srv.0.clone()),
             ];
             let uavs = [Some(st.output.uav.clone())];
             let cbs = [Some(st.fine_cb.clone())];
-            let clear_srvs: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+            let clear_srvs: [Option<ID3D11ShaderResourceView>; 5] = [None, None, None, None, None];
             let clear_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
             // SAFETY: All bound shader resources, constant buffer, and UAV match `FINE_HLSL`
             // slots and have capacity >= dispatched bounds.
@@ -795,19 +894,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
 #[cfg(not(windows))]
 mod d3d11 {
-    pub struct GpuTemplates;
+    pub struct GpuBank;
+    pub struct GpuMask;
 
     pub fn available() -> bool {
         false
     }
 
-    impl GpuTemplates {
-        pub fn upload(_spec: &super::TemplateUpload<'_>) -> Option<Self> {
+    impl GpuMask {
+        pub fn upload(_spec: &super::MaskUpload<'_>) -> Option<Self> {
+            None
+        }
+    }
+
+    impl GpuBank {
+        pub fn upload(_spec: &super::BankUpload<'_>) -> Option<Self> {
             None
         }
 
         pub fn score_coarse(
             &self,
+            _mask: &GpuMask,
             _num_cards: usize,
             _x_rgb: &[f32],
             _x_px: &[[f32; 2]],
@@ -817,6 +924,7 @@ mod d3d11 {
 
         pub fn score_fine(
             &self,
+            _mask: &GpuMask,
             _sample_size: (u32, u32),
             _samples_rgba: &[u32],
             _jobs: &[[u32; 4]],
@@ -826,9 +934,9 @@ mod d3d11 {
     }
 }
 
-pub(crate) use d3d11::GpuTemplates;
 #[cfg(windows)]
 pub(crate) use d3d11::compile_cs;
+pub(crate) use d3d11::{GpuBank, GpuMask};
 
 /// Whether a hardware GPU compute backend is available on this machine.
 pub fn available() -> bool {

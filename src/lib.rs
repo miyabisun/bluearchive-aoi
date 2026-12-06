@@ -48,6 +48,14 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 }
 
+/// Looks up a built-in data file by its path under `data/` using binary search.
+fn embedded_file(path: &str) -> Option<&'static [u8]> {
+    embedded::FILES
+        .binary_search_by_key(&path, |(file, _)| *file)
+        .ok()
+        .map(|idx| embedded::FILES[idx].1)
+}
+
 /// The picture of the item or equipment icon `name` built into the program
 /// (`data/schaledb/icons`, `data/schaledb/equipment-icons`, `data/extra/icons`,
 /// `data/extra/equipment-icons`), or of a school's emblem
@@ -63,16 +71,15 @@ pub fn icon(name: &str) -> Option<(&'static [u8], &'static str)> {
     .into_iter()
     .find_map(|(dir, ext, media)| {
         let path = format!("{dir}{name}{ext}");
-        embedded::FILES
-            .iter()
-            .find(|(file, _)| *file == path)
-            .map(|(_, bytes)| (*bytes, media))
+        embedded_file(&path).map(|bytes| (bytes, media))
     })
 }
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use image::{RgbImage, RgbaImage};
@@ -170,20 +177,62 @@ pub struct Row {
     pub eleph: bool,
 }
 
-/// Reads a data file by its path under `data`.
-type Read<'a> = dyn Fn(&str) -> Result<Vec<u8>, String> + 'a;
-
-fn json<T: for<'de> Deserialize<'de>>(read: &Read, path: &str) -> Result<T, String> {
-    serde_json::from_slice(&read(path)?).map_err(|e| format!("{path}: {e}"))
+/// Backing store for data files under `data/` (either compiled-in static bytes or a directory).
+#[derive(Clone)]
+pub(crate) enum DataSource {
+    Embedded,
+    Dir(PathBuf),
 }
 
-fn picture(read: &Read, path: &str) -> Result<RgbaImage, String> {
-    image::load_from_memory(&read(path)?)
+impl DataSource {
+    pub(crate) fn read(&self, path: &str) -> Result<Cow<'static, [u8]>, String> {
+        match self {
+            Self::Embedded => embedded_file(path)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| format!("{path} is not built in")),
+            Self::Dir(dir) => {
+                let full = dir.join(path);
+                std::fs::read(&full)
+                    .map(Cow::Owned)
+                    .map_err(|e| format!("{}: {e}", full.display()))
+            }
+        }
+    }
+
+    pub(crate) fn exists(&self, path: &str) -> bool {
+        match self {
+            Self::Embedded => embedded_file(path).is_some(),
+            Self::Dir(dir) => dir.join(path).is_file(),
+        }
+    }
+}
+
+pub(crate) fn json_source<T: for<'de> Deserialize<'de>>(
+    source: &DataSource,
+    path: &str,
+) -> Result<T, String> {
+    serde_json::from_slice(&source.read(path)?).map_err(|e| format!("{path}: {e}"))
+}
+
+pub(crate) fn picture_source(source: &DataSource, path: &str) -> Result<RgbaImage, String> {
+    image::load_from_memory(&source.read(path)?)
         .map(|i| i.to_rgba8())
         .map_err(|e| format!("{path}: {e}"))
 }
 
+fn decode_bank(
+    source: &DataSource,
+    picture: &str,
+    index: &str,
+) -> Result<glyph::bank::Bank, String> {
+    let index_bytes = source.read(index)?;
+    let index_str = std::str::from_utf8(&index_bytes).map_err(|e| format!("{index}: {e}"))?;
+    let pic_bytes = source.read(picture)?;
+    glyph::bank::Bank::decode(&pic_bytes, index_str).map_err(|e| format!("{picture}: {e}"))
+}
+
 pub struct Recognizer {
+    source: DataSource,
     items: Catalog,
     /// The shops' goods (the items and the few the item list lacks), what
     /// tells them apart, and what the shops ask for them.
@@ -199,8 +248,8 @@ pub struct Recognizer {
     /// The choice boxes that make up what a plan is short of.
     boxes: Vec<supply::ChoiceBox>,
     equipment: Catalog,
-    /// The references of the lists' counts (see `quantity`).
-    counts: glyph::Fonts,
+    /// The references of the lists' counts (see `quantity`), loaded on first list read.
+    counts: OnceLock<glyph::Fonts>,
     /// The sort buttons in the default order (`data/sort-default.png`), pre-normalized.
     sort_template: screen::PreparedSort,
     /// Each list's screen title (`data/title-*.png`), pre-normalized.
@@ -212,17 +261,21 @@ pub struct Recognizer {
     renamed: Vec<(i64, i64)>,
     /// The student screen's selected 基本情報 tab, and the same tab while another is selected.
     student_tabs: (screen::PreparedTemplate, screen::PreparedTemplate),
-    /// The references of the texts read, at each of `screen::WIDTHS`, the
-    /// window's first.
-    texts: Vec<Texts>,
+    /// On-demand text glyph banks indexed in parallel with `screen::WIDTHS`.
+    texts: [OnceLock<Texts>; screen::WIDTHS.len()],
 }
 
 /// The references of the texts read at a width (see `glyph::bank`), and the
-/// text styles' among them as `Fonts`.
+/// text styles' among them as `Fonts` (materialized on demand).
 struct Texts {
-    width: u32,
     glyphs: glyph::bank::Bank,
-    fonts: glyph::Fonts,
+    fonts: OnceLock<glyph::Fonts>,
+}
+
+impl Texts {
+    fn fonts(&self) -> &glyph::Fonts {
+        self.fonts.get_or_init(|| self.glyphs.fonts())
+    }
 }
 
 /// The students by id and name, and the ids of Aoi's own whose students
@@ -230,12 +283,12 @@ struct Texts {
 type Students = (Vec<(i64, String)>, Vec<(i64, i64)>);
 
 /// The students as the files list them (see `join_students`).
-fn students(read: &Read) -> Result<Students, String> {
-    let listed = json::<Vec<StudentEntry>>(read, "schaledb/students.json")?
+fn students(source: &DataSource) -> Result<Students, String> {
+    let listed = json_source::<Vec<StudentEntry>>(source, "schaledb/students.json")?
         .into_iter()
         .map(|s| (s.id, s.name))
         .collect();
-    let extra = json::<Vec<ExtraStudent>>(read, "extra/students.json")?;
+    let extra = json_source::<Vec<ExtraStudent>>(source, "extra/students.json")?;
     Ok(join_students(listed, extra.into_iter().map(|s| s.name)))
 }
 
@@ -259,8 +312,7 @@ fn join_students(
 
 /// The students (see `Recognizer::students`) as the files under `data` list them.
 pub fn student_names(data: &Path) -> Result<Vec<(i64, String)>, String> {
-    students(&|path| std::fs::read(data.join(path)).map_err(|e| format!("{path}: {e}")))
-        .map(|(names, _)| names)
+    students(&DataSource::Dir(data.to_path_buf())).map(|(names, _)| names)
 }
 
 impl Recognizer {
@@ -268,58 +320,50 @@ impl Recognizer {
     /// snapshot (`schaledb`), the items and students it lacks (`extra`, icons
     /// cut from screenshots), the count references and the screen templates.
     pub fn load(data: &Path) -> Result<Self, String> {
-        Self::build(&|path| {
-            std::fs::read(data.join(path))
-                .map_err(|e| format!("{}: {e}", data.join(path).display()))
-        })
+        Self::build(DataSource::Dir(data.to_path_buf()))
     }
 
     /// The same data, built into the program.
     pub fn embedded() -> Result<Self, String> {
-        Self::build(&|path| {
-            embedded::FILES
-                .iter()
-                .find(|(name, _)| *name == path)
-                .map(|(_, bytes)| bytes.to_vec())
-                .ok_or_else(|| format!("{path} is not built in"))
-        })
+        Self::build(DataSource::Embedded)
     }
 
-    fn build(read: &Read) -> Result<Self, String> {
-        let bank = |picture: &str, index: &str| {
-            let index = String::from_utf8(read(index)?).map_err(|e| e.to_string())?;
-            glyph::bank::Bank::decode(&read(picture)?, &index)
-                .map_err(|e| format!("{picture}: {e}"))
+    fn build(source: DataSource) -> Result<Self, String> {
+        // Verify required glyph bank assets exist without eagerly decoding all 4 resolutions.
+        for width in screen::WIDTHS {
+            let (pic, idx) = glyph::bank::files(width);
+            if !source.exists(&pic) {
+                return Err(format!("{pic} is missing"));
+            }
+            if !source.exists(&idx) {
+                return Err(format!("{idx} is missing"));
+            }
+        }
+        for path in [glyph::bank::COUNTS.0, glyph::bank::COUNTS.1] {
+            if !source.exists(path) {
+                return Err(format!("{path} is missing"));
+            }
+        }
+
+        let template = |path: &str| {
+            picture_source(&source, path).map(|p| image::DynamicImage::from(p).to_rgb8())
         };
-        let texts = screen::WIDTHS
-            .into_iter()
-            .map(|width| {
-                let (picture, index) = glyph::bank::files(width);
-                let glyphs = bank(&picture, &index)?;
-                Ok(Texts {
-                    width,
-                    fonts: glyphs.fonts(),
-                    glyphs,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let template =
-            |path: &str| picture(read, path).map(|p| image::DynamicImage::from(p).to_rgb8());
         let planner = plan::Planner {
-            growth: json(read, "schaledb/growth.json")?,
-            growers: json(read, "schaledb/students.json")?,
-            pieces: json(read, "schaledb/equipment.json")?,
+            growth: json_source(&source, "schaledb/growth.json")?,
+            growers: json_source(&source, "schaledb/students.json")?,
+            pieces: json_source(&source, "schaledb/equipment.json")?,
         };
         let terms: BTreeMap<String, price::Terms> =
-            serde_yaml::from_slice(&read("shops.yaml")?).map_err(|e| format!("shops.yaml: {e}"))?;
-        let (shop_goods, goods) = items::goods(read, |name| {
+            serde_yaml::from_slice(&source.read("shops.yaml")?)
+                .map_err(|e| format!("shops.yaml: {e}"))?;
+        let (items, shop_goods, goods) = items::catalog_and_goods(&source, |name| {
             terms
                 .values()
                 .flat_map(|t| &t.goods)
                 .any(|rule| rule.item == name)
         })?;
         // The goods the item list lacks, as the shops' terms see them.
-        let mut priced: Vec<price::Good> = json(read, "schaledb/items.json")?;
+        let mut priced: Vec<price::Good> = json_source(&source, "schaledb/items.json")?;
         priced.extend(
             shop_goods
                 .iter()
@@ -332,23 +376,24 @@ impl Recognizer {
                     rarity: g.rarity.map_or_default(|r| format!("{r:?}")),
                 }),
         );
-        let (students, renamed) = students(read)?;
+        let (students, renamed) = students(&source)?;
+        let equipment = equipment::catalog(&source)?;
         Ok(Self {
             person_needs: work::person_needs(&planner.growers, &planner.growth),
             planner,
-            items: items::catalog(read)?,
+            items,
             shop_goods,
             goods,
             prices: price::Prices::new(
                 terms,
                 priced,
-                &json::<Vec<price::Student>>(read, "schaledb/students.json")?,
+                &json_source::<Vec<price::Student>>(&source, "schaledb/students.json")?,
             ),
-            currency: json(read, "schaledb/currency.json")?,
-            stages: json(read, "schaledb/stages.json")?,
-            boxes: json(read, "schaledb/boxes.json")?,
-            equipment: equipment::catalog(read)?,
-            counts: bank(glyph::bank::COUNTS.0, glyph::bank::COUNTS.1)?.fonts(),
+            currency: json_source(&source, "schaledb/currency.json")?,
+            stages: json_source(&source, "schaledb/stages.json")?,
+            boxes: json_source(&source, "schaledb/boxes.json")?,
+            equipment,
+            counts: OnceLock::new(),
             sort_template: screen::PreparedSort::new(&template("sort-default.png")?),
             list_kinds: [List::Items, List::Equipment],
             all_titles: [
@@ -362,7 +407,32 @@ impl Recognizer {
                 screen::PreparedTemplate::new(&template("student-tab.png")?),
                 screen::PreparedTemplate::new(&template("student-tab-other.png")?),
             ),
-            texts,
+            texts: std::array::from_fn(|_| OnceLock::new()),
+            source,
+        })
+    }
+
+    /// Loads (once) and returns the text references for width `width`.
+    fn texts_for_width(&self, width: u32) -> &Texts {
+        let idx = screen::WIDTHS.iter().position(|&w| w == width).unwrap_or(0);
+        let target_width = screen::WIDTHS[idx];
+        self.texts[idx].get_or_init(|| {
+            let (picture, index) = glyph::bank::files(target_width);
+            let glyphs =
+                decode_bank(&self.source, &picture, &index).expect("verified glyph bank decodes");
+            Texts {
+                glyphs,
+                fonts: OnceLock::new(),
+            }
+        })
+    }
+
+    /// Loads (once) and returns the list count references.
+    fn counts(&self) -> &glyph::Fonts {
+        self.counts.get_or_init(|| {
+            decode_bank(&self.source, glyph::bank::COUNTS.0, glyph::bank::COUNTS.1)
+                .expect("verified counts bank decodes")
+                .fonts()
         })
     }
 
@@ -370,10 +440,7 @@ impl Recognizer {
     /// one it draws the game's parts at.
     fn texts(&self, image: &RgbImage) -> &Texts {
         let width = screen::width_read_at(screen::drawn_width(image));
-        self.texts
-            .iter()
-            .find(|t| t.width == width)
-            .unwrap_or(&self.texts[0])
+        self.texts_for_width(width)
     }
 
     /// What tiered skill material or oopart `entry` is, as the shops' terms tell.
@@ -385,6 +452,65 @@ impl Recognizer {
         ]
         .into_iter()
         .find_map(|(name, kind)| self.prices.is_kind(entry.id, name).then_some(kind))
+    }
+}
+
+/// Heap memory breakdown of a `Recognizer` instance, in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryStats {
+    pub items_matcher: usize,
+    pub goods_matcher: usize,
+    pub equipment_matcher: usize,
+    pub shared_templates: usize,
+    pub catalog_caches: usize,
+    pub glyph_banks: usize,
+    pub glyph_banks_loaded: usize,
+    pub counts_fonts: usize,
+}
+
+impl MemoryStats {
+    /// Total tracked CPU heap bytes across major `Recognizer` components.
+    pub fn total_bytes(&self) -> usize {
+        self.items_matcher
+            + self.goods_matcher
+            + self.equipment_matcher
+            + self.shared_templates
+            + self.catalog_caches
+            + self.glyph_banks
+            + self.counts_fonts
+    }
+}
+
+impl Recognizer {
+    /// Reports approximate CPU heap occupancy across major `Recognizer` components.
+    pub fn memory_stats(&self) -> MemoryStats {
+        let mut glyph_banks = 0usize;
+        let mut glyph_banks_loaded = 0usize;
+        for slot in &self.texts {
+            if let Some(t) = slot.get() {
+                glyph_banks_loaded += 1;
+                glyph_banks +=
+                    t.glyphs.heap_bytes() + t.fonts.get().map_or(0, glyph::Fonts::heap_bytes);
+            }
+        }
+        let items_bank = self.items.matcher().bank();
+        let goods_bank = self.goods.matcher().bank();
+        let equip_bank = self.equipment.matcher().bank();
+        let (shared_templates, items_extra, goods_extra) = if Arc::ptr_eq(items_bank, goods_bank) {
+            (items_bank.heap_bytes(), 0, 0)
+        } else {
+            (0, items_bank.heap_bytes(), goods_bank.heap_bytes())
+        };
+        MemoryStats {
+            items_matcher: self.items.matcher().own_heap_bytes() + items_extra,
+            goods_matcher: self.goods.matcher().own_heap_bytes() + goods_extra,
+            equipment_matcher: self.equipment.matcher().own_heap_bytes() + equip_bank.heap_bytes(),
+            shared_templates,
+            catalog_caches: self.items.cache_heap_bytes() + self.equipment.cache_heap_bytes(),
+            glyph_banks,
+            glyph_banks_loaded,
+            counts_fonts: self.counts.get().map_or(0, glyph::Fonts::heap_bytes),
+        }
     }
 
     /// Pre-uploads icon templates for items, equipment, and shops to the GPU backend.
@@ -1049,9 +1175,14 @@ impl Recognizer {
 
     /// The shop screen (see `shop::Goods::read`); `None` on any other screen.
     pub fn read_shop(&self, image: &RgbImage) -> Option<shop::Seen> {
-        let texts = self.texts(image);
-        self.goods
-            .read(image, &texts.glyphs, &texts.fonts, &self.prices)
+        self.goods.read_with(
+            image,
+            || {
+                let texts = self.texts(image);
+                (&texts.glyphs, texts.fonts())
+            },
+            &self.prices,
+        )
     }
 
     /// The screen whose title the top left writes (see `title`).
@@ -1082,14 +1213,14 @@ impl Recognizer {
 
     /// The references of the texts read in a window (see `glyph::bank`).
     pub fn glyphs(&self) -> &glyph::bank::Bank {
-        &self.texts[0].glyphs
+        &self.texts_for_width(screen::WIDTHS[0]).glyphs
     }
 
     /// The references `image` is read with (see `texts`): the bank, and the
     /// text styles among it.
     pub fn references(&self, image: &RgbImage) -> (&glyph::bank::Bank, &glyph::Fonts) {
         let texts = self.texts(image);
-        (&texts.glyphs, &texts.fonts)
+        (&texts.glyphs, texts.fonts())
     }
 
     /// Checks only a top-bar strip ROI (`norm_w` wide) to tell whether the frame may be a list
@@ -1119,11 +1250,7 @@ impl Recognizer {
     ) -> Option<&'static schedule::Location> {
         let u = screen::unit(norm_w, norm_h);
         let width = screen::width_read_at(u * 16.0 / 9.0);
-        let texts = self
-            .texts
-            .iter()
-            .find(|t| t.width == width)
-            .unwrap_or(&self.texts[0]);
+        let texts = self.texts_for_width(width);
         schedule::first_room_in_crop(crop, u, &texts.glyphs)
     }
 
@@ -1152,7 +1279,7 @@ impl Recognizer {
     /// The credits the top bar shows; `None` where there is no bar, or its
     /// number reads as no such number.
     pub fn read_credits(&self, image: &RgbImage) -> Option<u64> {
-        credit::read(image, &self.texts(image).fonts)
+        credit::read(image, self.texts(image).fonts())
     }
 
     /// Reads the student screen: all of its 基本情報 tab, and the name plate
@@ -1175,14 +1302,15 @@ impl Recognizer {
             return None;
         }
         let texts = self.texts(image);
+        let fonts = texts.fonts();
         // Run name recognition and training field OCR concurrently across two cores.
         let (id, training) = std::thread::scope(|scope| {
             let name_task = scope
                 .spawn(|| student::name::read(image, &texts.glyphs, &texts.glyphs.index.names));
             let training = if basic {
-                student::read(image, &texts.fonts)
+                student::read(image, fonts)
             } else {
-                student::plate(image, &texts.fonts)
+                student::plate(image, fonts)
             };
             let id = name_task.join().expect("student name worker panicked");
             (id, training)
@@ -1205,7 +1333,7 @@ impl Recognizer {
     /// Reads the fully visible cells in reading order as cells of `list`.
     pub fn read(&self, image: &RgbImage, list: List) -> Vec<Cell> {
         self.catalog(list)
-            .read_cards(image, &grid::find_cards(image), &self.counts, None)
+            .read_cards(image, &grid::find_cards(image), self.counts(), None)
     }
 
     /// Reads the cells, and whether the list's start shows, when the frame
@@ -1231,7 +1359,7 @@ impl Recognizer {
         let list = self.list_kinds[idx];
         let cells = self
             .catalog(list)
-            .read_cards(image, &cards, &self.counts, None);
+            .read_cards(image, &cards, self.counts(), None);
         let cells = catalog::with_breaks(cells, &grid::follows(&panel, &cards));
         Some((list, cells, panel.shows_start))
     }
@@ -1394,7 +1522,7 @@ mod tests {
             let cards = grid::find_cards(&image);
             for id in fixture.cells.iter().filter_map(|l| l.id) {
                 let missing = catalog.icon_of(id);
-                let read = catalog.read_cards(&image, &cards, &recognizer.counts, missing);
+                let read = catalog.read_cards(&image, &cards, recognizer.counts(), missing);
                 for (cell, label) in read.iter().zip(&fixture.cells) {
                     let expected = label.id.filter(|&l| l != id);
                     if cell.id.is_some() && cell.id != expected {
@@ -1407,5 +1535,86 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn lazy_glyph_banks_load_only_used_widths_and_share_item_templates() {
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let initial = recognizer.memory_stats();
+        assert_eq!(
+            initial.glyph_banks_loaded, 0,
+            "no glyph bank should be decoded at startup"
+        );
+        assert_eq!(
+            initial.counts_fonts, 0,
+            "counts fonts should not be decoded at startup"
+        );
+        assert!(
+            initial.items_matcher < 64 * 1024 && initial.goods_matcher < 64 * 1024,
+            "items and goods matchers should share their IconBank instead of duplicating templates"
+        );
+        assert!(
+            initial.shared_templates > 0,
+            "shared template bank should be reported"
+        );
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let student_img = image::open(root.join("tests/fixtures/students/eimi.png"))
+            .expect("student fixture opens")
+            .to_rgb8();
+        let norm = screen::normalize(&student_img).into_owned();
+        assert!(
+            recognizer.read_frame(&norm).is_some(),
+            "student screen still reads with lazy glyph bank"
+        );
+        let after_student = recognizer.memory_stats();
+        assert_eq!(
+            after_student.glyph_banks_loaded, 1,
+            "reading a single resolution must load only 1 of 4 glyph banks"
+        );
+    }
+
+    #[test]
+    fn continuous_frames_keep_caches_and_loaded_banks_bounded() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixtures = root.join("tests/fixtures");
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let samples: Vec<RgbImage> = [
+            "items-16x9-list-top.png",
+            "equipment-16x9-top.png",
+            "shops/daikessen.png",
+            "students/eimi.png",
+            "other/home.png",
+        ]
+        .into_iter()
+        .map(|rel| {
+            let raw = image::open(fixtures.join(rel))
+                .expect("fixture opens")
+                .to_rgb8();
+            screen::normalize(&raw).into_owned()
+        })
+        .collect();
+
+        for img in &samples {
+            let _ = recognizer.read_frame(img);
+        }
+        let after_first_pass = recognizer.memory_stats();
+        for i in 0..1000usize {
+            let _ = recognizer.read_frame(&samples[i % samples.len()]);
+        }
+        let after_1000 = recognizer.memory_stats();
+        assert!(
+            after_1000.catalog_caches < 128 * 1024,
+            "catalog caches should remain tiny with 256-bit digest keys: {} bytes",
+            after_1000.catalog_caches
+        );
+        assert_eq!(
+            after_1000.catalog_caches, after_first_pass.catalog_caches,
+            "repeated frames must not grow catalog caches"
+        );
+        assert_eq!(
+            after_1000.glyph_banks_loaded, 1,
+            "single-width steady-state loop must keep only 1 glyph bank loaded"
+        );
     }
 }

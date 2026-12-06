@@ -197,15 +197,19 @@ fn makes_up_what_is_short_by_hand_and_settles_it(cx: &mut TestAppContext) {
 
 /// What the plan holds of its line `kind` (the first of them).
 fn held(core: &crate::app::Core, kind: Kind) -> Option<Held> {
-    let plan = core.snapshot().plan;
-    plan.iter().find(|r| r.kind == kind).expect("a line").have
+    core.snapshot()
+        .plan
+        .iter()
+        .find(|r| r.kind == kind)
+        .expect("a line")
+        .have
 }
 
 #[gpui::test]
 fn what_is_held_is_counted_as_read_now_without_a_word(cx: &mut TestAppContext) {
     let (_, core, vcx) = marked(cx);
     let reading = reading(Screen::Items, 9.);
-    let told = |core: &crate::app::Core| core.snapshot().plan_behind;
+    let told = |core: &crate::app::Core| core.snapshot().plan_behind.clone();
     assert_eq!(told(&core), None, "nothing read since");
     // The credits, read on nearly every screen.
     report(&core, vcx, &reading, Some(Update::Credits(123_456_789)));

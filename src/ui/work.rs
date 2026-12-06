@@ -186,7 +186,7 @@ impl Aoi {
                 extra: None,
             },
             |this| {
-                let marked = view::schedule_marked(this.shown.place);
+                let marked = view::schedule_marked(this.live.place);
                 vec![schedule_table(&t, &this.shown.kinds.schools, marked)]
             },
             cx,

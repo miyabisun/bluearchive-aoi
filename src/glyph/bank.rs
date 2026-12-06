@@ -148,6 +148,47 @@ impl Bank {
             })
     }
 
+    /// Approximate heap bytes occupied by this glyph bank.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let words = |list: &Vec<Word>| -> usize {
+            list.capacity() * size_of::<Word>()
+                + list
+                    .iter()
+                    .map(|w| {
+                        w.text.capacity()
+                            + w.bounds.capacity()
+                            + w.tiles.capacity() * size_of::<usize>()
+                    })
+                    .sum::<usize>()
+        };
+        let fonts: usize = self
+            .index
+            .fonts
+            .iter()
+            .map(|(k, m)| {
+                k.capacity()
+                    + m.values()
+                        .map(|v| v.capacity() * size_of::<usize>())
+                        .sum::<usize>()
+            })
+            .sum();
+        let letters: usize = self
+            .index
+            .letters
+            .values()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum();
+        self.tiles.capacity() * size_of::<Tile>()
+            + fonts
+            + letters
+            + words(&self.index.names)
+            + words(&self.index.shops)
+            + words(&self.index.titles)
+            + words(&self.index.campaign)
+            + words(&self.index.locations)
+            + words(&self.index.rooms)
+    }
+
     /// The text styles' references (see `Fonts`).
     pub fn fonts(&self) -> Fonts {
         let (gw, gh) = GLYPH;

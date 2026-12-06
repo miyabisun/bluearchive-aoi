@@ -351,6 +351,7 @@ impl Latest {
             self.paused.store(true, Ordering::Release);
             slot.item = None;
             slot.sync.mark_resync();
+            *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
         } else {
             if self.paused.load(Ordering::Acquire) {
                 slot.sync.mark_resync();
@@ -648,6 +649,10 @@ pub fn start(
                 let streaming = matches!(link, Link::Streaming { .. });
                 windowed.phone.store(streaming, Ordering::Relaxed);
                 if !streaming {
+                    *windowed
+                        .last_cpu
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
                     windowed.mark_resync();
                 }
                 board.update(|seen| seen.phone = streaming);
@@ -666,8 +671,6 @@ pub fn start(
     {
         let (board, latest, frames) = (board.clone(), latest.clone(), frames.clone());
         thread::spawn(move || {
-            // Pre-upload icon templates to GPU once on the reader thread.
-            let _ = recognizer.warm_gpu();
             let mut read = Read::seeded(kept);
             loop {
                 let item = latest.take();
@@ -675,6 +678,8 @@ pub fn start(
                 // reloads the live screen instead of replaying stale state.
                 if latest.is_paused() {
                     read.clear_last_reading();
+                    #[cfg(windows)]
+                    read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
                     latest.rest(true);
                     continue;
@@ -715,6 +720,10 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>) -> Receiver {
             let receiving = matches!(cast, Cast::Receiving { .. });
             windowed.cast.store(receiving, Ordering::Relaxed);
             if !receiving {
+                *windowed
+                    .last_cpu
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
                 windowed.mark_resync();
             }
             board.update(|seen| seen.cast = receiving);
@@ -722,6 +731,10 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>) -> Receiver {
         },
     )
 }
+
+/// Consecutive non-target frames before shrinking full-frame readback buffers back to strip size.
+#[cfg(windows)]
+const IDLE_SHRINK_FRAMES: u32 = 20;
 
 /// What the reader has read so far.
 struct Read {
@@ -743,6 +756,9 @@ struct Read {
     room_buf: Vec<u8>,
     #[cfg(windows)]
     frame_buf: Vec<u8>,
+    /// Consecutive non-target GPU frames that did not need full-frame readback.
+    #[cfg(windows)]
+    idle_frames: u32,
 }
 
 impl Read {
@@ -768,6 +784,20 @@ impl Read {
             room_buf: Vec::new(),
             #[cfg(windows)]
             frame_buf: Vec::new(),
+            #[cfg(windows)]
+            idle_frames: 0,
+        }
+    }
+
+    /// Releases full-frame CPU and GPU staging buffers when resting or paused.
+    #[cfg(windows)]
+    fn shrink_idle_buffers(&mut self, gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>) {
+        if !self.frame_buf.is_empty() || self.frame_buf.capacity() > 0 {
+            self.frame_buf = Vec::new();
+        }
+        let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pipe) = guard.as_mut() {
+            pipe.shrink_roi();
         }
     }
 
@@ -939,6 +969,7 @@ impl Read {
 
         let is_target = probe.1 || recognizer.top_strip_is_target(&top_strip);
         if is_target {
+            self.idle_frames = 0;
             self.strip_buf = top_strip.into_raw();
             return self.gpu_read_full_normalized(
                 recognizer,
@@ -966,6 +997,14 @@ impl Read {
             (width, height),
             (norm_w, norm_h, mode),
         );
+        if matches!(raw_title, Some("任務" | "ショップ" | schedule::CHOSEN)) {
+            self.idle_frames = 0;
+        } else {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+            if self.idle_frames == IDLE_SHRINK_FRAMES {
+                self.shrink_idle_buffers(gpu_slot);
+            }
+        }
         self.apply_reading(recognizer, board, frames, None, place)
     }
 

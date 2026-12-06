@@ -92,7 +92,7 @@ impl Aoi {
     }
 
     pub(super) fn phone_link(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let phone = self.shown.phone.clone();
+        let phone = self.live.phone.clone();
         let mut parts = vec![
             div()
                 .mb(SP_3)
@@ -165,7 +165,7 @@ impl Aoi {
     }
 
     pub(super) fn cast_link(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let cast = self.shown.cast.clone();
+        let cast = self.live.cast.clone();
         let mut parts = vec![
             div()
                 .mb(SP_3)
