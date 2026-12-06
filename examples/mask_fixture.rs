@@ -21,7 +21,7 @@ use std::path::Path;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 use aoi::{
-    Recognizer, campaign, credit, grid, schedule,
+    Recognizer, campaign, commission, credit, grid, schedule,
     screen::{self, Region},
     scrimmage, shop, student, title,
 };
@@ -62,6 +62,7 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("location") => vec![schedule::NAME_AREA],
         Some("room") => vec![schedule::ROOM_AREA],
         Some("scrimmage") => scrimmage::areas(),
+        Some("commission") => commission::areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
@@ -143,13 +144,14 @@ fn main() {
                 "location",
                 "room",
                 "scrimmage",
+                "commission",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -248,6 +250,19 @@ fn verify_with_recognizer(
             );
             assert!(whole.is_some(), "{from} is no scrimmage screen");
             assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("commission") => {
+            let (whole, part) = (
+                recognizer.read_commission(image),
+                recognizer.read_commission(read),
+            );
+            assert!(whole.is_some(), "{from} is no commission screen");
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
+            assert_eq!(
+                title::ink(image),
+                title::ink(read),
+                "{from}'s title reads otherwise once masked"
+            );
         }
         _ => {
             let (whole, part) = (

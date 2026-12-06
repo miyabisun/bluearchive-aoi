@@ -58,6 +58,9 @@ fn main() {
                 Some(aoi::watch::Update::Scrimmage(seen)) => {
                     println!("{at:6.1}s scrimmage {seen:?}");
                 }
+                Some(aoi::watch::Update::Commission(seen)) => {
+                    println!("{at:6.1}s commission {seen:?}");
+                }
                 Some(aoi::watch::Update::Cast(Cast::Waiting { url, problem, .. })) => {
                     println!("{at:6.1}s waiting at {url} {problem:?}");
                 }

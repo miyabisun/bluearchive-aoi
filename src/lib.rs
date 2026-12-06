@@ -11,6 +11,7 @@ pub mod app;
 pub mod broadcast;
 pub mod campaign;
 pub mod catalog;
+pub mod commission;
 pub mod credit;
 pub mod cursor;
 pub mod equipment;
@@ -1210,6 +1211,23 @@ impl Recognizer {
     ) -> Option<scrimmage::ScrimmageSeen> {
         let texts = self.texts(image);
         scrimmage::read_after_title(image, texts.fonts())
+    }
+
+    /// Reads the 特別依頼 (Special Commission) sub-screen from a normalized frame; returns
+    /// `None` on any non-commission screen.
+    pub fn read_commission(&self, image: &RgbImage) -> Option<commission::CommissionSeen> {
+        let texts = self.texts(image);
+        commission::read(image, &texts.glyphs, texts.fonts())
+    }
+
+    /// Reads the 特別依頼 (Special Commission) sub-screen when the top-left title has already
+    /// been matched as `"特別依頼"`.
+    pub(crate) fn read_commission_after_title(
+        &self,
+        image: &RgbImage,
+    ) -> Option<commission::CommissionSeen> {
+        let texts = self.texts(image);
+        commission::read_after_title(image, texts.fonts())
     }
 
     /// The schedule's location the chosen screen names (see `schedule::named`).

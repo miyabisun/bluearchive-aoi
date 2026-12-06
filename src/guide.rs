@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     app::Snapshot,
+    commission::{CommissionScreen, CommissionSeen},
     kinds::Enhancement,
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
@@ -361,6 +362,9 @@ pub const CREDIT_ICON: &str = "currency_icon_gold";
 /// Built-in icon name (`crate::icon`) for the top-tier enhancement orb (最上級強化珠).
 pub const TOP_ORB_ICON: &str = "equipment_icon_exp_3";
 
+/// Built-in icon name (`crate::icon`) for the top-tier activity report (最上級レポート).
+pub const TOP_REPORT_ICON: &str = "item_icon_expitem_3";
+
 /// Normal items shop Tactical HUD plate band in 1920x1080 reference coordinates (`Anchor::Top`).
 ///
 /// Measured on `tests/fixtures/titles/shop-normal.png` (2370x1333) and `tests/fixtures/shops/*.png`:
@@ -406,9 +410,13 @@ pub fn for_screen(
     place: Option<Place>,
     shop_view: Option<&ShopView>,
     scrimmage: Option<&ScrimmageSeen>,
+    commission: Option<&CommissionSeen>,
 ) -> Vec<Mark> {
     if let Some(seen) = scrimmage {
         return for_scrimmage(seen, &snapshot.work.schools);
+    }
+    if let Some(seen) = commission {
+        return for_commission(seen, &snapshot.work.commissions);
     }
     let Some(place) = place else {
         return Vec::new();
@@ -684,6 +692,80 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                 Vec::new()
             }
         }
+    }
+}
+
+/// Reference height of the icon + `n人分` plate placed at the bottom-left of each Special
+/// Commission Request Select illustration.
+const COMMISSION_PLATE_HEIGHT: f32 = 44.0;
+/// Horizontal inset from a Request Select card's left illustration edge to the plate's left edge.
+const COMMISSION_PLATE_INSET_X: f32 = 12.0;
+/// Vertical inset from a Request Select card's bottom illustration edge to the plate's bottom edge.
+const COMMISSION_PLATE_INSET_Y: f32 = 10.0;
+
+/// Maps `view::commission_rows` tone (`fewer_red = false` on the Work tab) to overlay `Role`:
+/// higher stock is green (`Role::Good`), lower stock is gold (`Role::Warn`), tie or unknown is
+/// neutral (`Role::Neutral`).
+const fn commission_role(tone: Option<Tone>) -> Role {
+    match tone {
+        Some(Tone::More) => Role::Good,
+        Some(Tone::Fewer) => Role::Warn,
+        _ => Role::Neutral,
+    }
+}
+
+/// Generates Tactical HUD overlay marks for a 特別依頼 (Special Commission) screen.
+///
+/// - On Request Select (`依頼選択`), places one icon + `n人分` plate (`Mark::Plate`) at the
+///   bottom-left of each card's left illustration:
+///   - 拠点防衛 (index 0): top-tier report icon + report `n人分`
+///   - クレジット回収 (index 1): credit icon + credit `n人分`
+///
+///   Calculation and colour roles match `view::commission_rows` on the Work tab.
+/// - On Stage Select (`ステージ選択`), surrounds Stage 14 (`N`)'s slanted `入場` button with
+///   an urgent red slanted `Mark::Frame`; emits nothing when Stage 14 is scrolled out of view.
+pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec<Mark> {
+    match &seen.screen {
+        CommissionScreen::RequestSelect { illustrations, .. } => {
+            let [reports, credits] = view::commission_rows(commissions);
+            let report_icon = commissions
+                .report_tiers
+                .iter()
+                .rev()
+                .flatten()
+                .find(|cell| !cell.icon.is_empty())
+                .map_or(TOP_REPORT_ICON, |cell| cell.icon.as_str());
+
+            let entries = [
+                (illustrations[0], &reports, report_icon),
+                (illustrations[1], &credits, CREDIT_ICON),
+            ];
+            entries
+                .into_iter()
+                .map(|(illust, row, icon)| {
+                    let at = (
+                        illust.0 + COMMISSION_PLATE_INSET_X,
+                        illust.3 - COMMISSION_PLATE_INSET_Y - COMMISSION_PLATE_HEIGHT * 0.5,
+                    );
+                    Mark::icon_plate(
+                        at,
+                        COMMISSION_PLATE_HEIGHT,
+                        Align::Left,
+                        commission_role(row.tone),
+                        icon,
+                        row.students.clone(),
+                    )
+                    .with_anchor(Anchor::Middle)
+                })
+                .collect()
+        }
+        CommissionScreen::StageSelect { stage_14_enter } => match stage_14_enter {
+            Some(enter_button) => vec![
+                Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
+                    .with_anchor(Anchor::Middle),
+            ],
+            None => Vec::new(),
+        },
     }
 }
 
@@ -1284,5 +1366,119 @@ mod tests {
                 "StageList with tickets={tickets:?} must emit no marks"
             );
         }
+    }
+
+    #[test]
+    fn for_commission_request_select_matches_work_tab_values_roles_and_icons() {
+        assert!(
+            crate::icon(TOP_REPORT_ICON).is_some(),
+            "top report icon {TOP_REPORT_ICON} resolves via crate::icon"
+        );
+        assert!(
+            crate::icon(CREDIT_ICON).is_some(),
+            "credit icon {CREDIT_ICON} resolves via crate::icon"
+        );
+
+        let seen = CommissionSeen {
+            screen: CommissionScreen::RequestSelect {
+                cards: crate::commission::REQUEST_CARDS,
+                illustrations: crate::commission::REQUEST_ILLUSTRATIONS,
+            },
+        };
+
+        let cases = [
+            (
+                "reports fewer than credits",
+                3.49,
+                Some(9.21),
+                Role::Warn,
+                Role::Good,
+            ),
+            (
+                "credits fewer than reports",
+                11.8,
+                Some(4.15),
+                Role::Good,
+                Role::Warn,
+            ),
+            ("tie", 7.0, Some(7.0), Role::Neutral, Role::Neutral),
+            ("credits unknown", 6.5, None, Role::Neutral, Role::Neutral),
+        ];
+
+        for (label, rep_n, cred_n, want_rep_role, want_cred_role) in cases {
+            let mut comm = sample_commission(cred_n);
+            comm.report_students = rep_n;
+            comm.report_exp = (rep_n * 1_000_000.0) as u64;
+            let expected = view::commission_rows(&comm);
+            let marks = for_commission(&seen, &comm);
+            assert_eq!(marks.len(), 2, "{label}: emits 2 icon plates");
+
+            let Mark::Plate {
+                icon: r_icon,
+                text: r_text,
+                role: r_role,
+                align: r_align,
+                ..
+            } = &marks[0]
+            else {
+                panic!("{label}: first mark must be report plate");
+            };
+            let Mark::Plate {
+                icon: c_icon,
+                text: c_text,
+                role: c_role,
+                align: c_align,
+                ..
+            } = &marks[1]
+            else {
+                panic!("{label}: second mark must be credit plate");
+            };
+            assert_eq!(
+                r_icon.as_deref(),
+                Some(TOP_REPORT_ICON),
+                "{label}: report icon"
+            );
+            assert_eq!(c_icon.as_deref(), Some(CREDIT_ICON), "{label}: credit icon");
+            assert_eq!(r_text, &expected[0].students, "{label}: report n人分");
+            assert_eq!(c_text, &expected[1].students, "{label}: credit n人分");
+            assert_eq!(*r_role, want_rep_role, "{label}: report role");
+            assert_eq!(*c_role, want_cred_role, "{label}: credit role");
+            assert_eq!(*r_align, Align::Left, "{label}: report align");
+            assert_eq!(*c_align, Align::Left, "{label}: credit align");
+        }
+    }
+
+    #[test]
+    fn for_commission_stage_select_frames_stage_14_only_when_visible() {
+        let enter_button = (1612.0, 712.0, 1772.0, 830.0);
+        let comm = sample_commission(Some(5.0));
+
+        let visible = for_commission(
+            &CommissionSeen {
+                screen: CommissionScreen::StageSelect {
+                    stage_14_enter: Some(enter_button),
+                },
+            },
+            &comm,
+        );
+        assert_eq!(
+            visible,
+            vec![
+                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
+            ]
+        );
+
+        let scrolled_out = for_commission(
+            &CommissionSeen {
+                screen: CommissionScreen::StageSelect {
+                    stage_14_enter: None,
+                },
+            },
+            &comm,
+        );
+        assert!(
+            scrolled_out.is_empty(),
+            "no frame when Stage 14 is off-screen"
+        );
     }
 }

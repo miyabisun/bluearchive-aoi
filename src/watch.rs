@@ -27,6 +27,7 @@ use crate::{
     Frame as Shown, List, Recognizer, Row,
     android::{Link, Phone},
     broadcast::{Cast, Receiver},
+    commission::{self, CommissionSeen},
     guide::ShopView,
     keep::{Kept, now},
     ledger::{self, Ledger},
@@ -129,6 +130,8 @@ pub enum Update {
     ShopView(ShopView),
     /// Observed 学園交流会 (Scrimmage) screen and ticket counter for the Windows overlay.
     Scrimmage(Option<ScrimmageSeen>),
+    /// Observed 特別依頼 (Special Commission) screen for the Windows overlay.
+    Commission(Option<CommissionSeen>),
     Phone(Link),
     Cast(Cast),
 }
@@ -861,6 +864,7 @@ pub fn start_observing(
                 if latest.is_paused() {
                     read.clear_last_reading();
                     read.observe_scrimmage(&board, None);
+                    read.observe_commission(&board, None);
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
@@ -965,6 +969,15 @@ enum GpuFetch {
     ProbeTopStrip(GpuProbe),
 }
 
+/// Cached frame reading replayed on unchanged GPU frames so `CONFIRM` settles without readback.
+#[derive(Clone)]
+struct LastReading {
+    shown: Option<Shown>,
+    place: Option<Place>,
+    scrimmage: Option<ScrimmageSeen>,
+    commission: Option<CommissionSeen>,
+}
+
 /// What the reader has read so far.
 struct Read {
     tallies: HashMap<List, Tally>,
@@ -978,10 +991,12 @@ struct Read {
     last_shop_view: Option<ShopView>,
     /// Last emitted 学園交流会 (Scrimmage) overlay observation.
     scrimmage: Option<ScrimmageSeen>,
+    /// Last emitted 特別依頼 (Special Commission) overlay observation.
+    commission: Option<CommissionSeen>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
     /// Last reading result kept for zero-readback repeat frames settling `CONFIRM`.
-    last_reading: Option<(Option<Shown>, Option<Place>, Option<ScrimmageSeen>)>,
+    last_reading: Option<LastReading>,
     /// Reader-side GPU diff/repeat convergence and pause/source resync state.
     #[cfg(windows)]
     gpu_sync: GpuSync,
@@ -1023,6 +1038,7 @@ impl Read {
             place: Steady::new(None),
             last_shop_view: None,
             scrimmage: None,
+            commission: None,
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
             #[cfg(windows)]
@@ -1131,6 +1147,7 @@ impl Read {
         if screen::too_small(shot) {
             self.last_reading = None;
             self.observe_scrimmage(board, None);
+            self.observe_commission(board, None);
             board.live.record_reading(
                 None,
                 None,
@@ -1171,7 +1188,22 @@ impl Read {
         } else {
             None
         };
-        self.apply_reading(recognizer, board, frames, read, place, scrimmage)
+        let commission = if place == Some(Place::Screen(commission::TITLE)) {
+            recognizer.read_commission_after_title(shot)
+        } else {
+            None
+        };
+        self.apply_reading(
+            recognizer,
+            board,
+            frames,
+            LastReading {
+                shown: read,
+                place,
+                scrimmage,
+                commission,
+            },
+        )
     }
 
     /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
@@ -1332,6 +1364,7 @@ impl Read {
                 self.strip_buf = strip_buf;
                 self.clear_last_reading();
                 self.observe_scrimmage(board, None);
+                self.observe_commission(board, None);
                 board.live.record_reading(
                     None,
                     None,
@@ -1416,7 +1449,7 @@ impl Read {
         let raw_title = recognizer.read_title_raw(&top_strip);
         self.strip_buf = top_strip.into_raw();
 
-        let (place, scrimmage) = self.gpu_non_target_place(
+        let (place, scrimmage, commission) = self.gpu_non_target_place(
             recognizer,
             gpu_slot,
             raw_title,
@@ -1425,7 +1458,7 @@ impl Read {
         );
         let needs_full = matches!(
             raw_title,
-            Some("任務" | "ショップ" | schedule::CHOSEN | scrimmage::TITLE)
+            Some("任務" | "ショップ" | schedule::CHOSEN | scrimmage::TITLE | commission::TITLE)
         );
         self.last_needed_full_frame = needs_full;
         if needs_full {
@@ -1434,15 +1467,25 @@ impl Read {
             self.note_idle_gpu_frame(gpu_slot);
         }
         self.fast_path.record(false);
-        let (reads, place) = self.apply_reading(recognizer, board, frames, None, place, scrimmage);
+        let (reads, place) = self.apply_reading(
+            recognizer,
+            board,
+            frames,
+            LastReading {
+                shown: None,
+                place,
+                scrimmage,
+                commission,
+            },
+        );
         let active =
             reads || is_active_place(place) || matches!(raw_title, Some("任務" | "ショップ"));
         self.last_was_active = active;
         active
     }
 
-    /// Resolves `Place` (and scrimmage overlay state when on 学園交流会) on a non-target GPU
-    /// frame without full-frame readback whenever possible.
+    /// Resolves `Place` (and scrimmage/commission overlay state when on 学園交流会 / 特別依頼)
+    /// on a non-target GPU frame without full-frame readback whenever possible.
     #[cfg(windows)]
     fn gpu_non_target_place(
         &mut self,
@@ -1451,10 +1494,11 @@ impl Read {
         raw_title: Option<&'static str>,
         (width, height): (u32, u32),
         (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
-    ) -> (Option<Place>, Option<ScrimmageSeen>) {
+    ) -> (Option<Place>, Option<ScrimmageSeen>, Option<CommissionSeen>) {
         match raw_title {
-            Some("任務" | "ショップ" | schedule::CHOSEN | scrimmage::TITLE) => {
-                // Transition or scrimmage overlay screens whose details lie below the top bar.
+            Some("任務" | "ショップ" | schedule::CHOSEN | scrimmage::TITLE | commission::TITLE) =>
+            {
+                // Transition or overlay screens whose details lie below the top bar.
                 let mut frame_buf = std::mem::take(&mut self.frame_buf);
                 let ok = {
                     let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1472,23 +1516,30 @@ impl Read {
                 };
                 if !ok {
                     self.frame_buf = frame_buf;
-                    return (None, None);
+                    return (None, None, None);
                 }
                 let Some(shot) = RgbImage::from_raw(norm_w, norm_h, frame_buf) else {
-                    return (None, None);
+                    return (None, None, None);
                 };
-                let (place, scrimmage) = if raw_title == Some(scrimmage::TITLE) {
+                let (place, scrimmage, commission) = if raw_title == Some(scrimmage::TITLE) {
                     (
                         Some(Place::Screen(scrimmage::TITLE)),
                         recognizer.read_scrimmage_after_title(&shot),
+                        None,
+                    )
+                } else if raw_title == Some(commission::TITLE) {
+                    (
+                        Some(Place::Screen(commission::TITLE)),
+                        None,
+                        recognizer.read_commission_after_title(&shot),
                     )
                 } else {
-                    (place_of(recognizer, &shot), None)
+                    (place_of(recognizer, &shot), None, None)
                 };
                 self.frame_buf = shot.into_raw();
-                (place, scrimmage)
+                (place, scrimmage, commission)
             }
-            Some(name) => (Some(Place::Screen(name)), None),
+            Some(name) => (Some(Place::Screen(name)), None, None),
             None => {
                 // Read ONLY the small schedule dialog ROOM_AREA ROI (~100 KB) instead of full frame.
                 let norm_u = screen::unit(norm_w, norm_h);
@@ -1499,7 +1550,7 @@ impl Read {
                 let ry1 = (origin + schedule::ROOM_AREA.y.1 * norm_u) as u32;
                 let (rw, rh) = (rx1.saturating_sub(rx0), ry1.saturating_sub(ry0));
                 if rw == 0 || rh == 0 || rx1 > norm_w || ry1 > norm_h {
-                    return (None, None);
+                    return (None, None, None);
                 }
                 let sx = (rx0 as f32 * width as f32 / norm_w as f32).floor() as u32;
                 let sy = (ry0 as f32 * height as f32 / norm_h as f32).floor() as u32;
@@ -1523,13 +1574,13 @@ impl Read {
                             .read_first_room_in_crop(&crop, (norm_w, norm_h))
                             .map(|l| Place::Schedule(l.school));
                         self.room_buf = crop.into_raw();
-                        (loc, None)
+                        (loc, None, None)
                     } else {
-                        (None, None)
+                        (None, None, None)
                     }
                 } else {
                     self.room_buf = room_buf;
-                    (None, None)
+                    (None, None, None)
                 }
             }
         }
@@ -1581,6 +1632,15 @@ impl Read {
         }
     }
 
+    /// Emits `Update::Commission` only when the observed special commission screen changes,
+    /// so non-commission frames never clobber other screens' overlay marks.
+    fn observe_commission(&mut self, board: &Board, seen: Option<CommissionSeen>) {
+        if self.commission != seen {
+            self.commission.clone_from(&seen);
+            board.changed(Update::Commission(seen));
+        }
+    }
+
     /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
     /// GPU readback or recognition work.
     #[cfg(windows)]
@@ -1590,10 +1650,10 @@ impl Read {
         board: &Board,
         frames: &AtomicU32,
     ) -> (bool, Option<Place>) {
-        let Some((read, place, scrimmage)) = self.last_reading.clone() else {
+        let Some(last) = self.last_reading.clone() else {
             return (false, None);
         };
-        self.apply_reading(recognizer, board, frames, read, place, scrimmage)
+        self.apply_reading(recognizer, board, frames, last)
     }
 
     fn apply_reading(
@@ -1601,11 +1661,15 @@ impl Read {
         recognizer: &Recognizer,
         board: &Board,
         frames: &AtomicU32,
-        read: Option<Shown>,
-        place: Option<Place>,
-        scrimmage: Option<ScrimmageSeen>,
+        reading: LastReading,
     ) -> (bool, Option<Place>) {
-        self.last_reading = Some((read.clone(), place, scrimmage.clone()));
+        self.last_reading = Some(reading.clone());
+        let LastReading {
+            shown: read,
+            place,
+            scrimmage,
+            commission,
+        } = reading;
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
         if let Some(next_place) = self.place.observe(place) {
@@ -1615,6 +1679,7 @@ impl Read {
             board.changed(Update::Place(next_place));
         }
         self.observe_scrimmage(board, scrimmage);
+        self.observe_commission(board, commission);
         let (screen, diagnostics) = diagnostics_of(read.as_ref());
         board.live.record_reading(screen, place, diagnostics);
         board.update(|seen| {

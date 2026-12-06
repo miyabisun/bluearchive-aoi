@@ -15,6 +15,7 @@ use crate::{
     List, Recognizer, Row,
     android::Link,
     broadcast::Cast,
+    commission::CommissionSeen,
     cursor::{Highlight, Palette},
     export,
     ground::{Behind, Ground},
@@ -283,7 +284,7 @@ impl Snapshot {
             Update::Phone(link) => return self.phone = link,
             Update::Cast(cast) => return self.cast = cast,
             Update::Place(place) => return self.place = place,
-            Update::ShopView(_) | Update::Scrimmage(_) => return,
+            Update::ShopView(_) | Update::Scrimmage(_) | Update::Commission(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -365,6 +366,7 @@ pub struct Live {
     pub place: Option<Place>,
     pub shop_view: Option<ShopView>,
     pub scrimmage: Option<ScrimmageSeen>,
+    pub commission: Option<CommissionSeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -376,6 +378,7 @@ impl Live {
             place: snapshot.place,
             shop_view: None,
             scrimmage: None,
+            commission: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
@@ -487,6 +490,7 @@ impl Core {
                 ) {
                     live.shop_view = None;
                     live.scrimmage = None;
+                    live.commission = None;
                 }
                 drop(live);
                 self.refresh_overlay();
@@ -506,6 +510,9 @@ impl Core {
                 if place != Some(Place::Screen(crate::scrimmage::TITLE)) {
                     live.scrimmage = None;
                 }
+                if place != Some(Place::Screen(crate::commission::TITLE)) {
+                    live.commission = None;
+                }
                 drop(live);
                 self.refresh_overlay();
                 let _ = self.changed.unbounded_send(());
@@ -521,6 +528,13 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.scrimmage = seen;
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::Commission(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.commission = seen;
                 drop(live);
                 self.refresh_overlay();
             }
@@ -569,9 +583,11 @@ impl Core {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             let shop_view = live.shop_view.clone();
             let scrimmage = live.scrimmage.clone();
+            let commission = live.commission.clone();
             *live = Live::from_snapshot(snapshot);
             live.shop_view = shop_view;
             live.scrimmage = scrimmage;
+            live.commission = commission;
         }
         drop(guard);
         self.live_state.set_counts(counts);
@@ -702,6 +718,8 @@ impl Core {
             if paused {
                 live.status = Status::Paused;
                 live.shop_view = None;
+                live.scrimmage = None;
+                live.commission = None;
             } else if matches!(live.status, Status::Paused) {
                 live.status = if self.live_state.snapshot().window.found {
                     Status::OtherScreen
@@ -808,6 +826,7 @@ impl Core {
             live.place,
             live.shop_view.as_ref(),
             live.scrimmage.as_ref(),
+            live.commission.as_ref(),
         )
     }
 
@@ -828,6 +847,17 @@ impl Core {
             return;
         }
         live.scrimmage = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed 特別依頼 (Special Commission) screen and refreshes the overlay.
+    pub fn set_commission_seen(&self, seen: Option<CommissionSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.commission == seen {
+            return;
+        }
+        live.commission = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -1340,6 +1370,141 @@ mod tests {
             Vec::new(),
             "leaving scrimmage must clear overlay marks"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_commission_overlay_updates_without_gpui_repaint_and_clears_on_leave() {
+        use crate::{
+            commission::{CommissionScreen, REQUEST_CARDS, REQUEST_ILLUSTRATIONS},
+            guide::{CREDIT_ICON, Mark, Role, Shape, TOP_REPORT_ICON},
+        };
+
+        let kept = Kept {
+            credits: Some(50_000_000),
+            ..Kept::default()
+        };
+        let (core, dir, mut rx) = shop_overlay_test_core("commission", &kept);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // 1) Request Select emits 2 icon+n人分 plates without firing GPUI repaint (`changed`).
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Commission(Some(CommissionSeen {
+                screen: CommissionScreen::RequestSelect {
+                    cards: REQUEST_CARDS,
+                    illustrations: REQUEST_ILLUSTRATIONS,
+                },
+            }))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Update::Commission must NOT trigger GPUI window repaint"
+        );
+        let initial_marks = core.overlay_marks();
+        let expected_req = if cfg!(windows) { 2 } else { 0 };
+        assert_eq!(initial_marks.len(), expected_req);
+        if cfg!(windows) {
+            assert!(
+                matches!(&initial_marks[0], Mark::Plate { icon: Some(ic), .. } if ic == TOP_REPORT_ICON)
+                    && matches!(&initial_marks[1], Mark::Plate { icon: Some(ic), .. } if ic == CREDIT_ICON),
+                "RequestSelect plates carry report and credit icons"
+            );
+        }
+
+        // 2) Snapshot update (e.g., credits/reports change) refreshes RequestSelect marks.
+        core.update(|snapshot, core| {
+            let mut tally = Tally::default();
+            // Add 最上級レポート (id 13) so report n人分 updates.
+            tally.take(13, crate::quantity::Count::Exact(2_000));
+            snapshot.items = core.recognizer.rows(List::Items, &tally);
+            snapshot.rework(&core.recognizer);
+        });
+        while rx.try_recv().is_ok() {}
+        if cfg!(windows) {
+            assert_ne!(
+                core.overlay_marks(),
+                initial_marks,
+                "Snapshot update refreshes commission n人分 plates"
+            );
+        }
+
+        // 3) Stage Select with Stage 14 visible emits 1 slanted urgent frame without GPUI repaint.
+        let btn_14 = (1612.0, 884.0, 1772.0, 1001.0);
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Commission(Some(CommissionSeen {
+                screen: CommissionScreen::StageSelect {
+                    stage_14_enter: Some(btn_14),
+                },
+            }))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "StageSelect scroll/frame updates must NOT trigger GPUI window repaint"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                core.overlay_marks(),
+                vec![
+                    Mark::frame(btn_14, Shape::Slanted, Role::Urgent)
+                        .with_anchor(crate::screen::Anchor::Middle)
+                ]
+            );
+        }
+
+        // 4) Stage 14 scrolled out clears frame cleanly.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Commission(Some(CommissionSeen {
+                screen: CommissionScreen::StageSelect {
+                    stage_14_enter: None,
+                },
+            }))),
+        );
+        assert_eq!(core.overlay_marks(), Vec::new());
+        assert!(
+            rx.try_recv().is_err(),
+            "scrolling Stage 14 off-screen must NOT trigger GPUI window repaint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_commission_overlay_clears_on_gating_and_leave() {
+        use crate::commission::CommissionScreen;
+
+        let (core, dir, _rx) = shop_overlay_test_core("commission-gating", &Kept::default());
+        let btn_14 = (1612.0, 884.0, 1772.0, 1001.0);
+        let stage_14 = CommissionSeen {
+            screen: CommissionScreen::StageSelect {
+                stage_14_enter: Some(btn_14),
+            },
+        };
+
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Commission(Some(stage_14.clone()))),
+        );
+        core.set_overlay(false);
+        assert_eq!(core.overlay_marks(), Vec::new(), "overlay OFF clears marks");
+        core.set_overlay(true);
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1, "overlay ON restores mark");
+        }
+        core.set_paused(true);
+        assert_eq!(core.overlay_marks(), Vec::new(), "pause clears marks");
+        assert_eq!(core.live().commission, None, "pause clears live commission");
+        core.set_paused(false);
+
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Commission(Some(stage_14))),
+        );
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+        assert_eq!(core.live().commission, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
