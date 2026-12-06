@@ -289,8 +289,14 @@ struct ResidentPair {
     height: u32,
     textures: [ID3D11Texture2D; 2],
     srvs: [ID3D11ShaderResourceView; 2],
-    cur: usize,
-    has_prev: bool,
+    /// Index of the last texture inspected by the reader (baseline for `diff_cs` and ROI reads).
+    inspected: usize,
+    /// Whether `textures[inspected]` holds a valid previously inspected frame.
+    has_inspected: bool,
+    /// Index of a newly copied incoming texture waiting for `consume_and_diff`.
+    incoming: Option<usize>,
+    /// Index of the most recently captured texture (for on-demand `readback_full`).
+    latest: Option<usize>,
 }
 
 /// GPU-resident D3D11 capture pipeline bound to `windows-capture`'s D3D11 device.
@@ -388,6 +394,38 @@ fn create_resident_tex(
     Ok((tex, srv))
 }
 
+/// Unpacks little-endian `0x00BBGGRR` pixels from GPU readback into tightly packed RGB bytes
+/// in `out_rgb`, reusing its allocation without per-byte `Vec::push` bounds checks or redundant
+/// zero-filling.
+pub(crate) fn unpack_packed_rgb(packed: &[u32], out_rgb: &mut Vec<u8>) {
+    let byte_len = packed.len() * 3;
+    if out_rgb.len() != byte_len {
+        out_rgb.resize(byte_len, 0);
+    }
+    let (in_chunks, in_rem) = packed.as_chunks::<4>();
+    let (out_chunks, out_rem) = out_rgb.as_chunks_mut::<12>();
+    for (src, dst) in in_chunks.iter().zip(out_chunks.iter_mut()) {
+        let [p0, p1, p2, p3] = *src;
+        dst[0] = p0 as u8;
+        dst[1] = (p0 >> 8) as u8;
+        dst[2] = (p0 >> 16) as u8;
+        dst[3] = p1 as u8;
+        dst[4] = (p1 >> 8) as u8;
+        dst[5] = (p1 >> 16) as u8;
+        dst[6] = p2 as u8;
+        dst[7] = (p2 >> 8) as u8;
+        dst[8] = (p2 >> 16) as u8;
+        dst[9] = p3 as u8;
+        dst[10] = (p3 >> 8) as u8;
+        dst[11] = (p3 >> 16) as u8;
+    }
+    for (&p, dst) in in_rem.iter().zip(out_rem.as_chunks_mut::<3>().0) {
+        dst[0] = p as u8;
+        dst[1] = (p >> 8) as u8;
+        dst[2] = (p >> 16) as u8;
+    }
+}
+
 impl CapturePipeline {
     /// Creates the GPU capture pipeline on the D3D11 device owning `raw_texture`.
     pub fn from_texture(raw_texture: &ID3D11Texture2D) -> Result<Self, String> {
@@ -471,23 +509,32 @@ impl CapturePipeline {
         self.device == *other
     }
 
-    /// Current resident client dimensions `(width, height)`, if a frame has been ingested.
+    /// Latest captured client dimensions `(width, height)`, if any frame has been copied in.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         self.pair
             .as_ref()
-            .filter(|p| p.has_prev)
+            .filter(|p| p.latest.is_some())
             .map(|p| (p.width, p.height))
     }
 
-    /// Copies the client rect `(left, top, w, h)` of `frame_tex` on GPU and runs the 4-byte
-    /// diff compute shader against the previously retained GPU frame.
-    pub fn ingest(
+    /// Dimensions `(width, height)` of the last reader-inspected texture, if any.
+    pub fn inspected_dimensions(&self) -> Option<(u32, u32)> {
+        self.pair
+            .as_ref()
+            .filter(|p| p.has_inspected)
+            .map(|p| (p.width, p.height))
+    }
+
+    /// Asynchronously copies the client rect `(left, top, w, h)` of `frame_tex` into the
+    /// incoming GPU texture slot without dispatching compute shaders or calling `Map(READ)`.
+    /// Intended for WGC's `on_frame_arrived` callback.
+    pub fn copy_incoming(
         &mut self,
         frame_tex: &ID3D11Texture2D,
         (left, top, w, h): (u32, u32, u32, u32),
-    ) -> Result<Ingest, String> {
+    ) -> Result<Option<(u32, u32)>, String> {
         if w == 0 || h == 0 {
-            return Ok(Ingest::Unchanged);
+            return Ok(None);
         }
         let needs_alloc = self
             .pair
@@ -501,15 +548,21 @@ impl CapturePipeline {
                 height: h,
                 textures: [t0, t1],
                 srvs: [s0, s1],
-                cur: 0,
-                has_prev: false,
+                inspected: 0,
+                has_inspected: false,
+                incoming: None,
+                latest: None,
             });
         }
         let pair = self
             .pair
             .as_mut()
             .ok_or_else(|| "resident pair missing".to_owned())?;
-        let next = if pair.has_prev { 1 - pair.cur } else { 0 };
+        let next = if pair.has_inspected {
+            1 - pair.inspected
+        } else {
+            0
+        };
         let src_box = D3D11_BOX {
             left,
             top,
@@ -519,6 +572,8 @@ impl CapturePipeline {
             back: 1,
         };
         // SAFETY: `src_box` lies within `frame_tex` and matches `textures[next]` dimensions `(w, h)`.
+        // `Flush` submits the copy asynchronously so the GPU starts copying immediately without
+        // blocking the WGC callback.
         unsafe {
             self.ctx.CopySubresourceRegion(
                 &pair.textures[next],
@@ -530,21 +585,39 @@ impl CapturePipeline {
                 0,
                 Some(&raw const src_box),
             );
+            self.ctx.Flush();
         }
-        if !pair.has_prev {
-            pair.cur = 0;
-            pair.has_prev = true;
-            return Ok(Ingest::Changed {
+        pair.incoming = Some(next);
+        pair.latest = Some(next);
+        Ok(Some((w, h)))
+    }
+
+    /// Consumes a newly copied incoming GPU texture on the reader thread and runs the 4-byte
+    /// compute diff shader against the previously inspected texture.
+    /// Returns `Ok(None)` when no unconsumed incoming frame is queued.
+    pub fn consume_and_diff(&mut self) -> Result<Option<Ingest>, String> {
+        let Some(pair) = self.pair.as_mut() else {
+            return Ok(None);
+        };
+        let Some(next) = pair.incoming.take() else {
+            return Ok(None);
+        };
+        let (w, h) = (pair.width, pair.height);
+        if !pair.has_inspected {
+            pair.inspected = next;
+            pair.has_inspected = true;
+            pair.latest = Some(next);
+            return Ok(Some(Ingest::Changed {
                 width: w,
                 height: h,
-            });
+            }));
         }
 
-        // Dispatch GPU diff shader comparing `textures[next]` vs `textures[cur]` -> 4-byte flag.
+        // Dispatch GPU diff shader comparing `textures[inspected]` vs `textures[next]` -> 4-byte flag.
         let params: [u32; 4] = [w, h, 0, 0];
         upload_cb(&self.ctx, &self.cb_16, &params)?;
         let srvs = [
-            Some(pair.srvs[pair.cur].clone()),
+            Some(pair.srvs[pair.inspected].clone()),
             Some(pair.srvs[next].clone()),
         ];
         let uavs = [Some(self.flag_uav.clone())];
@@ -580,14 +653,29 @@ impl CapturePipeline {
             val != 0
         };
         if changed {
-            pair.cur = next;
-            Ok(Ingest::Changed {
+            pair.inspected = next;
+            pair.latest = Some(next);
+            Ok(Some(Ingest::Changed {
                 width: w,
                 height: h,
-            })
+            }))
         } else {
-            Ok(Ingest::Unchanged)
+            pair.latest = Some(pair.inspected);
+            Ok(Some(Ingest::Unchanged))
         }
+    }
+
+    /// Copies the client rect `(left, top, w, h)` of `frame_tex` on GPU and runs the 4-byte
+    /// diff compute shader against the previously inspected GPU frame.
+    pub fn ingest(
+        &mut self,
+        frame_tex: &ID3D11Texture2D,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<Ingest, String> {
+        if self.copy_incoming(frame_tex, rect)?.is_none() {
+            return Ok(Ingest::Unchanged);
+        }
+        Ok(self.consume_and_diff()?.unwrap_or(Ingest::Unchanged))
     }
 
     /// Probes the left shop-menu region directly on GPU (4-byte readback) to reject non-shop
@@ -596,7 +684,7 @@ impl CapturePipeline {
         let pair = self
             .pair
             .as_ref()
-            .filter(|p| p.has_prev)
+            .filter(|p| p.has_inspected)
             .ok_or_else(|| "no resident frame".to_owned())?;
         let u = crate::screen::unit(pair.width, pair.height);
         let x_end = ((0.275 * u) as u32).min(pair.width);
@@ -610,7 +698,7 @@ impl CapturePipeline {
         let rows = (y_end - y_start).div_ceil(stride_y);
         let params: [u32; 4] = [x_end, y_start, y_end, stride_y];
         upload_cb(&self.ctx, &self.cb_16, &params)?;
-        let srvs = [Some(pair.srvs[pair.cur].clone())];
+        let srvs = [Some(pair.srvs[pair.inspected].clone())];
         let uavs = [Some(self.flag_uav.clone())];
         let cbs = [Some(self.cb_16.clone())];
         let clear_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
@@ -646,8 +734,8 @@ impl CapturePipeline {
         Ok(found)
     }
 
-    /// Crops `(src_x, src_y, src_w, src_h)` from the GPU-resident frame, resizes it on GPU to
-    /// `(dst_w, dst_h)` with `mode`, and unpacks RGB bytes into reusable `out_rgb`.
+    /// Crops `(src_x, src_y, src_w, src_h)` from the reader-inspected GPU frame, resizes it on
+    /// GPU to `(dst_w, dst_h)` with `mode`, and unpacks RGB bytes into reusable `out_rgb`.
     pub fn read_roi_into(
         &mut self,
         (src_x, src_y, src_w, src_h): (u32, u32, u32, u32),
@@ -658,22 +746,20 @@ impl CapturePipeline {
         let pair = self
             .pair
             .as_ref()
-            .filter(|p| p.has_prev)
+            .filter(|p| p.has_inspected)
             .ok_or_else(|| "no resident frame".to_owned())?;
         let count = (dst_w as usize) * (dst_h as usize);
         self.roi_out.ensure(&self.device, count)?;
         let params: [u32; 8] = [src_x, src_y, src_w, src_h, dst_w, dst_h, mode as u32, 0];
         upload_cb(&self.ctx, &self.cb_32, &params)?;
-        let srvs = [Some(pair.srvs[pair.cur].clone())];
+        let srvs = [Some(pair.srvs[pair.inspected].clone())];
         let uavs = [Some(self.roi_out.uav.clone())];
         let cbs = [Some(self.cb_32.clone())];
         let clear_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
         let clear_uavs: [Option<ID3D11UnorderedAccessView>; 1] = [None];
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        out_rgb.clear();
-        out_rgb.reserve(count * 3);
         // SAFETY: `roi_out` has capacity >= `count` u32 elements; we dispatch, copy to staging,
-        // read `count` packed RGB values, and unmap before returning.
+        // unpack `count` packed RGB values, and unmap before returning.
         unsafe {
             self.ctx.CSSetShader(&self.roi_cs, None);
             self.ctx.CSSetConstantBuffers(0, Some(&cbs));
@@ -696,11 +782,7 @@ impl CapturePipeline {
                 )
                 .map_err(|e| format!("Map roi staging: {e}"))?;
             let packed = std::slice::from_raw_parts(mapped.pData.cast::<u32>(), count);
-            for &p in packed {
-                out_rgb.push((p & 0xFF) as u8);
-                out_rgb.push(((p >> 8) & 0xFF) as u8);
-                out_rgb.push(((p >> 16) & 0xFF) as u8);
-            }
+            unpack_packed_rgb(packed, out_rgb);
             self.ctx.Unmap(&self.roi_out.staging, 0);
         }
         Ok(())
@@ -710,7 +792,10 @@ impl CapturePipeline {
     /// (for MCP screenshot capture). Allocates a transient staging texture and drops it
     /// immediately so idle processes do not retain a 12+ MB staging buffer.
     pub fn readback_full(&mut self) -> Result<Option<RgbImage>, String> {
-        let Some(pair) = self.pair.as_ref().filter(|p| p.has_prev) else {
+        let Some(pair) = self.pair.as_ref() else {
+            return Ok(None);
+        };
+        let Some(slot) = pair.latest else {
             return Ok(None);
         };
         let (w, h) = (pair.width, pair.height);
@@ -739,9 +824,9 @@ impl CapturePipeline {
         let staging = tex.ok_or_else(|| "CreateTexture2D full staging None".to_owned())?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        // SAFETY: `staging` matches `pair.textures[pair.cur]` dimensions `(w, h)` and format RGBA8.
+        // SAFETY: `staging` matches `pair.textures[slot]` dimensions `(w, h)` and format RGBA8.
         unsafe {
-            self.ctx.CopyResource(&staging, &pair.textures[pair.cur]);
+            self.ctx.CopyResource(&staging, &pair.textures[slot]);
             self.ctx
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
                 .map_err(|e| format!("Map full staging: {e}"))?;
@@ -1015,5 +1100,118 @@ mod tests {
             !pipe_a.same_device(&pipe_b.device),
             "pipeline rejects a distinct D3D11 device"
         );
+    }
+
+    #[test]
+    fn unpack_packed_rgb_handles_aligned_and_remainder_pixels_and_reuses_buffer() {
+        let mut out = Vec::new();
+        for count in [0usize, 1, 2, 3, 4, 5, 7, 16, 19] {
+            let packed: Vec<u32> = (0..count)
+                .map(|i| {
+                    let r = ((i * 3) % 256) as u32;
+                    let g = ((i * 5 + 17) % 256) as u32;
+                    let b = ((i * 7 + 91) % 256) as u32;
+                    r | (g << 8) | (b << 16) | (0xAA << 24)
+                })
+                .collect();
+            let expected: Vec<u8> = packed
+                .iter()
+                .flat_map(|&p| {
+                    [
+                        (p & 0xFF) as u8,
+                        ((p >> 8) & 0xFF) as u8,
+                        ((p >> 16) & 0xFF) as u8,
+                    ]
+                })
+                .collect();
+            unpack_packed_rgb(&packed, &mut out);
+            assert_eq!(out, expected, "exact RGB unpack for {count} pixels");
+        }
+        // Re-running with the same length reuses the buffer allocation in place.
+        let cap_before = out.capacity();
+        let ptr_before = out.as_ptr();
+        let same_len = vec![0x0011_2233u32; 19];
+        unpack_packed_rgb(&same_len, &mut out);
+        assert_eq!(out.capacity(), cap_before);
+        assert_eq!(out.as_ptr(), ptr_before);
+        assert_eq!(&out[..3], &[0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn async_copy_incoming_and_consumer_diff_double_buffer_handoff() {
+        let mut pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let base = RgbImage::from_fn(320, 180, |x, y| {
+            [(x % 251) as u8, (y % 179) as u8, ((x + y) % 239) as u8].into()
+        });
+        let mut lsb_changed = base.clone();
+        lsb_changed.get_pixel_mut(123, 77).0[2] ^= 1;
+        let mut newer = base.clone();
+        newer.get_pixel_mut(45, 99).0[0] = newer.get_pixel(45, 99).0[0].wrapping_add(5);
+
+        let tex_base = pipe.upload_rgb(&base).expect("upload base");
+        let tex_lsb = pipe.upload_rgb(&lsb_changed).expect("upload lsb");
+        let tex_newer = pipe.upload_rgb(&newer).expect("upload newer");
+
+        // Producer copies incoming without diffing; readback_full already reflects latest copy.
+        assert_eq!(
+            pipe.copy_incoming(&tex_base, (0, 0, 320, 180))
+                .expect("copy base"),
+            Some((320, 180))
+        );
+        assert_eq!(pipe.dimensions(), Some((320, 180)));
+        assert_eq!(pipe.inspected_dimensions(), None);
+        assert_eq!(
+            pipe.readback_full().expect("readback before consume"),
+            Some(base.clone()),
+            "readback_full returns freshly copied incoming texture even before reader consumes"
+        );
+
+        // Consumer consumes first incoming texture as Changed; second consume with no incoming is None.
+        assert_eq!(
+            pipe.consume_and_diff().expect("consume 1"),
+            Some(Ingest::Changed {
+                width: 320,
+                height: 180,
+            })
+        );
+        assert_eq!(pipe.inspected_dimensions(), Some((320, 180)));
+        assert_eq!(pipe.consume_and_diff().expect("consume empty"), None);
+
+        // Identical frame copied into incoming -> consumer detects Unchanged.
+        pipe.copy_incoming(&tex_base, (0, 0, 320, 180))
+            .expect("copy identical");
+        assert_eq!(
+            pipe.consume_and_diff().expect("consume identical"),
+            Some(Ingest::Unchanged)
+        );
+
+        // 1-LSB change copied into incoming -> readback_full sees it immediately, then
+        // overwriting incoming before consume replaces only the incoming slot (inspected stays base).
+        pipe.copy_incoming(&tex_lsb, (0, 0, 320, 180))
+            .expect("copy lsb");
+        assert_eq!(
+            pipe.readback_full().expect("readback lsb"),
+            Some(lsb_changed),
+            "readback_full sees unconsumed incoming frame"
+        );
+        pipe.copy_incoming(&tex_newer, (0, 0, 320, 180))
+            .expect("overwrite incoming with newer");
+        assert_eq!(
+            pipe.readback_full().expect("readback newer"),
+            Some(newer.clone()),
+            "overwriting incoming updates latest readback"
+        );
+        assert_eq!(
+            pipe.consume_and_diff().expect("consume newer"),
+            Some(Ingest::Changed {
+                width: 320,
+                height: 180,
+            }),
+            "consumer compares latest incoming against untouched inspected baseline"
+        );
+        let mut roi = Vec::new();
+        pipe.read_roi_into((0, 0, 320, 180), (320, 180), FilterMode::Copy, &mut roi)
+            .expect("roi reads new inspected texture");
+        assert_eq!(roi, newer.into_raw());
     }
 }

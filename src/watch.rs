@@ -220,33 +220,140 @@ impl Board {
     }
 }
 
-/// Capture cadence while reading target screens: ~60 fps (16 ms).
-pub(crate) const READING: Duration = Duration::from_millis(16);
+/// Capture cadence guard while active on target/overlay screens: 12 ms so 60 Hz `VSync`
+/// frames (16.67 ms ± OS jitter) never beat-drop to 30 fps, while 120+ Hz displays cap near 60 fps.
+pub(crate) const READING: Duration = Duration::from_millis(12);
 /// Capture cadence while resting on non-target screens or paused: 20 fps (50 ms).
-/// Unchanged frames on Windows skip on the GPU in < 0.2 ms without waking the reader.
+/// Unchanged frames on Windows skip on the GPU in < 0.2 ms on the reader thread.
 pub(crate) const RESTING: Duration = Duration::from_millis(50);
+/// Consecutive non-active frames required before throttling capture from 60 fps to `RESTING`.
+const REST_AFTER_FRAMES: u32 = 30;
 
-/// When the next frame is due: frames come faster than they are worth reading.
-#[derive(Debug, Default)]
-struct Pace {
-    /// When the last frame was taken.
-    last: Option<Instant>,
-    /// Whether the last frame read showed nothing read (or the reading is paused).
+/// Whether `place` is a screen Aoi follows (work tab / Windows overlay), which stays at
+/// 60 fps active cadence instead of throttling to `RESTING`.
+fn is_active_place(place: Option<Place>) -> bool {
+    match place {
+        Some(Place::Shop(_) | Place::Screen(_) | Place::Schedule(_)) => true,
+        None => false,
+    }
+}
+
+/// Hysteresis controller for switching capture cadence between active (60 fps) and `RESTING`
+/// (20 fps): transient misses on target or overlay screens keep 60 fps, while sustained
+/// non-active screens throttle down, and any active frame wakes immediately.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RestHysteresis {
+    inactive_streak: u32,
     resting: bool,
 }
 
+impl RestHysteresis {
+    /// Updates hysteresis with whether the current frame is active (reading or overlay-target)
+    /// and returns whether capture should now be resting.
+    fn observe(&mut self, active: bool) -> bool {
+        if active {
+            self.inactive_streak = 0;
+            self.resting = false;
+        } else {
+            self.inactive_streak = self.inactive_streak.saturating_add(1);
+            if self.inactive_streak >= REST_AFTER_FRAMES {
+                self.resting = true;
+            }
+        }
+        self.resting
+    }
+
+    /// Forces resting immediately (for example, while paused).
+    fn force_rest(&mut self) {
+        self.inactive_streak = REST_AFTER_FRAMES;
+        self.resting = true;
+    }
+
+    /// Wakes immediately back to active 60 fps cadence (for example, on resume).
+    fn wake(&mut self) {
+        self.inactive_streak = 0;
+        self.resting = false;
+    }
+}
+
+/// When the next frame is due: separates non-destructive readiness checks from committing
+/// `last` so a skipped or contended capture never burns a pace window.
+#[derive(Debug, Default)]
+struct Pace {
+    /// When the last accepted frame was taken.
+    last: Option<Instant>,
+    /// Hysteresis controlling active (60 fps) vs resting (20 fps) cadence.
+    rest: RestHysteresis,
+}
+
 impl Pace {
-    /// Whether a frame come at `now` is taken: one far enough after the last taken.
+    /// Whether a frame arriving at `now` is due without mutating `last`.
+    fn is_due(&self, now: Instant) -> bool {
+        let apart = if self.rest.resting { RESTING } else { READING };
+        self.last
+            .is_none_or(|last| now.duration_since(last) >= apart)
+    }
+
+    /// Commits `now` as the timestamp of the last accepted frame.
+    fn commit(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// Checks whether a frame at `now` is due and commits immediately when accepted.
     fn due(&mut self, now: Instant) -> bool {
-        let apart = if self.resting { RESTING } else { READING };
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < apart)
-        {
+        if !self.is_due(now) {
             return false;
         }
-        self.last = Some(now);
+        self.commit(now);
         true
+    }
+
+    fn note_activity(&mut self, active: bool) -> bool {
+        self.rest.observe(active)
+    }
+
+    fn force_rest(&mut self) {
+        self.rest.force_rest();
+    }
+
+    fn wake(&mut self) {
+        self.last = None;
+        self.rest.wake();
+    }
+}
+
+/// Strategy for reading back a changed GPU frame on the reader thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuReadStrategy {
+    /// Previous frame was a target screen: skip top-bar/shop pre-probes and read the
+    /// normalized full frame directly in a single GPU sync and lock.
+    DirectFull,
+    /// Previous frame was not a target screen (or after resync): probe the small top-bar
+    /// strip and 4-byte shop menu flag before committing to a full-frame readback.
+    ProbeTopStrip,
+}
+
+/// Tracks whether the reader can take the single-sync consecutive-target fast path.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TargetFastPath {
+    prev_was_target: bool,
+}
+
+impl TargetFastPath {
+    fn strategy(self) -> GpuReadStrategy {
+        if self.prev_was_target {
+            GpuReadStrategy::DirectFull
+        } else {
+            GpuReadStrategy::ProbeTopStrip
+        }
+    }
+
+    fn record(&mut self, was_target: bool) {
+        self.prev_was_target = was_target;
+    }
+
+    fn reset(&mut self) {
+        self.prev_was_target = false;
     }
 }
 
@@ -254,12 +361,9 @@ impl Pace {
 enum WorkItem {
     /// A CPU-resident frame (Android ADB, RTMP stream, or Windows CPU fallback).
     Cpu(Arc<RgbImage>),
-    /// A changed Windows GPU-resident frame (reader pulls only the needed ROIs).
+    /// A newly copied Windows GPU incoming texture awaiting reader-side diff and readback.
     #[cfg(windows)]
-    GpuChanged { width: u32, height: u32 },
-    /// An unchanged Windows GPU frame within the `CONFIRM` streak (replays cached reading).
-    #[cfg(windows)]
-    GpuStillRepeat,
+    GpuIncoming,
 }
 
 /// Decision made when submitting an ingested GPU frame to the reader slot.
@@ -316,12 +420,12 @@ impl GpuSync {
     }
 }
 
-/// Reader queue slot paired with GPU repeat/resync state under one mutex so capture, pause,
-/// and reader transitions cannot race on `still_streak` or `need_resync`.
+/// Reader queue slot paired with a resync flag under one mutex so capture, pause, source
+/// switches, and reader wakeups cannot race on resync handoff.
 #[derive(Default)]
 struct Slot {
     item: Option<WorkItem>,
-    sync: GpuSync,
+    resync: bool,
 }
 
 /// The newest frame, replaced by every new one until the reader takes it.
@@ -358,33 +462,27 @@ impl Latest {
         if paused {
             self.paused.store(true, Ordering::Release);
             slot.item = None;
-            slot.sync.mark_resync();
+            slot.resync = true;
             *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
         } else {
             if self.paused.load(Ordering::Acquire) {
-                slot.sync.mark_resync();
+                slot.resync = true;
             }
             self.paused.store(false, Ordering::Release);
         }
         drop(slot);
+        let mut pace = self.pace.lock().unwrap_or_else(PoisonError::into_inner);
         if paused {
-            self.rest(true);
+            pace.force_rest();
         } else {
-            let mut pace = self.pace.lock().unwrap_or_else(PoisonError::into_inner);
-            pace.last = None;
-            pace.resting = false;
+            pace.wake();
         }
     }
 
-    /// Forces the next valid GPU frame to reload from GPU even if unchanged, and drops any
-    /// queued `GpuStillRepeat` that could otherwise replay a stale reading.
+    /// Forces the next valid GPU frame to reload from GPU even if unchanged.
     fn mark_resync(&self) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.sync.mark_resync();
-        #[cfg(windows)]
-        if matches!(slot.item, Some(WorkItem::GpuStillRepeat)) {
-            slot.item = None;
-        }
+        slot.resync = true;
     }
 
     /// Whether a frame come now is taken (see `Pace`): asked before the work of making it.
@@ -395,21 +493,43 @@ impl Latest {
             .due(Instant::now())
     }
 
-    /// Whether a frame of the game's window come now is taken: none while paused or while a
-    /// phone's screen comes in.
-    fn window_due(&self) -> bool {
+    /// Non-destructive check for whether a window frame arriving at `now` is due:
+    /// false while paused or while a phone/cast screen comes in, without burning `pace.last`.
+    #[cfg(windows)]
+    fn window_is_due(&self, now: Instant) -> bool {
         !self.is_paused()
             && !self.phone.load(Ordering::Relaxed)
             && !self.cast.load(Ordering::Relaxed)
-            && self.due()
+            && self
+                .pace
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_due(now)
     }
 
-    /// Frames are taken slower from now (`resting`), or as fast as they are read.
-    fn rest(&self, resting: bool) {
+    /// Commits `now` as the timestamp of the last accepted window frame.
+    #[cfg(windows)]
+    fn commit_window_frame(&self, now: Instant) {
         self.pace
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .resting = resting;
+            .commit(now);
+    }
+
+    /// Updates resting hysteresis with whether the frame just processed was active.
+    fn note_activity(&self, active: bool) {
+        self.pace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_activity(active);
+    }
+
+    /// Forces `RESTING` cadence immediately (used while paused).
+    fn force_rest(&self) {
+        self.pace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .force_rest();
     }
 
     /// Puts a CPU frame of the game's window, unless paused or a phone's screen comes in.
@@ -422,20 +542,15 @@ impl Latest {
         }
     }
 
-    /// Submits an ingested GPU frame to the reader slot, advancing `still_streak` only when
-    /// a repeat is actually queued and forcing a full reload after pause/resync.
+    /// Notifies the reader thread that a new GPU incoming texture has been copied.
     #[cfg(windows)]
-    fn submit_gpu(&self, ingest: gpu::Ingest, dims: Option<(u32, u32)>) -> bool {
+    fn notify_gpu_incoming(&self) -> bool {
         if self.is_paused()
             || self.phone.load(Ordering::Relaxed)
             || self.cast.load(Ordering::Relaxed)
         {
             return false;
         }
-        let (changed, dims) = match ingest {
-            gpu::Ingest::Changed { width, height } => (true, Some((width, height))),
-            gpu::Ingest::Unchanged => (false, dims),
-        };
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_paused()
             || self.phone.load(Ordering::Relaxed)
@@ -443,26 +558,11 @@ impl Latest {
         {
             return false;
         }
-        let slot_empty = slot.item.is_none();
-        match slot.sync.next_action(changed, dims, slot_empty) {
-            GpuQueueAction::Skip => false,
-            GpuQueueAction::Changed { width, height } => {
-                if slot
-                    .item
-                    .replace(WorkItem::GpuChanged { width, height })
-                    .is_some()
-                {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                self.ready.notify_one();
-                true
-            }
-            GpuQueueAction::StillRepeat => {
-                slot.item = Some(WorkItem::GpuStillRepeat);
-                self.ready.notify_one();
-                true
-            }
+        if slot.item.replace(WorkItem::GpuIncoming).is_some() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        self.ready.notify_one();
+        true
     }
 
     /// Releases the GPU-resident capture pipeline when the game window closes.
@@ -476,18 +576,19 @@ impl Latest {
         let shared = Arc::new(frame);
         *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&shared));
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.sync.mark_resync();
+        slot.resync = true;
         if slot.item.replace(WorkItem::Cpu(shared)).is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         self.ready.notify_one();
     }
 
-    fn take(&self) -> WorkItem {
+    fn take(&self) -> (WorkItem, bool) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(frame) = slot.item.take() {
-                return frame;
+                let resync = std::mem::take(&mut slot.resync);
+                return (frame, resync);
             }
             slot = self
                 .ready
@@ -747,7 +848,7 @@ pub fn start_observing(
         thread::spawn(move || {
             let mut read = Read::seeded(kept);
             loop {
-                let item = latest.take();
+                let (item, resync) = latest.take();
                 // Paused, frames are taken and dropped unread; clear cached reading so resume
                 // reloads the live screen instead of replaying stale state.
                 if latest.is_paused() {
@@ -755,19 +856,23 @@ pub fn start_observing(
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
-                    latest.rest(true);
+                    latest.force_rest();
                     continue;
                 }
-                let reads = match item {
-                    WorkItem::Cpu(shot) => read.frame(&recognizer, &board, &frames, &shot),
-                    #[cfg(windows)]
-                    WorkItem::GpuChanged { width, height } => {
-                        read.gpu_frame(&recognizer, &board, &frames, &latest.gpu, (width, height))
+                let active = match item {
+                    WorkItem::Cpu(shot) => {
+                        let (reads, place) = read.frame(&recognizer, &board, &frames, &shot);
+                        Some(reads || is_active_place(place))
                     }
                     #[cfg(windows)]
-                    WorkItem::GpuStillRepeat => read.repeat_last(&recognizer, &board, &frames),
+                    WorkItem::GpuIncoming => {
+                        read.gpu_incoming(&recognizer, &board, &frames, &latest.gpu, resync)
+                    }
                 };
-                latest.rest(!reads);
+                let _ = resync;
+                if let Some(active) = active {
+                    latest.note_activity(active);
+                }
             }
         });
     }
@@ -823,6 +928,35 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>, live: &LiveState) -> Recei
 #[cfg(windows)]
 const IDLE_SHRINK_FRAMES: u32 = 20;
 
+/// Metadata returned alongside the top-bar probe strip from a locked GPU fetch.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct GpuProbe {
+    width: u32,
+    height: u32,
+    norm_w: u32,
+    norm_h: u32,
+    mode: gpu::FilterMode,
+    strip_h: u32,
+    has_shop: bool,
+    frame_changed: bool,
+}
+
+/// Result of the single locked GPU diff + readback step on the reader thread.
+#[cfg(windows)]
+enum GpuFetch {
+    None,
+    Skip,
+    StillRepeat,
+    TooSmall,
+    DirectFull {
+        norm_w: u32,
+        norm_h: u32,
+        frame_changed: bool,
+    },
+    ProbeTopStrip(GpuProbe),
+}
+
 /// What the reader has read so far.
 struct Read {
     tallies: HashMap<List, Tally>,
@@ -834,8 +968,20 @@ struct Read {
     place: Steady<Option<Place>>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
-    /// Last reading result kept for zero-readback `GpuStillRepeat` frames settling `CONFIRM`.
+    /// Last reading result kept for zero-readback repeat frames settling `CONFIRM`.
     last_reading: Option<(Option<Shown>, Option<Place>)>,
+    /// Reader-side GPU diff/repeat convergence and pause/source resync state.
+    #[cfg(windows)]
+    gpu_sync: GpuSync,
+    /// Single-sync full-frame fast path when consecutive frames stay on a target screen.
+    #[cfg(windows)]
+    fast_path: TargetFastPath,
+    /// Whether the most recently evaluated GPU frame was active (target or overlay screen).
+    #[cfg(windows)]
+    last_was_active: bool,
+    /// Whether the most recently evaluated GPU frame required a full-frame readback buffer.
+    #[cfg(windows)]
+    last_needed_full_frame: bool,
     /// Reusable pixel buffers for GPU ROI readbacks (zero per-frame heap allocation).
     #[cfg(windows)]
     strip_buf: Vec<u8>,
@@ -865,6 +1011,14 @@ impl Read {
             place: Steady::new(None),
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
+            #[cfg(windows)]
+            gpu_sync: GpuSync::default(),
+            #[cfg(windows)]
+            fast_path: TargetFastPath::default(),
+            #[cfg(windows)]
+            last_was_active: false,
+            #[cfg(windows)]
+            last_needed_full_frame: false,
             #[cfg(windows)]
             strip_buf: Vec::new(),
             #[cfg(windows)]
@@ -952,15 +1106,14 @@ impl Read {
     }
 
     /// Reads `shot` into what is read, telling `board` what it shows and
-    /// what changed; `frames` counts the frames read. Whether it showed
-    /// something read.
+    /// what changed; `frames` counts the frames read. Returns `(reads, place)`.
     fn frame(
         &mut self,
         recognizer: &Recognizer,
         board: &Board,
         frames: &AtomicU32,
         shot: &RgbImage,
-    ) -> bool {
+    ) -> (bool, Option<Place>) {
         if screen::too_small(shot) {
             self.last_reading = None;
             board.live.record_reading(
@@ -972,7 +1125,7 @@ impl Read {
                 },
             );
             board.update(|seen| seen.sight = Sight::TooSmall);
-            return false;
+            return (false, None);
         }
         // A phone's frame as the game lays it out (a window's as it is).
         let shot = screen::normalize(shot);
@@ -986,7 +1139,7 @@ impl Read {
         board: &Board,
         frames: &AtomicU32,
         shot: &RgbImage,
-    ) -> bool {
+    ) -> (bool, Option<Place>) {
         let read = recognizer.read_frame(shot);
         if credits_due(&mut self.credits_at, Instant::now())
             && let Some(changed) = self.credits.observe(recognizer.read_credits(shot))
@@ -1001,87 +1154,235 @@ impl Read {
         self.apply_reading(recognizer, board, frames, read, place)
     }
 
-    /// Clears any cached reading so subsequent `GpuStillRepeat` frames cannot replay stale data.
+    /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
     fn clear_last_reading(&mut self) {
         self.last_reading = None;
+        #[cfg(windows)]
+        {
+            self.fast_path.reset();
+            self.last_was_active = false;
+            self.last_needed_full_frame = false;
+        }
     }
 
-    /// Processes a Windows GPU-resident frame by reading back only the small top-bar ROI first
-    /// and avoiding full-frame readback on non-target screens.
+    /// Advances the idle frame counter and shrinks full-frame buffers once `IDLE_SHRINK_FRAMES`
+    /// consecutive non-full-frame GPU frames have elapsed.
     #[cfg(windows)]
-    fn gpu_frame(
+    fn note_idle_gpu_frame(&mut self, gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>) {
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        if self.idle_frames == IDLE_SHRINK_FRAMES {
+            self.shrink_idle_buffers(gpu_slot);
+        }
+    }
+
+    /// Runs consumer-side GPU diff and ROI/full readback inside a single `gpu_slot` lock.
+    #[cfg(windows)]
+    fn gpu_fetch_incoming(
         &mut self,
-        recognizer: &Recognizer,
-        board: &Board,
-        frames: &AtomicU32,
         gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
-        (width, height): (u32, u32),
-    ) -> bool {
-        self.last_reading = None;
+        frame_buf: &mut Vec<u8>,
+        strip_buf: &mut Vec<u8>,
+    ) -> GpuFetch {
+        let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pipe) = guard.as_mut() else {
+            self.fast_path.reset();
+            return GpuFetch::None;
+        };
+        let Ok(diff) = pipe.consume_and_diff() else {
+            *guard = None;
+            self.gpu_sync.mark_resync();
+            self.fast_path.reset();
+            return GpuFetch::None;
+        };
+        let (frame_changed, dims) = match diff {
+            Some(gpu::Ingest::Changed { width, height }) => (true, Some((width, height))),
+            Some(gpu::Ingest::Unchanged) => (false, pipe.inspected_dimensions()),
+            None if self.gpu_sync.need_resync => (false, pipe.inspected_dimensions()),
+            None => return GpuFetch::None,
+        };
+        let (width, height) = match self.gpu_sync.next_action(frame_changed, dims, true) {
+            GpuQueueAction::Skip => return GpuFetch::Skip,
+            GpuQueueAction::StillRepeat => return GpuFetch::StillRepeat,
+            GpuQueueAction::Changed { width, height } => (width, height),
+        };
         // Window client areas <= 16:9 have safe_area (0, width); reject too-small without GPU read.
         if width > height
             && u64::from(width) * 9 <= u64::from(height) * 16
             && screen::unit(width, height) * 16.0 / 9.0 < 1500.0
         {
-            self.last_reading = None;
-            board.live.record_reading(
-                None,
-                None,
-                RecognitionDiagnostics {
-                    last_read_kind: "too_small",
-                    ..Default::default()
-                },
-            );
-            board.update(|seen| seen.sight = Sight::TooSmall);
-            return false;
+            return GpuFetch::TooSmall;
         }
         let (norm_w, norm_h, mode) = gpu::normalize_plan(width, height);
-        let norm_u = screen::unit(norm_w, norm_h);
-        let strip_h = ((0.09 * norm_u).ceil() as u32).clamp(64, norm_h);
-        let src_strip_h =
-            ((strip_h as f32 * height as f32 / norm_h as f32).ceil() as u32).clamp(1, height);
-
-        // Read ONLY the small top-bar strip (~4% of frame) and 4-byte shop menu probe.
-        let mut strip_buf = std::mem::take(&mut self.strip_buf);
-        let probe = {
-            let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(pipe) = guard.as_mut() else {
-                self.strip_buf = strip_buf;
-                return false;
-            };
-            if pipe.dimensions() != Some((width, height)) {
-                self.strip_buf = strip_buf;
-                return false;
+        match self.fast_path.strategy() {
+            GpuReadStrategy::DirectFull => {
+                let ok = pipe
+                    .read_roi_into((0, 0, width, height), (norm_w, norm_h), mode, frame_buf)
+                    .is_ok();
+                if ok {
+                    GpuFetch::DirectFull {
+                        norm_w,
+                        norm_h,
+                        frame_changed,
+                    }
+                } else {
+                    GpuFetch::None
+                }
             }
-            let ok = pipe.read_roi_into(
-                (0, 0, width, src_strip_h),
-                (norm_w, strip_h),
-                mode,
-                &mut strip_buf,
-            );
-            let has_shop = pipe.has_shop_menu().unwrap_or(false);
-            (ok.is_ok(), has_shop)
-        };
-        if !probe.0 {
-            self.strip_buf = strip_buf;
-            return false;
+            GpuReadStrategy::ProbeTopStrip => {
+                let norm_u = screen::unit(norm_w, norm_h);
+                let strip_h = ((0.09 * norm_u).ceil() as u32).clamp(64, norm_h);
+                let src_strip_h = ((strip_h as f32 * height as f32 / norm_h as f32).ceil() as u32)
+                    .clamp(1, height);
+                let ok = pipe
+                    .read_roi_into(
+                        (0, 0, width, src_strip_h),
+                        (norm_w, strip_h),
+                        mode,
+                        strip_buf,
+                    )
+                    .is_ok();
+                if ok {
+                    let has_shop = pipe.has_shop_menu().unwrap_or(false);
+                    GpuFetch::ProbeTopStrip(GpuProbe {
+                        width,
+                        height,
+                        norm_w,
+                        norm_h,
+                        mode,
+                        strip_h,
+                        has_shop,
+                        frame_changed,
+                    })
+                } else {
+                    GpuFetch::None
+                }
+            }
         }
-        let Some(top_strip) = RgbImage::from_raw(norm_w, strip_h, strip_buf) else {
-            return false;
-        };
+    }
 
-        let is_target = probe.1 || recognizer.top_strip_is_target(&top_strip);
-        if is_target {
+    /// Consumes a newly copied incoming GPU texture on the reader thread, runs the `< 0.2 ms`
+    /// GPU diff against the last-inspected texture, and reads back either the full normalized
+    /// frame directly (single-sync consecutive-target fast path) or the small top-bar probe.
+    /// Returns `Some(active)` to update resting hysteresis, or `None` if no valid GPU frame exists.
+    #[cfg(windows)]
+    fn gpu_incoming(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        resync: bool,
+    ) -> Option<bool> {
+        if resync {
+            self.gpu_sync.mark_resync();
+            self.fast_path.reset();
+            self.last_reading = None;
+        }
+        let mut frame_buf = std::mem::take(&mut self.frame_buf);
+        let mut strip_buf = std::mem::take(&mut self.strip_buf);
+        let fetch = self.gpu_fetch_incoming(gpu_slot, &mut frame_buf, &mut strip_buf);
+        match fetch {
+            GpuFetch::None => {
+                self.frame_buf = frame_buf;
+                self.strip_buf = strip_buf;
+                None
+            }
+            GpuFetch::Skip => {
+                self.frame_buf = frame_buf;
+                self.strip_buf = strip_buf;
+                let active = self.last_was_active;
+                if !active && !self.last_needed_full_frame {
+                    self.note_idle_gpu_frame(gpu_slot);
+                }
+                Some(active)
+            }
+            GpuFetch::StillRepeat => {
+                self.frame_buf = frame_buf;
+                self.strip_buf = strip_buf;
+                let (reads, place) = self.repeat_last(recognizer, board, frames);
+                let active = reads || is_active_place(place) || self.last_was_active;
+                if !active && !self.last_needed_full_frame {
+                    self.note_idle_gpu_frame(gpu_slot);
+                }
+                Some(active)
+            }
+            GpuFetch::TooSmall => {
+                self.frame_buf = frame_buf;
+                self.strip_buf = strip_buf;
+                self.clear_last_reading();
+                board.live.record_reading(
+                    None,
+                    None,
+                    RecognitionDiagnostics {
+                        last_read_kind: "too_small",
+                        ..Default::default()
+                    },
+                );
+                board.update(|seen| seen.sight = Sight::TooSmall);
+                Some(false)
+            }
+            GpuFetch::DirectFull {
+                norm_w,
+                norm_h,
+                frame_changed,
+            } => {
+                self.strip_buf = strip_buf;
+                if frame_changed {
+                    board.live.record_changed_frame();
+                }
+                let shot = RgbImage::from_raw(norm_w, norm_h, frame_buf)?;
+                let (reads, place) = self.read_normalized(recognizer, board, frames, &shot);
+                self.frame_buf = shot.into_raw();
+                self.fast_path.record(reads);
+                let active = reads || is_active_place(place);
+                self.last_was_active = active;
+                self.last_needed_full_frame = reads;
+                if reads {
+                    self.idle_frames = 0;
+                } else {
+                    self.note_idle_gpu_frame(gpu_slot);
+                }
+                Some(active)
+            }
+            GpuFetch::ProbeTopStrip(probe) => {
+                self.frame_buf = frame_buf;
+                if probe.frame_changed {
+                    board.live.record_changed_frame();
+                }
+                let top_strip = RgbImage::from_raw(probe.norm_w, probe.strip_h, strip_buf)?;
+                Some(self.gpu_process_probe(recognizer, board, frames, gpu_slot, top_strip, probe))
+            }
+        }
+    }
+
+    /// Evaluates a top-bar probe strip and dispatches either full-frame target reading or
+    /// low-bandwidth non-target place detection.
+    #[cfg(windows)]
+    fn gpu_process_probe(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        top_strip: RgbImage,
+        probe: GpuProbe,
+    ) -> bool {
+        if probe.has_shop || recognizer.top_strip_is_target(&top_strip) {
             self.idle_frames = 0;
             self.strip_buf = top_strip.into_raw();
-            return self.gpu_read_full_normalized(
+            let (reads, place) = self.gpu_read_full_normalized(
                 recognizer,
                 board,
                 frames,
                 gpu_slot,
-                (width, height),
-                (norm_w, norm_h, mode),
+                (probe.width, probe.height),
+                (probe.norm_w, probe.norm_h, probe.mode),
             );
+            self.fast_path.record(reads);
+            let active = reads || is_active_place(place);
+            self.last_was_active = active;
+            self.last_needed_full_frame = reads;
+            return active;
         }
 
         // Non-target screen: read credits and raw title directly from the top-bar strip.
@@ -1097,18 +1398,22 @@ impl Read {
             recognizer,
             gpu_slot,
             raw_title,
-            (width, height),
-            (norm_w, norm_h, mode),
+            (probe.width, probe.height),
+            (probe.norm_w, probe.norm_h, probe.mode),
         );
-        if matches!(raw_title, Some("任務" | "ショップ" | schedule::CHOSEN)) {
+        let needs_full = matches!(raw_title, Some("任務" | "ショップ" | schedule::CHOSEN));
+        self.last_needed_full_frame = needs_full;
+        if needs_full {
             self.idle_frames = 0;
         } else {
-            self.idle_frames = self.idle_frames.saturating_add(1);
-            if self.idle_frames == IDLE_SHRINK_FRAMES {
-                self.shrink_idle_buffers(gpu_slot);
-            }
+            self.note_idle_gpu_frame(gpu_slot);
         }
-        self.apply_reading(recognizer, board, frames, None, place)
+        self.fast_path.record(false);
+        let (reads, place) = self.apply_reading(recognizer, board, frames, None, place);
+        let active =
+            reads || is_active_place(place) || matches!(raw_title, Some("任務" | "ショップ"));
+        self.last_was_active = active;
+        active
     }
 
     /// Resolves `Place` on a non-target GPU frame without full-frame readback whenever possible.
@@ -1128,13 +1433,15 @@ impl Read {
                 let ok = {
                     let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.as_mut().is_some_and(|pipe| {
-                        pipe.read_roi_into(
-                            (0, 0, width, height),
-                            (norm_w, norm_h),
-                            mode,
-                            &mut frame_buf,
-                        )
-                        .is_ok()
+                        pipe.inspected_dimensions() == Some((width, height))
+                            && pipe
+                                .read_roi_into(
+                                    (0, 0, width, height),
+                                    (norm_w, norm_h),
+                                    mode,
+                                    &mut frame_buf,
+                                )
+                                .is_ok()
                     })
                 };
                 if !ok {
@@ -1169,8 +1476,10 @@ impl Read {
                 let ok = {
                     let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.as_mut().is_some_and(|pipe| {
-                        pipe.read_roi_into((sx, sy, sw, sh), (rw, rh), mode, &mut room_buf)
-                            .is_ok()
+                        pipe.inspected_dimensions() == Some((width, height))
+                            && pipe
+                                .read_roi_into((sx, sy, sw, sh), (rw, rh), mode, &mut room_buf)
+                                .is_ok()
                     })
                 };
                 if ok {
@@ -1200,38 +1509,45 @@ impl Read {
         gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
         (width, height): (u32, u32),
         (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
-    ) -> bool {
+    ) -> (bool, Option<Place>) {
         let mut frame_buf = std::mem::take(&mut self.frame_buf);
         let ok = {
             let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
             guard.as_mut().is_some_and(|pipe| {
-                pipe.read_roi_into(
-                    (0, 0, width, height),
-                    (norm_w, norm_h),
-                    mode,
-                    &mut frame_buf,
-                )
-                .is_ok()
+                pipe.inspected_dimensions() == Some((width, height))
+                    && pipe
+                        .read_roi_into(
+                            (0, 0, width, height),
+                            (norm_w, norm_h),
+                            mode,
+                            &mut frame_buf,
+                        )
+                        .is_ok()
             })
         };
         if !ok {
             self.frame_buf = frame_buf;
-            return false;
+            return (false, None);
         }
         let Some(shot) = RgbImage::from_raw(norm_w, norm_h, frame_buf) else {
-            return false;
+            return (false, None);
         };
-        let reads = self.read_normalized(recognizer, board, frames, &shot);
+        let result = self.read_normalized(recognizer, board, frames, &shot);
         self.frame_buf = shot.into_raw();
-        reads
+        result
     }
 
     /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
     /// GPU readback or recognition work.
     #[cfg(windows)]
-    fn repeat_last(&mut self, recognizer: &Recognizer, board: &Board, frames: &AtomicU32) -> bool {
+    fn repeat_last(
+        &mut self,
+        recognizer: &Recognizer,
+        board: &Board,
+        frames: &AtomicU32,
+    ) -> (bool, Option<Place>) {
         let Some((read, place)) = self.last_reading.clone() else {
-            return false;
+            return (false, None);
         };
         self.apply_reading(recognizer, board, frames, read, place)
     }
@@ -1243,7 +1559,7 @@ impl Read {
         frames: &AtomicU32,
         read: Option<Shown>,
         place: Option<Place>,
-    ) -> bool {
+    ) -> (bool, Option<Place>) {
         self.last_reading = Some((read.clone(), place));
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
@@ -1289,7 +1605,7 @@ impl Read {
             }
             _ => {}
         }
-        reads
+        (reads, place)
     }
 }
 
@@ -1416,14 +1732,14 @@ mod tests {
             source.store(true, std::sync::atomic::Ordering::Relaxed);
             latest.put_window(image::RgbImage::new(2, 1));
             latest.put(image::RgbImage::new(3, 1));
-            match latest.take() {
+            match latest.take().0 {
                 super::WorkItem::Cpu(img) => assert_eq!(img.width(), 3, "phone frame taken"),
                 #[cfg(windows)]
                 _ => panic!("expected CPU frame"),
             }
             source.store(false, std::sync::atomic::Ordering::Relaxed);
             latest.put_window(image::RgbImage::new(2, 1));
-            match latest.take() {
+            match latest.take().0 {
                 super::WorkItem::Cpu(img) => assert_eq!(img.width(), 2, "window frame taken"),
                 #[cfg(windows)]
                 _ => panic!("expected CPU frame"),
@@ -1700,16 +2016,16 @@ mod tests {
         }
     }
 
-    /// Frames come every 10 ms: while the game shows something read, one is taken every 16 ms
-    /// (~60 fps); while it shows nothing read, one every 50 ms (20 fps).
+    /// Frames come every 10 ms: while active, the 12 ms guard accepts every 20 ms (~60 fps);
+    /// while resting, one every 50 ms (20 fps).
     #[test]
     fn frames_are_taken_slower_while_nothing_reads() {
         let start = std::time::Instant::now();
         let taken = |resting: bool| -> Vec<u64> {
-            let mut pace = super::Pace {
-                last: None,
-                resting,
-            };
+            let mut pace = super::Pace::default();
+            if resting {
+                pace.force_rest();
+            }
             (0..20)
                 .map(|n| n * 10)
                 .filter(|&ms| pace.due(start + std::time::Duration::from_millis(ms)))
@@ -1724,6 +2040,144 @@ mod tests {
             taken(true),
             [0, 50, 100, 150],
             "resting cadence while nothing reads"
+        );
+    }
+
+    /// `Pace::is_due` is non-destructive so a skipped/contended frame never burns a pace window,
+    /// and the 12 ms active interval avoids 30 fps beat drops under 60 Hz `VSync` jitter.
+    #[test]
+    fn pace_separates_due_check_from_commit_and_avoids_60hz_vsync_beat_drops() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut pace = super::Pace::default();
+
+        // Repeated non-destructive checks without commit must stay due.
+        assert!(pace.is_due(start));
+        assert!(pace.is_due(start + Duration::from_millis(1)));
+        assert!(pace.is_due(start + Duration::from_millis(5)));
+
+        // Commit at 5 ms -> 11 ms later (16 ms) is not due, 12 ms later (17 ms) is due.
+        pace.commit(start + Duration::from_millis(5));
+        assert!(!pace.is_due(start + Duration::from_millis(16)));
+        assert!(pace.is_due(start + Duration::from_millis(17)));
+
+        // Jittered 60 Hz VSync frames (15-17 ms apart) must all be accepted without beat-drops.
+        let mut vsync = super::Pace::default();
+        let jittered_60hz = [0u64, 15, 31, 48, 63, 80, 95, 112];
+        let accepted: Vec<u64> = jittered_60hz
+            .into_iter()
+            .filter(|&ms| {
+                let t = start + Duration::from_millis(ms);
+                if vsync.is_due(t) {
+                    vsync.commit(t);
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        assert_eq!(
+            accepted, jittered_60hz,
+            "every jittered 60 Hz VSync frame is accepted"
+        );
+
+        // 120 Hz frames (8.33 ms apart) cap cleanly to ~60 fps.
+        let mut hz120 = super::Pace::default();
+        let frames_120hz = [0u64, 8, 17, 25, 33, 42, 50];
+        let capped: Vec<u64> = frames_120hz
+            .into_iter()
+            .filter(|&ms| hz120.due(start + Duration::from_millis(ms)))
+            .collect();
+        assert_eq!(capped, [0, 17, 33, 50], "120 Hz stream caps to 60 fps");
+    }
+
+    /// `RestHysteresis` and `is_active_place` keep 60 fps across transient misses and overlay
+    /// target screens, throttle to `RESTING` only after `REST_AFTER_FRAMES` consecutive non-active
+    /// frames, and wake immediately on any active frame.
+    #[test]
+    fn rest_hysteresis_keeps_active_across_transient_misses_and_overlay_places() {
+        use super::{Place, REST_AFTER_FRAMES, RestHysteresis, is_active_place};
+
+        for active_place in [
+            Some(Place::Shop("総力戦")),
+            Some(Place::Screen("学園交流会")),
+            Some(Place::Screen("特別依頼")),
+            Some(Place::Screen("任務 Normal")),
+            Some(Place::Screen("指名手配")),
+            Some(Place::Screen("ショップ: 通常アイテム")),
+            Some(Place::Screen("スケジュール")),
+            Some(Place::Schedule(Some("ゲヘナ"))),
+            Some(Place::Schedule(None)),
+        ] {
+            assert!(
+                is_active_place(active_place),
+                "{active_place:?} must stay active for 60 fps overlays"
+            );
+        }
+        assert!(
+            !is_active_place(None),
+            "unknown non-target screens are inactive"
+        );
+
+        let mut h = RestHysteresis::default();
+        // Transient misses mid-scroll never throttle and reset on the next active frame.
+        for _ in 0..5 {
+            assert!(!h.observe(false), "transient miss stays active");
+        }
+        assert!(!h.observe(true), "active frame clears streak");
+
+        // Exactly REST_AFTER_FRAMES - 1 inactive frames stay active; the threshold frame rests.
+        for i in 1..REST_AFTER_FRAMES {
+            assert!(
+                !h.observe(false),
+                "inactive frame #{i} below threshold stays active"
+            );
+        }
+        assert!(
+            h.observe(false),
+            "frame #{REST_AFTER_FRAMES} enters RESTING"
+        );
+        assert!(h.observe(false), "subsequent inactive frames stay RESTING");
+
+        // A single target or overlay frame wakes back to 60 fps immediately.
+        assert!(!h.observe(true), "overlay/target frame wakes immediately");
+        assert!(
+            !h.observe(false),
+            "streak was reset so one miss after wake stays active"
+        );
+
+        h.force_rest();
+        assert!(h.resting, "force_rest immediately rests");
+        h.wake();
+        assert!(!h.resting, "wake immediately resumes active cadence");
+    }
+
+    /// `TargetFastPath` uses single-sync `DirectFull` only on consecutive target frames and
+    /// immediately falls back to `ProbeTopStrip` when leaving a target screen or on resync.
+    #[test]
+    fn target_fast_path_switches_between_direct_full_and_probe_top_strip() {
+        use super::{GpuReadStrategy, TargetFastPath};
+
+        let mut fast = TargetFastPath::default();
+        assert_eq!(fast.strategy(), GpuReadStrategy::ProbeTopStrip);
+        fast.record(true);
+        assert_eq!(fast.strategy(), GpuReadStrategy::DirectFull);
+        fast.record(true);
+        assert_eq!(fast.strategy(), GpuReadStrategy::DirectFull);
+        fast.record(false);
+        assert_eq!(
+            fast.strategy(),
+            GpuReadStrategy::ProbeTopStrip,
+            "single non-target frame drops back to top-strip probe"
+        );
+        fast.record(true);
+        assert_eq!(fast.strategy(), GpuReadStrategy::DirectFull);
+        fast.reset();
+        assert_eq!(
+            fast.strategy(),
+            GpuReadStrategy::ProbeTopStrip,
+            "resync resets fast path to top-strip probe"
         );
     }
 
@@ -1839,106 +2293,176 @@ mod tests {
         );
     }
 
-    /// End-to-end `Latest` check on Windows: `CONFIRM` settles even when the slot is busy,
-    /// `paused` stops GPU intake, and resume reloads a static screen as `GpuChanged`.
+    /// End-to-end `Latest` check on Windows: `notify_gpu_incoming` queues incoming frames,
+    /// tracks drops when unconsumed, `paused` stops intake and forces rest, and resume wakes
+    /// capture while handing a `resync` flag to the reader.
     #[cfg(windows)]
     #[test]
-    fn latest_gpu_confirm_converges_despite_occupied_slot_and_resyncs_after_pause() {
-        use super::{CONFIRM, Latest, WorkItem, gpu::Ingest};
+    fn latest_gpu_handoff_tracks_drops_pause_and_resync() {
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+
+        use super::{Latest, WorkItem};
 
         let latest = Latest::default();
-        let dims = Some((1920, 1080));
+        let t0 = Instant::now();
+        assert!(latest.window_is_due(t0), "initially due");
         assert!(
-            latest.submit_gpu(
-                Ingest::Changed {
-                    width: 1920,
-                    height: 1080,
-                },
-                dims,
-            ),
-            "initial Changed frame is queued"
+            latest.window_is_due(t0 + Duration::from_millis(1)),
+            "window_is_due does not commit pace"
         );
-        for _ in 0..5 {
-            assert!(
-                !latest.submit_gpu(Ingest::Unchanged, dims),
-                "Unchanged frames do not overwrite unconsumed GpuChanged"
-            );
-        }
+        latest.commit_window_frame(t0);
         assert!(
-            matches!(
-                latest.take(),
-                WorkItem::GpuChanged {
-                    width: 1920,
-                    height: 1080
-                }
-            ),
-            "reader receives the initial GpuChanged"
+            !latest.window_is_due(t0 + Duration::from_millis(5)),
+            "committed pace gates next 5 ms"
+        );
+        assert!(
+            latest.window_is_due(t0 + Duration::from_millis(12)),
+            "12 ms later is due"
         );
 
-        for i in 0..CONFIRM {
-            assert!(
-                latest.submit_gpu(Ingest::Unchanged, dims),
-                "repeat #{i} is accepted once slot is empty"
-            );
-            assert!(
-                !latest.submit_gpu(Ingest::Unchanged, dims),
-                "duplicate repeat while slot is full is skipped"
-            );
-            assert!(
-                matches!(latest.take(), WorkItem::GpuStillRepeat),
-                "reader receives repeat #{i}"
-            );
-        }
+        assert!(latest.notify_gpu_incoming(), "first incoming frame queued");
         assert!(
-            !latest.submit_gpu(Ingest::Unchanged, dims),
-            "settled static screen skips after CONFIRM repeats"
+            latest.notify_gpu_incoming(),
+            "second incoming overwrites unconsumed slot"
         );
+        assert_eq!(
+            latest.dropped.load(Ordering::Relaxed),
+            1,
+            "overwriting unconsumed GpuIncoming increments dropped"
+        );
+        assert!(matches!(latest.take(), (WorkItem::GpuIncoming, false)));
 
-        // Pause drops intake and gates `window_due`; resume forces GpuChanged on static screen.
+        // Pause drops intake and gates window_is_due; resume wakes immediately and flags resync.
         latest.set_paused(true);
-        assert!(!latest.window_due(), "window_due is false while paused");
         assert!(
-            !latest.submit_gpu(Ingest::Unchanged, dims),
-            "submit_gpu ignores frames while paused"
+            !latest.window_is_due(t0 + Duration::from_secs(1)),
+            "window_is_due is false while paused"
+        );
+        assert!(
+            !latest.notify_gpu_incoming(),
+            "notify_gpu_incoming ignores frames while paused"
         );
         latest.set_paused(false);
-        assert!(latest.window_due(), "window_due resumes immediately");
         assert!(
-            latest.submit_gpu(Ingest::Unchanged, dims),
-            "first static frame after resume is queued"
+            latest.window_is_due(t0 + Duration::from_millis(1)),
+            "resume wakes pace immediately"
         );
         assert!(
-            matches!(
-                latest.take(),
-                WorkItem::GpuChanged {
-                    width: 1920,
-                    height: 1080
-                }
-            ),
-            "first static frame after resume forces GpuChanged reload"
+            latest.notify_gpu_incoming(),
+            "incoming frame accepted after resume"
         );
+        assert!(
+            matches!(latest.take(), (WorkItem::GpuIncoming, true)),
+            "first take after resume carries resync = true"
+        );
+    }
 
-        // Pause while a GpuStillRepeat is pending clears it and forces reload on resume.
-        assert!(
-            latest.submit_gpu(Ingest::Unchanged, dims),
-            "first repeat after resync is queued"
+    /// End-to-end Windows GPU reader test: verifies consumer-side GPU diff, `CONFIRM` repeat
+    /// convergence, single-sync `DirectFull` fast path on consecutive target frames, immediate
+    /// fallback to `ProbeTopStrip` on non-target screens, and pause/resume resync.
+    #[cfg(windows)]
+    #[test]
+    fn gpu_incoming_fast_path_confirm_resync_and_fallback_end_to_end() {
+        use std::{
+            path::Path,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicU32, Ordering},
+            },
+        };
+
+        use super::{Board, CONFIRM, GpuReadStrategy, Read, Seen, gpu::CapturePipeline};
+        use crate::{Recognizer, keep::Kept, live::LiveState};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let recognizer = Recognizer::load(&root.join("data")).expect("data loads");
+        let items_img = image::open(root.join("tests/fixtures/items-16x9-list-top.png"))
+            .expect("items fixture opens")
+            .to_rgb8();
+        let mut items_changed = items_img.clone();
+        items_changed.get_pixel_mut(0, items_changed.height() - 1).0[0] ^= 1;
+        let home_img = image::open(root.join("tests/fixtures/other/home.png"))
+            .expect("home fixture opens")
+            .to_rgb8();
+
+        let pipe = CapturePipeline::standalone().expect("D3D11 pipeline initializes");
+        let tex_items = pipe.upload_rgb(&items_img).expect("upload items");
+        let tex_items_2 = pipe.upload_rgb(&items_changed).expect("upload items 2");
+        let tex_home = pipe.upload_rgb(&home_img).expect("upload home");
+        let gpu_slot = Arc::new(Mutex::new(Some(pipe)));
+        let live = LiveState::new();
+        let board = Board {
+            seen: Mutex::new((Seen::default(), None)),
+            live: live.clone(),
+            report: Box::new(|_, _| {}),
+        };
+        let frames = AtomicU32::new(0);
+        let mut read = Read::seeded(Kept::default());
+
+        let step = |read: &mut Read,
+                    tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+                    dims: (u32, u32),
+                    resync: bool| {
+            gpu_slot
+                .lock()
+                .expect("gpu lock")
+                .as_mut()
+                .expect("pipe exists")
+                .copy_incoming(tex, (0, 0, dims.0, dims.1))
+                .expect("copy_incoming succeeds");
+            read.gpu_incoming(&recognizer, &board, &frames, &gpu_slot, resync)
+        };
+
+        // Frame 1: cold ProbeTopStrip discovers Items and arms DirectFull fast path.
+        assert_eq!(read.fast_path.strategy(), GpuReadStrategy::ProbeTopStrip);
+        assert_eq!(
+            step(&mut read, &tex_items, items_img.dimensions(), false),
+            Some(true)
         );
-        latest.set_paused(true);
-        latest.set_paused(false);
-        assert!(
-            latest.submit_gpu(Ingest::Unchanged, dims),
-            "resync after mid-streak pause queues frame"
+        assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
+        assert_eq!(live.snapshot().window.changed_frame_count, 1);
+
+        // Identical frames settle CONFIRM repeats, then skip while staying active.
+        for _ in 0..CONFIRM {
+            assert_eq!(
+                step(&mut read, &tex_items, items_img.dimensions(), false),
+                Some(true)
+            );
+        }
+        assert_eq!(live.snapshot().window.changed_frame_count, 1);
+        let frames_settled = frames.load(Ordering::Relaxed);
+        assert_eq!(
+            step(&mut read, &tex_items, items_img.dimensions(), false),
+            Some(true)
         );
-        assert!(
-            matches!(
-                latest.take(),
-                WorkItem::GpuChanged {
-                    width: 1920,
-                    height: 1080
-                }
-            ),
-            "stale pending GpuStillRepeat is cleared and replaced by GpuChanged"
+        assert_eq!(frames.load(Ordering::Relaxed), frames_settled);
+
+        // Consecutive changed target frame uses DirectFull fast path and stays DirectFull.
+        assert_eq!(
+            step(&mut read, &tex_items_2, items_changed.dimensions(), false),
+            Some(true)
         );
+        assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
+        assert_eq!(live.snapshot().window.changed_frame_count, 2);
+
+        // Pause/resume resync forces reload on an unchanged texture and re-arms DirectFull.
+        let before_resync = frames.load(Ordering::Relaxed);
+        assert_eq!(
+            step(&mut read, &tex_items_2, items_changed.dimensions(), true),
+            Some(true)
+        );
+        assert_eq!(frames.load(Ordering::Relaxed), before_resync + 1);
+        assert_eq!(read.fast_path.strategy(), GpuReadStrategy::DirectFull);
+
+        // Switching to Home screen from DirectFull immediately drops back to ProbeTopStrip.
+        assert_eq!(
+            step(&mut read, &tex_home, home_img.dimensions(), false),
+            Some(false)
+        );
+        assert_eq!(read.fast_path.strategy(), GpuReadStrategy::ProbeTopStrip);
     }
 
     /// CPU frames (Android / RTMP / fallback) are shared by `Arc` without cloning per frame;
@@ -1960,7 +2484,7 @@ mod tests {
             image::RgbImage::from_fn(4, 3, |x, y| [(x * 10) as u8, (y * 20) as u8, 99].into());
         let expected = frame.clone();
         latest.put(frame);
-        let queued = unwrap_cpu(latest.take()).expect("expected CPU work item");
+        let queued = unwrap_cpu(latest.take().0).expect("expected CPU work item");
         let cached = latest
             .last_cpu
             .lock()

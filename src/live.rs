@@ -475,6 +475,15 @@ impl LiveState {
         obs.diagnostics.capture_error = None;
     }
 
+    /// Increments the changed-frame counter when the reader's GPU diff detects a pixel change.
+    pub fn record_changed_frame(&self) {
+        let mut obs = self
+            .observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        obs.window.changed_frame_count = obs.window.changed_frame_count.saturating_add(1);
+    }
+
     /// Records recognition output and diagnostics from one reader pass.
     pub fn record_reading(
         &self,

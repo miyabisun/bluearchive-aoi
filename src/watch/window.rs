@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc, TryLockError,
+        Arc, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     thread,
@@ -132,7 +132,8 @@ impl GraphicsCaptureApiHandler for Capture {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if !self.latest.window_due() {
+        let now = Instant::now();
+        if !self.latest.window_is_due(now) {
             return Ok(());
         }
         let (width, height) = (frame.width(), frame.height());
@@ -142,21 +143,17 @@ impl GraphicsCaptureApiHandler for Capture {
         let origin = area.map(|a| a.origin);
         let front = area.map_or_else(|| in_front(self.window), |a| a.in_front);
 
-        // Fast GPU-resident path: keep the D3D11 texture on GPU and skip unchanged frames
-        // via a 4-byte compute diff readback.
+        // Asynchronous GPU-resident path: copy only the client area into the incoming GPU
+        // texture slot without dispatching compute shaders or calling `Map(READ)`.
         // SAFETY: `frame` is live for the duration of `on_frame_arrived` and holds a valid
         // D3D11 texture on the capture session's device.
         let raw_tex = unsafe { frame.as_raw_texture() };
         let gpu_result = {
-            let mut guard = match self.latest.gpu.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::WouldBlock) => {
-                    // Never block the WGC callback while the reader or MCP holds the GPU mutex;
-                    // `pair.cur` stays unchanged so the next 16 ms frame sees any diff.
-                    return Ok(());
-                }
-                Err(TryLockError::Poisoned(err)) => err.into_inner(),
-            };
+            let mut guard = self
+                .latest
+                .gpu
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             // SAFETY: `raw_tex` is a valid D3D11 texture for the duration of `on_frame_arrived`.
             let tex_device = unsafe { raw_tex.GetDevice().ok() };
             let same_device = guard
@@ -165,28 +162,28 @@ impl GraphicsCaptureApiHandler for Capture {
             if !same_device {
                 *guard = CapturePipeline::from_texture(raw_tex).ok();
             }
-            let res = guard.as_mut().map(|pipe| {
-                pipe.ingest(raw_tex, client)
-                    .map(|ingest| (ingest, pipe.dimensions()))
-            });
+            let res = guard
+                .as_mut()
+                .map(|pipe| pipe.copy_incoming(raw_tex, client));
             if matches!(res, Some(Err(_))) {
                 *guard = None;
             }
             res
         };
-        if let Some(Ok((ingest, dims))) = gpu_result {
-            let frame_changed = matches!(ingest, super::gpu::Ingest::Changed { .. });
-            let size = dims.unwrap_or((client.2, client.3));
-            self.live.record_frame(FrameMeta {
-                source: CaptureSource::Window,
-                origin,
-                size,
-                in_front: front,
-                backend: CaptureBackend::Gpu,
-                frame_changed,
-                now: Instant::now(),
-            });
-            self.latest.submit_gpu(ingest, dims);
+        if let Some(Ok(dims)) = gpu_result {
+            if let Some(size) = dims {
+                self.latest.commit_window_frame(now);
+                self.live.record_frame(FrameMeta {
+                    source: CaptureSource::Window,
+                    origin,
+                    size,
+                    in_front: front,
+                    backend: CaptureBackend::Gpu,
+                    frame_changed: false,
+                    now: Instant::now(),
+                });
+                self.latest.notify_gpu_incoming();
+            }
             return Ok(());
         }
 
@@ -196,6 +193,7 @@ impl GraphicsCaptureApiHandler for Capture {
         let pixels = buffer.as_nopadding_buffer()?;
         let rgb = super::client_rgb(pixels, width, (left, top, w, h));
         if let Some(image) = RgbImage::from_raw(w, h, rgb) {
+            self.latest.commit_window_frame(now);
             self.live.record_frame(FrameMeta {
                 source: CaptureSource::Window,
                 origin,
