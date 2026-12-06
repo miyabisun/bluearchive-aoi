@@ -11,13 +11,14 @@ use crate::{
     app::Snapshot,
     commission::{CommissionScreen, CommissionSeen},
     kinds::Enhancement,
+    mission::{self, MissionSeen, MissionTab},
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
     shop::{ShopRow, VisibleCard},
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
     watch::Place,
-    work::{CommissionRow, SchoolRow},
+    work::{CommissionRow, Farm, SchoolRow},
 };
 
 /// Reference canvas width (Full HD 16:9) used for all overlay coordinates.
@@ -411,12 +412,16 @@ pub fn for_screen(
     shop_view: Option<&ShopView>,
     scrimmage: Option<&ScrimmageSeen>,
     commission: Option<&CommissionSeen>,
+    mission: Option<&MissionSeen>,
 ) -> Vec<Mark> {
     if let Some(seen) = scrimmage {
         return for_scrimmage(seen, &snapshot.work.schools);
     }
     if let Some(seen) = commission {
         return for_commission(seen, &snapshot.work.commissions);
+    }
+    if let Some(seen) = mission {
+        return for_mission(seen, snapshot.work.farm.as_ref());
     }
     let Some(place) = place else {
         return Vec::new();
@@ -767,6 +772,182 @@ pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec
             None => Vec::new(),
         },
     }
+}
+
+/// Reference size of the `<` and `>` tactical navigation chevrons on the 任務 Normal screen.
+const MISSION_ARROW_SIZE: f32 = 64.0;
+
+/// Extracts the area number from a stage name such as `"28-1"` -> `Some(28)`.
+fn parse_stage_area(name: &str) -> Option<u32> {
+    name.split_once('-')?.0.parse().ok()
+}
+
+/// Semantic accent role for Top 3 Normal mission recommendations after the golden ratio is
+/// reached (chosen for crisp visual contrast against the sky-cyan `入場` button).
+const fn mission_rank_role(rank: u8) -> Role {
+    match rank {
+        1 => Role::Pick,
+        2 => Role::Warn,
+        _ => Role::Good,
+    }
+}
+
+/// Formats a concise Japanese navigation label for off-area mission targets so it fits
+/// cleanly beneath the `<` / `>` arrows without encroaching on stage `入場` buttons.
+fn mission_arrow_label(rank: Option<u8>, area: u32, stage: &str, count: usize) -> String {
+    let suffix = if count > 1 { " など" } else { "" };
+    match rank {
+        Some(r) => format!("#{r} {stage}{suffix}"),
+        None => format!("Area {area} ({stage}{suffix})"),
+    }
+}
+
+/// Generates Tactical HUD overlay marks for a 任務 (Mission) screen.
+///
+/// - Only emits marks when `MissionTab::Normal` is selected; returns an empty vector on
+///   `MissionTab::Hard` or when no `work::Farm` plan is available.
+/// - **Golden ratio unmet** (`farm.stages` non-empty): highlights the `入場` button of every
+///   needed stage currently visible in the displayed area with an urgent slanted `Mark::Frame`.
+/// - **Golden ratio reached** (`farm.stages` empty): highlights the `入場` button of any
+///   currently visible Top 3 stage (`farm.next[..3]`) with a ranked slanted frame (`#1..#3`).
+/// - **Other-area guidance**: when target/recommended stages exist in earlier areas
+///   (`< seen.area`) and/or later areas (`> seen.area`), emits a glowing `<` and/or `>`
+///   `Mark::Arrow` with concise area/mission guidance.
+pub fn for_mission(seen: &MissionSeen, farm: Option<&Farm>) -> Vec<Mark> {
+    if seen.tab != MissionTab::Normal {
+        return Vec::new();
+    }
+    let Some(farm) = farm else {
+        return Vec::new();
+    };
+    if farm.stages.is_empty() {
+        for_mission_reached(seen, farm)
+    } else {
+        for_mission_unmet(seen, farm)
+    }
+}
+
+/// Overlay marks while the golden ratio is unmet: highlight all visible needed stages and
+/// point `<` / `>` arrows toward needed stages in earlier/later areas.
+fn for_mission_unmet(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    for stage in &seen.stages {
+        if farm.stages.iter().any(|s| s.name == stage.name) {
+            marks.push(
+                Mark::frame(stage.enter_button, Shape::Slanted, Role::Urgent)
+                    .with_anchor(Anchor::Middle),
+            );
+        }
+    }
+    if let Some(arrow) = mission_unmet_arrow(seen.area, farm, Direction::Left) {
+        marks.push(arrow);
+    }
+    if let Some(arrow) = mission_unmet_arrow(seen.area, farm, Direction::Right) {
+        marks.push(arrow);
+    }
+    marks
+}
+
+fn mission_unmet_arrow(current_area: u32, farm: &Farm, direction: Direction) -> Option<Mark> {
+    let matching: Vec<(u32, &str)> = farm
+        .stages
+        .iter()
+        .filter_map(|s| {
+            let area = parse_stage_area(&s.name)?;
+            let in_dir = match direction {
+                Direction::Left => area < current_area,
+                Direction::Right => area > current_area,
+                _ => false,
+            };
+            in_dir.then_some((area, s.name.as_str()))
+        })
+        .collect();
+    let nearest_area = match direction {
+        Direction::Left => matching.iter().map(|&(a, _)| a).max()?,
+        Direction::Right => matching.iter().map(|&(a, _)| a).min()?,
+        _ => return None,
+    };
+    let &(_, first_stage) = matching.iter().find(|&&(a, _)| a == nearest_area)?;
+    let at = if direction == Direction::Left {
+        mission::LEFT_ARROW_AT
+    } else {
+        mission::RIGHT_ARROW_AT
+    };
+    let label = mission_arrow_label(None, nearest_area, first_stage, matching.len());
+    Some(
+        Mark::arrow(at, MISSION_ARROW_SIZE, direction, Role::Urgent, Some(label))
+            .with_anchor(Anchor::Middle),
+    )
+}
+
+/// Overlay marks once the golden ratio is reached: highlight visible Top 3 stages with rank
+/// badges `#1..#3` and point `<` / `>` arrows toward Top 3 stages in earlier/later areas.
+fn for_mission_reached(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
+    let top3: Vec<(u8, &str, u32)> = farm
+        .next
+        .iter()
+        .take(3)
+        .enumerate()
+        .filter_map(|(idx, s)| Some(((idx + 1) as u8, s.name.as_str(), parse_stage_area(&s.name)?)))
+        .collect();
+    if top3.is_empty() {
+        return Vec::new();
+    }
+
+    let mut marks = Vec::new();
+    for stage in &seen.stages {
+        if let Some(&(rank, _, _)) = top3.iter().find(|&&(_, name, _)| name == stage.name) {
+            marks.push(
+                Mark::ranked_frame(
+                    stage.enter_button,
+                    Shape::Slanted,
+                    mission_rank_role(rank),
+                    rank,
+                )
+                .with_anchor(Anchor::Middle),
+            );
+        }
+    }
+    if let Some(arrow) = mission_reached_arrow(seen.area, &top3, Direction::Left) {
+        marks.push(arrow);
+    }
+    if let Some(arrow) = mission_reached_arrow(seen.area, &top3, Direction::Right) {
+        marks.push(arrow);
+    }
+    marks
+}
+
+fn mission_reached_arrow(
+    current_area: u32,
+    top3: &[(u8, &str, u32)],
+    direction: Direction,
+) -> Option<Mark> {
+    let matching: Vec<(u8, &str, u32)> = top3
+        .iter()
+        .copied()
+        .filter(|&(_, _, area)| match direction {
+            Direction::Left => area < current_area,
+            Direction::Right => area > current_area,
+            _ => false,
+        })
+        .collect();
+    let &(best_rank, best_stage, best_area) = matching.first()?;
+    let at = if direction == Direction::Left {
+        mission::LEFT_ARROW_AT
+    } else {
+        mission::RIGHT_ARROW_AT
+    };
+    let label = mission_arrow_label(Some(best_rank), best_area, best_stage, matching.len());
+    Some(
+        Mark::arrow(
+            at,
+            MISSION_ARROW_SIZE,
+            direction,
+            mission_rank_role(best_rank),
+            Some(label),
+        )
+        .with_anchor(Anchor::Middle),
+    )
 }
 
 #[cfg(test)]
@@ -1479,6 +1660,222 @@ mod tests {
         assert!(
             scrolled_out.is_empty(),
             "no frame when Stage 14 is off-screen"
+        );
+    }
+
+    fn sample_mission_stages(area: u32, stages: &[u32]) -> Vec<mission::VisibleStage> {
+        stages
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let y0 = 374.0 + i as f32 * 148.0;
+                mission::VisibleStage {
+                    area,
+                    stage: s,
+                    name: format!("{area}-{s}"),
+                    enter_button: (1596.0, y0, 1755.0, y0 + 95.0),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn for_mission_unmet_highlights_all_visible_needed_stages_and_other_area_arrows() {
+        use crate::work::{Farm, FarmStage};
+
+        let visible = sample_mission_stages(28, &[1, 2, 3, 4]);
+        let seen = MissionSeen {
+            area: 28,
+            tab: MissionTab::Normal,
+            stages: visible.clone(),
+        };
+        let farm = Farm {
+            multiplier: 2,
+            runs: 30,
+            ap: 300,
+            stages: vec![
+                FarmStage {
+                    name: "25-2".to_owned(),
+                    runs: 5,
+                    ap: 50,
+                    slots: vec!["帽子".to_owned()],
+                },
+                FarmStage {
+                    name: "26-1".to_owned(),
+                    runs: 5,
+                    ap: 50,
+                    slots: vec!["手袋".to_owned()],
+                },
+                FarmStage {
+                    name: "28-2".to_owned(),
+                    runs: 8,
+                    ap: 80,
+                    slots: vec!["靴".to_owned()],
+                },
+                FarmStage {
+                    name: "28-4".to_owned(),
+                    runs: 7,
+                    ap: 70,
+                    slots: vec!["時計".to_owned()],
+                },
+                FarmStage {
+                    name: "29-3".to_owned(),
+                    runs: 5,
+                    ap: 50,
+                    slots: vec!["バッグ".to_owned()],
+                },
+            ],
+            next: Vec::new(),
+        };
+
+        let marks = for_mission(&seen, Some(&farm));
+        assert_eq!(
+            marks.len(),
+            4,
+            "2 visible needed stage frames (28-2, 28-4) + < arrow + > arrow"
+        );
+        assert_eq!(
+            marks[0],
+            Mark::frame(visible[1].enter_button, Shape::Slanted, Role::Urgent)
+                .with_anchor(Anchor::Middle)
+        );
+        assert_eq!(
+            marks[1],
+            Mark::frame(visible[3].enter_button, Shape::Slanted, Role::Urgent)
+                .with_anchor(Anchor::Middle)
+        );
+        assert_eq!(
+            marks[2],
+            Mark::arrow(
+                mission::LEFT_ARROW_AT,
+                MISSION_ARROW_SIZE,
+                Direction::Left,
+                Role::Urgent,
+                Some("Area 26 (26-1 など)".to_owned()),
+            )
+            .with_anchor(Anchor::Middle)
+        );
+        assert_eq!(
+            marks[3],
+            Mark::arrow(
+                mission::RIGHT_ARROW_AT,
+                MISSION_ARROW_SIZE,
+                Direction::Right,
+                Role::Urgent,
+                Some("Area 29 (29-3)".to_owned()),
+            )
+            .with_anchor(Anchor::Middle)
+        );
+    }
+
+    #[test]
+    fn for_mission_reached_highlights_top3_with_ranks_and_direction_arrows() {
+        use crate::work::{Farm, NextStage};
+
+        let visible = sample_mission_stages(28, &[1, 2, 3, 4]);
+        let seen = MissionSeen {
+            area: 28,
+            tab: MissionTab::Normal,
+            stages: visible.clone(),
+        };
+        let farm = Farm {
+            multiplier: 2,
+            runs: 0,
+            ap: 0,
+            stages: Vec::new(),
+            next: vec![
+                NextStage {
+                    name: "28-3".to_owned(),
+                    slots: vec!["帽子".to_owned()],
+                },
+                NextStage {
+                    name: "29-1".to_owned(),
+                    slots: vec!["靴".to_owned()],
+                },
+                NextStage {
+                    name: "28-1".to_owned(),
+                    slots: vec!["手袋".to_owned()],
+                },
+                // 4th entry must be ignored (Top 3 only).
+                NextStage {
+                    name: "28-4".to_owned(),
+                    slots: vec!["時計".to_owned()],
+                },
+            ],
+        };
+
+        let marks = for_mission(&seen, Some(&farm));
+        assert_eq!(marks.len(), 3, "#3 28-1, #1 28-3, and > arrow for #2 29-1");
+        assert_eq!(
+            marks[0],
+            Mark::ranked_frame(visible[0].enter_button, Shape::Slanted, Role::Good, 3)
+                .with_anchor(Anchor::Middle)
+        );
+        assert_eq!(
+            marks[1],
+            Mark::ranked_frame(visible[2].enter_button, Shape::Slanted, Role::Pick, 1)
+                .with_anchor(Anchor::Middle)
+        );
+        assert_eq!(
+            marks[2],
+            Mark::arrow(
+                mission::RIGHT_ARROW_AT,
+                MISSION_ARROW_SIZE,
+                Direction::Right,
+                Role::Warn,
+                Some("#2 29-1".to_owned()),
+            )
+            .with_anchor(Anchor::Middle)
+        );
+    }
+
+    #[test]
+    fn for_mission_all_targets_in_current_area_emits_no_arrows_and_hard_tab_emits_nothing() {
+        use crate::work::{Farm, FarmStage, NextStage};
+
+        let visible = sample_mission_stages(28, &[1, 2, 3]);
+        let normal_seen = MissionSeen {
+            area: 28,
+            tab: MissionTab::Normal,
+            stages: visible.clone(),
+        };
+        let hard_seen = MissionSeen {
+            area: 28,
+            tab: MissionTab::Hard,
+            stages: visible.clone(),
+        };
+        let farm = Farm {
+            multiplier: 2,
+            runs: 5,
+            ap: 50,
+            stages: vec![FarmStage {
+                name: "28-2".to_owned(),
+                runs: 5,
+                ap: 50,
+                slots: vec!["帽子".to_owned()],
+            }],
+            next: vec![NextStage {
+                name: "28-1".to_owned(),
+                slots: vec!["靴".to_owned()],
+            }],
+        };
+
+        let normal_marks = for_mission(&normal_seen, Some(&farm));
+        assert_eq!(
+            normal_marks,
+            vec![
+                Mark::frame(visible[1].enter_button, Shape::Slanted, Role::Urgent)
+                    .with_anchor(Anchor::Middle)
+            ],
+            "no arrows when all targets are in current area"
+        );
+        assert!(
+            for_mission(&hard_seen, Some(&farm)).is_empty(),
+            "Hard tab produces empty marks"
+        );
+        assert!(
+            for_mission(&normal_seen, None).is_empty(),
+            "missing farm plan produces empty marks"
         );
     }
 }

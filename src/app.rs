@@ -23,6 +23,7 @@ use crate::{
     keep::{self, Kept, ReadAt, now},
     kinds::Kinds,
     live::{DataCounts, LiveState},
+    mission::MissionSeen,
     overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
     scrimmage::ScrimmageSeen,
@@ -284,7 +285,10 @@ impl Snapshot {
             Update::Phone(link) => return self.phone = link,
             Update::Cast(cast) => return self.cast = cast,
             Update::Place(place) => return self.place = place,
-            Update::ShopView(_) | Update::Scrimmage(_) | Update::Commission(_) => return,
+            Update::ShopView(_)
+            | Update::Scrimmage(_)
+            | Update::Commission(_)
+            | Update::Mission(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -367,6 +371,7 @@ pub struct Live {
     pub shop_view: Option<ShopView>,
     pub scrimmage: Option<ScrimmageSeen>,
     pub commission: Option<CommissionSeen>,
+    pub mission: Option<MissionSeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -379,6 +384,7 @@ impl Live {
             shop_view: None,
             scrimmage: None,
             commission: None,
+            mission: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
@@ -491,6 +497,7 @@ impl Core {
                     live.shop_view = None;
                     live.scrimmage = None;
                     live.commission = None;
+                    live.mission = None;
                 }
                 drop(live);
                 self.refresh_overlay();
@@ -512,6 +519,12 @@ impl Core {
                 }
                 if place != Some(Place::Screen(crate::commission::TITLE)) {
                     live.commission = None;
+                }
+                // Keep `live.mission` when `place == None` (the 任務 screen has no `Place`
+                // whenever no campaign is active); clear it only when entering another named
+                // screen.
+                if matches!(place, Some(p) if p != Place::Screen(crate::mission::NORMAL_SCREEN)) {
+                    live.mission = None;
                 }
                 drop(live);
                 self.refresh_overlay();
@@ -535,6 +548,13 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.commission = seen;
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::Mission(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.mission = seen;
                 drop(live);
                 self.refresh_overlay();
             }
@@ -584,10 +604,12 @@ impl Core {
             let shop_view = live.shop_view.clone();
             let scrimmage = live.scrimmage.clone();
             let commission = live.commission.clone();
+            let mission = live.mission.clone();
             *live = Live::from_snapshot(snapshot);
             live.shop_view = shop_view;
             live.scrimmage = scrimmage;
             live.commission = commission;
+            live.mission = mission;
         }
         drop(guard);
         self.live_state.set_counts(counts);
@@ -720,6 +742,7 @@ impl Core {
                 live.shop_view = None;
                 live.scrimmage = None;
                 live.commission = None;
+                live.mission = None;
             } else if matches!(live.status, Status::Paused) {
                 live.status = if self.live_state.snapshot().window.found {
                     Status::OtherScreen
@@ -827,6 +850,7 @@ impl Core {
             live.shop_view.as_ref(),
             live.scrimmage.as_ref(),
             live.commission.as_ref(),
+            live.mission.as_ref(),
         )
     }
 
@@ -858,6 +882,17 @@ impl Core {
             return;
         }
         live.commission = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed 任務 (Mission) screen and refreshes the overlay.
+    pub fn set_mission_seen(&self, seen: Option<MissionSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.mission == seen {
+            return;
+        }
+        live.mission = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -1504,6 +1539,162 @@ mod tests {
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
         assert_eq!(core.overlay_marks(), Vec::new());
         assert_eq!(core.live().commission, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_mission_seen(area: u32, tab: crate::mission::MissionTab, dy: f32) -> MissionSeen {
+        use crate::mission::VisibleStage;
+        MissionSeen {
+            area,
+            tab,
+            stages: [1, 2]
+                .into_iter()
+                .enumerate()
+                .map(|(i, stage)| {
+                    let y0 = 374.0 + i as f32 * 148.0 + dy;
+                    VisibleStage {
+                        area,
+                        stage,
+                        name: format!("{area}-{stage}"),
+                        enter_button: (1596.0, y0, 1755.0, y0 + 95.0),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn seed_unmet_mission_farm(core: &Core) {
+        use crate::work::{Farm, FarmStage};
+        core.update(|snapshot, _| {
+            snapshot.work.farm = Some(Farm {
+                multiplier: 2,
+                runs: 20,
+                ap: 200,
+                stages: ["26-1", "28-2", "29-1"]
+                    .into_iter()
+                    .map(|name| FarmStage {
+                        name: name.to_owned(),
+                        runs: 5,
+                        ap: 50,
+                        slots: vec!["帽子".to_owned()],
+                    })
+                    .collect(),
+                next: Vec::new(),
+            });
+        });
+    }
+
+    #[test]
+    fn core_mission_overlay_tracks_scroll_without_gpui_repaint_and_handles_tabs_and_gating() {
+        use crate::{
+            guide::{Direction, Mark, Role},
+            mission::MissionTab,
+            work::{Farm, NextStage},
+        };
+
+        let (core, dir, mut rx) = shop_overlay_test_core("mission", &Kept::default());
+        seed_unmet_mission_farm(&core);
+        while rx.try_recv().is_ok() {}
+
+        // Enter Area 28 Normal (even with Place == None / no campaign active).
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Mission(Some(sample_mission_seen(
+                28,
+                MissionTab::Normal,
+                0.0,
+            )))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Update::Mission must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            let marks = core.overlay_marks();
+            assert_eq!(marks.len(), 3, "28-2 frame + < arrow + > arrow");
+            assert!(matches!(
+                (&marks[0], &marks[1], &marks[2]),
+                (
+                    Mark::Frame {
+                        role: Role::Urgent,
+                        rank: None,
+                        ..
+                    },
+                    Mark::Arrow {
+                        direction: Direction::Left,
+                        ..
+                    },
+                    Mark::Arrow {
+                        direction: Direction::Right,
+                        ..
+                    },
+                )
+            ));
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Scroll update shifts button rect without triggering GPUI repaint.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Mission(Some(sample_mission_seen(
+                28,
+                MissionTab::Normal,
+                -42.0,
+            )))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Mission scroll update must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            assert!(matches!(
+                core.overlay_marks()[0],
+                Mark::Frame { area, .. } if (area.1 - 480.0).abs() < 0.1
+            ));
+        }
+
+        // Place(None) (no campaign) must NOT clear active mission overlay.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 3);
+        }
+
+        // Snapshot update transitioning to golden ratio reached refreshes marks to Top 3 ranked.
+        core.update(|snapshot, _| {
+            snapshot.work.farm = Some(Farm {
+                multiplier: 2,
+                runs: 0,
+                ap: 0,
+                stages: Vec::new(),
+                next: ["28-1", "28-2"]
+                    .into_iter()
+                    .map(|name| NextStage {
+                        name: name.to_owned(),
+                        slots: vec!["帽子".to_owned()],
+                    })
+                    .collect(),
+            });
+        });
+        if cfg!(windows) {
+            let marks = core.overlay_marks();
+            assert_eq!(marks.len(), 2, "Top 2 visible in Area 28, no arrows");
+            assert!(matches!(marks[0], Mark::Frame { rank: Some(1), .. }));
+            assert!(matches!(marks[1], Mark::Frame { rank: Some(2), .. }));
+        }
+
+        // Hard tab and leaving mission screen both clear all overlay marks immediately.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Mission(Some(sample_mission_seen(
+                28,
+                MissionTab::Hard,
+                0.0,
+            )))),
+        );
+        assert_eq!(core.overlay_marks(), Vec::new(), "Hard tab clears marks");
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Mission(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,7 +21,7 @@ use std::path::Path;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 use aoi::{
-    Recognizer, campaign, commission, credit, grid, schedule,
+    Recognizer, campaign, commission, credit, grid, mission, schedule,
     screen::{self, Region},
     scrimmage, shop, student, title,
 };
@@ -63,6 +63,7 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("room") => vec![schedule::ROOM_AREA],
         Some("scrimmage") => scrimmage::areas(),
         Some("commission") => commission::areas(),
+        Some("mission") => mission::areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
@@ -145,13 +146,14 @@ fn main() {
                 "room",
                 "scrimmage",
                 "commission",
+                "mission",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -263,6 +265,29 @@ fn verify_with_recognizer(
                 title::ink(read),
                 "{from}'s title reads otherwise once masked"
             );
+        }
+        Some("mission") => {
+            let (whole_title, part_title) = (title::ink(image), title::ink(read));
+            assert!(whole_title.is_some(), "{from} shows no title");
+            assert_eq!(whole_title, part_title, "{from} title reads otherwise");
+            assert_eq!(
+                campaign::label(image),
+                campaign::label(read),
+                "{from}'s campaign label reads otherwise"
+            );
+            for t in &campaign::TEXTS {
+                assert_eq!(
+                    campaign::text(image, t.to),
+                    campaign::text(read, t.to),
+                    "{from}'s campaign text reads otherwise"
+                );
+            }
+            let (whole, part) = (
+                recognizer.read_mission(image),
+                recognizer.read_mission(read),
+            );
+            assert!(whole.is_some(), "{from} is no mission screen");
+            assert_eq!(whole, part, "{from} reads otherwise once masked");
         }
         _ => {
             let (whole, part) = (

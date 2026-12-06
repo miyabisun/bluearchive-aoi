@@ -666,6 +666,15 @@ mod win {
         text: &'a str,
     }
 
+    #[derive(Clone, Copy)]
+    struct ArrowSpec<'a> {
+        pos: (f32, f32),
+        size: f32,
+        direction: Direction,
+        role: Role,
+        label: Option<&'a str>,
+    }
+
     /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
     /// `DirectComposition` swapchain and the offscreen MCP/test render target.
     pub(crate) struct D2DRenderer {
@@ -940,12 +949,14 @@ mod win {
                     } => {
                         let pos = vp.point(*at, *anchor);
                         self.draw_arrow(
-                            pos,
-                            *size * vp.scale,
-                            *direction,
-                            *role,
-                            label.as_deref(),
-                            vp.scale,
+                            ArrowSpec {
+                                pos,
+                                size: *size * vp.scale,
+                                direction: *direction,
+                                role: *role,
+                                label: label.as_deref(),
+                            },
+                            vp,
                         );
                     }
                 }
@@ -1423,15 +1434,15 @@ mod win {
             }
         }
 
-        fn draw_arrow(
-            &mut self,
-            (cx, cy): (f32, f32),
-            size: f32,
-            direction: Direction,
-            role: Role,
-            label: Option<&str>,
-            scale: f32,
-        ) {
+        fn draw_arrow(&mut self, spec: ArrowSpec<'_>, vp: &Viewport) {
+            let ArrowSpec {
+                pos: (cx, cy),
+                size,
+                direction,
+                role,
+                label,
+            } = spec;
+            let scale = vp.scale;
             let sz = size.max(20.0);
             let rgb = role_rgb(role);
             if let Ok(geom) = self.create_chevron_geometry(cx, cy, sz, direction) {
@@ -1460,10 +1471,18 @@ mod win {
                 && !text.is_empty()
             {
                 let plate_h = (32.0 * scale).max(20.0);
+                let edge_margin = (10.0 * scale).max(4.0);
                 let (px, py, align) = match direction {
-                    Direction::Left | Direction::Right => {
-                        (cx, cy + sz * 0.56 + plate_h * 0.5, Align::Center)
-                    }
+                    Direction::Left => (
+                        (cx - sz * 0.65).max(edge_margin),
+                        cy + sz * 0.56 + plate_h * 0.5,
+                        Align::Left,
+                    ),
+                    Direction::Right => (
+                        (cx + sz * 0.65).min(vp.width as f32 - edge_margin),
+                        cy + sz * 0.56 + plate_h * 0.5,
+                        Align::Right,
+                    ),
                     Direction::Up => (cx, cy + sz * 0.56 + plate_h * 0.5, Align::Center),
                     Direction::Down => (cx, cy - sz * 0.56 - plate_h * 0.5, Align::Center),
                 };

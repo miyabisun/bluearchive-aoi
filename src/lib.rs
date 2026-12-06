@@ -28,6 +28,7 @@ pub mod keep;
 pub mod kinds;
 pub mod ledger;
 pub mod live;
+pub mod mission;
 mod order;
 pub mod overlay;
 pub mod plan;
@@ -1230,6 +1231,24 @@ impl Recognizer {
         commission::read_after_title(image, texts.fonts())
     }
 
+    /// Reads the 任務 (Mission) screen state (Area number, Normal/Hard tab, and visible
+    /// stage rows with their `入場` button rectangles), regardless of whether a campaign is
+    /// active.
+    pub fn read_mission(&self, image: &RgbImage) -> Option<mission::MissionSeen> {
+        let texts = self.texts(image);
+        mission::read(image, &texts.glyphs, texts.fonts())
+    }
+
+    /// Reads the 任務 (Mission) screen state when the top-left title has already been
+    /// matched as `"任務"`.
+    pub(crate) fn read_mission_after_title(
+        &self,
+        image: &RgbImage,
+    ) -> Option<mission::MissionSeen> {
+        let texts = self.texts(image);
+        mission::read_after_title(image, texts.fonts())
+    }
+
     /// The schedule's location the chosen screen names (see `schedule::named`).
     pub fn read_location(&self, image: &RgbImage) -> Option<&'static schedule::Location> {
         schedule::named(image, &self.texts(image).glyphs)
@@ -1274,10 +1293,10 @@ impl Recognizer {
         scores[0].max(scores[1]) >= LIST_TITLE_GATE || scores[2] >= screen::TITLE_MATCH
     }
 
-    /// Reads only the raw top-left title word from a top-bar strip ROI (`norm_w` wide).
-    #[cfg(windows)]
-    pub(crate) fn read_title_raw(&self, top_strip: &RgbImage) -> Option<&'static str> {
-        title::read_raw(top_strip, &self.texts(top_strip).glyphs)
+    /// Reads only the raw top-left title word without inspecting lower screen regions
+    /// (works on both full frames and top-bar strip ROIs).
+    pub fn read_title_raw(&self, image: &RgbImage) -> Option<&'static str> {
+        title::read_raw(image, &self.texts(image).glyphs)
     }
 
     /// Reads the schedule dialog's first room from a cropped `ROOM_AREA` ROI drawn at width
