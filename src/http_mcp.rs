@@ -232,7 +232,7 @@ impl McpRouter {
                 "name": "bluearchive-aoi",
                 "version": app::VERSION,
             },
-            "instructions": "実行中の Aoi からブルーアーカイブのウィンドウ捕捉状態（取り込み元・矩形・前面状態・認識画面・Place・診断情報）およびゲーム画面・オーバーレイ合成画面・Aoi 本体ウィンドウのスクリーンショットをオンデマンド取得できます。",
+            "instructions": "実行中の Aoi からブルーアーカイブのウィンドウ捕捉状態・認識画面・オンデマンドスクリーンショットを取得し、Aoi 本体の画面状態把握・集計データ参照・UI 操作（タブ切替・アコーディオン開閉・一時停止・育成計画操作・予約切替・設定変更・エクスポート）をライブで行えます。",
         })
     }
 
@@ -870,6 +870,24 @@ pub fn start(port: PortConfig, router: Arc<McpRouter>) -> Result<Option<ServerHa
 pub fn start_live_default(live: LiveState) -> Option<ServerHandle> {
     let config = PortConfig::from_env();
     let router = Arc::new(McpRouter::new().with_provider(Arc::new(LiveTools::new(live))));
+    match start(config, router) {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("[aoi-mcp] {err}");
+            None
+        }
+    }
+}
+
+/// Starts Aoi's full local HTTP MCP server (`LiveTools` + `UiTools`) using `AOI_MCP_PORT`.
+/// Bind failures are logged to stderr and return `None` so the GUI never crashes.
+pub fn start_app_default(live: LiveState, ui_bridge: crate::ui::UiBridge) -> Option<ServerHandle> {
+    let config = PortConfig::from_env();
+    let router = Arc::new(
+        McpRouter::new()
+            .with_provider(Arc::new(LiveTools::new(live)))
+            .with_provider(Arc::new(crate::ui::UiTools::new(ui_bridge))),
+    );
     match start(config, router) {
         Ok(handle) => handle,
         Err(err) => {

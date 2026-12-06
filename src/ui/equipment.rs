@@ -27,6 +27,14 @@ impl Sub {
         (Self::Blueprints, "設計図"),
         (Self::Enhancements, "強化素材"),
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Blueprints => "blueprints",
+            Self::Enhancements => "enhancements",
+        }
+    }
 }
 
 /// What the equipment tab tells before anything of its list is read.

@@ -63,12 +63,9 @@ impl Aoi {
         })
     }
 
-    /// Reads the game from `feed` from now on, kept for the next start: the others are let
-    /// go (a phone disconnected, the wait for a stream ended), and the one chosen started
-    /// where it has not been (a phone paired or connected, a stream waited for).
-    fn choose_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
-        self.settings.feed = Some(feed);
-        self.keep_settings();
+    /// Switches capture transport side effects to `feed`, stopping inactive links and starting
+    /// the selected one where needed.
+    pub(super) fn apply_feed(&self, feed: Feed) {
         let phone_on = matches!(
             self.live.phone,
             Link::Pairing { .. } | Link::Searching { .. } | Link::Allowing | Link::Streaming { .. }
@@ -96,6 +93,15 @@ impl Aoi {
                 }
             }
         }
+    }
+
+    /// Reads the game from `feed` from now on, kept for the next start: the others are let
+    /// go (a phone disconnected, the wait for a stream ended), and the one chosen started
+    /// where it has not been (a phone paired or connected, a stream waited for).
+    fn choose_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
+        self.settings.feed = Some(feed);
+        self.keep_settings();
+        self.apply_feed(feed);
         cx.notify();
     }
 

@@ -14,6 +14,23 @@ use super::{
 };
 use crate::{plan::Target, view};
 
+/// Sort direction for the students table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortDir {
+    #[default]
+    Desc,
+    Asc,
+}
+
+impl SortDir {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Desc => "desc",
+            Self::Asc => "asc",
+        }
+    }
+}
+
 /// The columns after the name, each ordering the table by its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
@@ -36,6 +53,30 @@ impl Column {
         (Self::Ability, "能力解放", false),
         (Self::Bond, "絆", true),
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Level => "level",
+            Self::Star => "star",
+            Self::Skills => "skills",
+            Self::Equipment => "equipment",
+            Self::Gear => "gear",
+            Self::Ability => "ability",
+            Self::Bond => "bond",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Level => "Lv",
+            Self::Star => "星",
+            Self::Skills => "スキル",
+            Self::Equipment => "装備",
+            Self::Gear => "愛用品",
+            Self::Ability => "能力解放",
+            Self::Bond => "絆",
+        }
+    }
 
     pub fn key(self) -> view::StudentColumn {
         match self {
@@ -84,7 +125,8 @@ impl Aoi {
         }
         let query = self.query.read(cx).text().to_owned();
         let found = view::filter_rows(&self.shown.students, &query);
-        let shown = view::sort_students(found, self.sort_by.key());
+        let shown =
+            view::sort_students_by(found, self.sort_by.key(), self.sort_dir == SortDir::Asc);
         let search = super::search(theme, &self.query, window, cx);
         if shown.is_empty() {
             return div()
@@ -128,6 +170,7 @@ impl Aoi {
             px(40.),
         ];
         let sort_by = self.sort_by;
+        let sort_dir = self.sort_dir;
         let head = div()
             .flex()
             .items_center()
@@ -144,11 +187,19 @@ impl Aoi {
                     .enumerate()
                     .map(|(i, (column, label, num))| {
                         let sorted = sort_by == column;
+                        let dir_label = match sort_dir {
+                            SortDir::Desc => "降順",
+                            SortDir::Asc => "昇順",
+                        };
+                        let arrow = match sort_dir {
+                            SortDir::Desc => "▼",
+                            SortDir::Asc => "▲",
+                        };
                         div()
                             .id(SharedString::from(format!("sort-{label}")))
                             .role(Role::ColumnHeader)
                             .aria_label(label)
-                            .when(sorted, |h| h.aria_description("降順"))
+                            .when(sorted, |h| h.aria_description(dir_label))
                             .tab_stop(true)
                             .w(widths[i + 1])
                             .flex_none()
@@ -163,10 +214,18 @@ impl Aoi {
                             })
                             .child(text(label))
                             .when(sorted, |h| {
-                                h.child(div().ml(px(2.)).text_size(FS_CAPTION).child("▼"))
+                                h.child(div().ml(px(2.)).text_size(FS_CAPTION).child(arrow))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sort_by = column;
+                                if this.sort_by == column {
+                                    this.sort_dir = match this.sort_dir {
+                                        SortDir::Desc => SortDir::Asc,
+                                        SortDir::Asc => SortDir::Desc,
+                                    };
+                                } else {
+                                    this.sort_by = column;
+                                    this.sort_dir = SortDir::Desc;
+                                }
                                 cx.notify();
                             }))
                     }),

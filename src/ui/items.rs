@@ -30,6 +30,15 @@ impl Sub {
         (Self::Ooparts, "オーパーツ"),
         (Self::Currency, "通貨等"),
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Skills => "skills",
+            Self::Ooparts => "ooparts",
+            Self::Currency => "currency",
+        }
+    }
 }
 
 /// What the item tab tells before anything of its list is read.

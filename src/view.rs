@@ -62,7 +62,7 @@ pub enum Tone {
 
 /// Folds full-width forms, case and hiragana (into katakana) so a query matches
 /// however it is typed: the IME gives hiragana, the names are in katakana.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     ComposingNormalizerBorrowed::new_nfkc()
         .normalize(text)
         .to_lowercase()
@@ -537,17 +537,32 @@ pub fn sort_students<'a>(
     rows: impl IntoIterator<Item = &'a StudentRow>,
     column: StudentColumn,
 ) -> Vec<&'a StudentRow> {
-    let order = [
-        column,
+    sort_students_by(rows, column, false)
+}
+
+/// The students ordered by `column` (`ascending`: lowest first, otherwise highest first),
+/// with unread values always last; ties go by level, then star, then bond (highest first).
+pub fn sort_students_by<'a>(
+    rows: impl IntoIterator<Item = &'a StudentRow>,
+    column: StudentColumn,
+    ascending: bool,
+) -> Vec<&'a StudentRow> {
+    let ties = [
         StudentColumn::Level,
         StudentColumn::Star,
         StudentColumn::Bond,
     ];
     let mut rows: Vec<&StudentRow> = rows.into_iter().collect();
-    // `None` sorts below every `Some`: reversed, it comes last.
     rows.sort_by_key(|r| {
+        let primary = student_key(&r.training, column);
+        let primary_key = match primary {
+            Some((a, b)) if ascending => (false, a, b),
+            Some((a, b)) => (false, u32::MAX - a, u32::MAX - b),
+            None => (true, 0, 0),
+        };
         (
-            order.map(|column| std::cmp::Reverse(student_key(&r.training, column))),
+            primary_key,
+            ties.map(|col| std::cmp::Reverse(student_key(&r.training, col))),
             r.id,
         )
     });

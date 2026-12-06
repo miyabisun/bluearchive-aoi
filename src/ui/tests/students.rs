@@ -161,6 +161,13 @@ fn orders_students_by_level_star_and_bond_or_by_the_column_chosen(cx: &mut TestA
     assert_eq!(order(vcx), ["ホシノ", "アル", "ミカ", "ヒナ"], "by star");
     click(vcx, "text:絆");
     assert_eq!(order(vcx), ["ヒナ", "アル", "ミカ", "ホシノ"], "by bond");
+    // Clicking the active sort column again toggles ascending order.
+    click(vcx, "text:絆");
+    assert_eq!(
+        order(vcx),
+        ["ホシノ", "ミカ", "ヒナ", "アル"],
+        "by bond ascending"
+    );
 }
 
 #[gpui::test]

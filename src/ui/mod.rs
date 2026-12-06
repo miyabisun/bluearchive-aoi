@@ -10,6 +10,7 @@ mod dialogs;
 mod equipment;
 pub mod icons;
 mod items;
+pub mod mcp;
 mod parts;
 mod plan;
 mod setup;
@@ -26,6 +27,8 @@ pub mod text_input;
 pub mod theme;
 mod widgets;
 mod work;
+
+pub use mcp::{UiBridge, UiCommand, UiCommandReceiver, UiTools};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -101,7 +104,7 @@ impl Tab {
         }
     }
 
-    fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Self::Items => "items",
             Self::Equipment => "equipment",
@@ -180,6 +183,7 @@ pub struct Aoi {
     cursor_shown: bool,
     query: Entity<TextInput>,
     sort_by: students::Column,
+    sort_dir: students::SortDir,
     /// The last export: the path, or why it failed.
     exported: Option<Result<String, String>>,
     update: Option<UpdateState>,
@@ -206,6 +210,7 @@ pub struct Aoi {
     /// Keeps the window's place once it stops moving (see `PLACE_SETTLES`).
     keeping_place: Option<Task<()>>,
     _changes: Task<()>,
+    ui_mcp_task: Option<Task<()>>,
 }
 
 impl Aoi {
@@ -257,6 +262,7 @@ impl Aoi {
             cursor_shown,
             query,
             sort_by: students::Column::Level,
+            sort_dir: students::SortDir::Desc,
             exported: None,
             update: None,
             updates: Updates::default(),
@@ -274,6 +280,7 @@ impl Aoi {
             repeating: None,
             keeping_place: None,
             _changes: changes,
+            ui_mcp_task: None,
         }
     }
 
@@ -847,6 +854,17 @@ pub fn open(
     settings: Settings,
     cx: &mut App,
 ) -> gpui::WindowHandle<Aoi> {
+    open_with_bridge(core, changes, settings, None, cx)
+}
+
+/// Opens the window with an optional `UiCommandReceiver` attached for live HTTP MCP control.
+pub fn open_with_bridge(
+    core: Arc<Core>,
+    changes: mpsc::UnboundedReceiver<()>,
+    settings: Settings,
+    ui_receiver: Option<UiCommandReceiver>,
+    cx: &mut App,
+) -> gpui::WindowHandle<Aoi> {
     let displays: Vec<_> = cx
         .displays()
         .iter()
@@ -876,7 +894,13 @@ pub fn open(
         |window, cx| {
             core.live_state().set_aoi_window_hwnd(window_hwnd(window));
             cx.set_global(Theme::chosen(settings.theme, window.appearance()));
-            let aoi = cx.new(|cx| Aoi::new(core, changes, settings, window, cx));
+            let aoi = cx.new(|cx| {
+                let mut aoi = Aoi::new(core, changes, settings, window, cx);
+                if let Some(receiver) = ui_receiver {
+                    aoi.attach_ui_bridge(receiver, window, cx);
+                }
+                aoi
+            });
             aoi.focus_handle(cx).focus(window, cx);
             aoi
         },
@@ -900,11 +924,15 @@ pub fn run(recognizer: Arc<Recognizer>, places: Places) {
             let core = Arc::new(Core::new(recognizer, places, &kept, trouble, changed, true));
             core.watch(kept, phone_dir);
             let live_state = core.live_state();
-            let mcp_server =
-                std::sync::Mutex::new(crate::http_mcp::start_live_default(live_state.clone()));
-            let _ = open(core, changes, settings, cx);
+            let (ui_bridge, ui_receiver) = UiBridge::new();
+            let mcp_server = std::sync::Mutex::new(crate::http_mcp::start_app_default(
+                live_state.clone(),
+                ui_bridge.clone(),
+            ));
+            let _ = open_with_bridge(core, changes, settings, Some(ui_receiver), cx);
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    ui_bridge.close();
                     live_state.set_aoi_window_hwnd(None);
                     if let Ok(mut guard) = mcp_server.lock() {
                         guard.take();

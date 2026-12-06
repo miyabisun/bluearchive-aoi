@@ -620,9 +620,27 @@ impl Core {
         keep::save(&self.places.state, &kept)
     }
 
+    /// Whether reading is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.live_state.snapshot().paused || matches!(self.live().status, Status::Paused)
+    }
+
     /// Pauses reading the game, or resumes it; the status tells which.
     pub fn set_paused(&self, paused: bool) {
         self.live_state.set_paused(paused);
+        {
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            if paused {
+                live.status = Status::Paused;
+            } else if matches!(live.status, Status::Paused) {
+                live.status = if self.live_state.snapshot().window.found {
+                    Status::OtherScreen
+                } else {
+                    Status::NoGame
+                };
+            }
+        }
+        let _ = self.changed.unbounded_send(());
         if let Some(watcher) = self.watcher.get() {
             watcher.pause(paused);
         }
