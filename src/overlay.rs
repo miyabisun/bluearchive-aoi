@@ -2,8 +2,8 @@
 //!
 //! Renders Tactical HUD `guide::Mark` primitives directly on the GPU via Direct3D 11, DXGI
 //! composition swapchain (`DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`),
-//! `DirectComposition` (`WS_EX_NOREDIRECTIONBITMAP`, zero GDI redirection surface), Direct2D, and
-//! DirectWrite.
+//! `DirectComposition` (`WS_EX_NOREDIRECTIONBITMAP` with `WS_EX_LAYERED | WS_EX_TRANSPARENT`
+//! cross-process click-through and zero GDI redirection surface), Direct2D, and DirectWrite.
 //!
 //! The exact same Direct2D + DirectWrite renderer also powers on-demand offscreen rendering for
 //! MCP `capture_screenshot(target = "overlay")` and unit tests so live overlays and captured
@@ -520,8 +520,8 @@ mod win {
                 DispatchMessageW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
                 PeekMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
                 SetWindowPos, ShowWindow, TranslateMessage, WM_MOUSEACTIVATE, WM_NCHITTEST,
-                WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     };
@@ -1501,8 +1501,23 @@ mod win {
         }
     }
 
-    /// Click-through topmost transparent overlay window created with `WS_EX_NOREDIRECTIONBITMAP`
-    /// (zero GDI redirection surface, zero `WS_EX_LAYERED`).
+    /// Extended Win32 window styles for the click-through topmost `DirectComposition` overlay.
+    ///
+    /// Pairs `WS_EX_LAYERED | WS_EX_TRANSPARENT` so Windows routes mouse clicks, drags, and wheel
+    /// input through to underlying processes (`BlueArchive.exe`), while `WS_EX_NOREDIRECTIONBITMAP`
+    /// prevents GDI redirection surface allocation so `DirectComposition` composites directly.
+    pub(crate) const fn overlay_ex_style() -> u32 {
+        WS_EX_TOPMOST
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOREDIRECTIONBITMAP
+    }
+
+    /// Click-through topmost transparent overlay window created with
+    /// `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP` (cross-process
+    /// click-through with zero GDI redirection surface).
     pub(crate) struct OverlayWindow {
         hwnd: SYS_HWND,
         visible: bool,
@@ -1566,12 +1581,9 @@ mod win {
             }
             // SAFETY: `GetModuleHandleW(null)` returns the current module handle.
             let hinstance = unsafe { GetModuleHandleW(null()) };
-            let ex_style = WS_EX_TOPMOST
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOACTIVATE
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOREDIRECTIONBITMAP;
-            // SAFETY: Creating a popup DirectComposition host window without GDI redirection.
+            let ex_style = overlay_ex_style();
+            // SAFETY: Creating a click-through popup DirectComposition host window without GDI
+            // redirection.
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex_style,
@@ -2194,13 +2206,63 @@ mod win {
     }
 
     #[cfg(test)]
-    pub(crate) fn expected_no_redirection_flag() -> u32 {
-        WS_EX_NOREDIRECTIONBITMAP
+    pub(crate) fn expected_overlay_ex_style_flags() -> (u32, u32, u32, u32, u32, u32) {
+        (
+            WS_EX_TOPMOST,
+            WS_EX_LAYERED,
+            WS_EX_TRANSPARENT,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTIONBITMAP,
+        )
     }
 
+    /// Creates a temporary topmost popup window using `overlay_ex_style() & !WS_EX_LAYERED`
+    /// as a negative control in tests to verify omitting `WS_EX_LAYERED` breaks cross-thread
+    /// `WindowFromPoint` pass-through even with `WS_EX_TRANSPARENT` and `HTTRANSPARENT`.
     #[cfg(test)]
-    pub(crate) fn forbidden_layered_flag() -> u32 {
-        windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED
+    pub(crate) fn create_non_layered_control(
+        placement: OverlayPlacement,
+    ) -> Result<OverlayWindow, String> {
+        ensure_window_class()?;
+        // SAFETY: Physical-pixel coordinates match `OverlayWindow::create`.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        // SAFETY: `GetModuleHandleW(null)` returns the current module handle.
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let ex_style = overlay_ex_style() & !WS_EX_LAYERED;
+        // SAFETY: Creating a temporary non-layered control HWND on the test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                WINDOW_CLASS_UTF16.as_ptr(),
+                null(),
+                WS_POPUP,
+                placement.x,
+                placement.y,
+                placement.width as i32,
+                placement.height as i32,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(format!(
+                "CreateWindowExW(control) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut win = OverlayWindow {
+            hwnd,
+            visible: false,
+            placement: None,
+        };
+        win.show_at(placement);
+        win.pump_messages();
+        Ok(win)
     }
 
     #[cfg(test)]
@@ -2509,15 +2571,18 @@ mod tests {
     fn directcomposition_live_pipeline_renders_multiple_frames_and_resizes_cleanly() {
         let mut win = win::OverlayWindow::create().expect("DirectComposition overlay HWND creates");
         let ex_style = win::window_ex_style(&win);
-        assert_ne!(
-            ex_style & win::expected_no_redirection_flag(),
-            0,
-            "overlay HWND uses WS_EX_NOREDIRECTIONBITMAP"
+        let (topmost, layered, transparent, noactivate, toolwindow, noredir) =
+            win::expected_overlay_ex_style_flags();
+        let expected = topmost | layered | transparent | noactivate | toolwindow | noredir;
+        assert_eq!(
+            win::overlay_ex_style(),
+            expected,
+            "overlay_ex_style helper includes all click-through and DirectComposition flags"
         );
         assert_eq!(
-            ex_style & win::forbidden_layered_flag(),
-            0,
-            "overlay HWND must NOT use WS_EX_LAYERED"
+            ex_style & expected,
+            expected,
+            "live overlay HWND carries all click-through and DirectComposition extended styles"
         );
 
         let mut pipe = win::DirectCompositionPipeline::new(win.hwnd(), 1280, 720)
@@ -2842,5 +2907,213 @@ mod tests {
             ms_per_frame < 16.6,
             "8-mark GPU Direct2D frame render + Present should stay comfortably under 60fps budget (16.6 ms), got {ms_per_frame:.3} ms/frame"
         );
+    }
+
+    #[cfg(windows)]
+    struct ClickThroughBackdrop {
+        hwnd: isize,
+        tx_query: Option<std::sync::mpsc::Sender<(i32, i32)>>,
+        rx_hit: std::sync::mpsc::Receiver<isize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(windows)]
+    impl ClickThroughBackdrop {
+        fn query_point(&self, pt: (i32, i32)) -> isize {
+            self.tx_query
+                .as_ref()
+                .expect("backdrop channel open")
+                .send(pt)
+                .expect("send WindowFromPoint query");
+            self.rx_hit.recv().expect("receive WindowFromPoint result")
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ClickThroughBackdrop {
+        fn drop(&mut self) {
+            self.tx_query = None;
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_clickthrough_backdrop(placement: OverlayPlacement) -> ClickThroughBackdrop {
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc;
+        use std::thread;
+        use windows_sys::Win32::{
+            Foundation::{HWND as SYS_HWND, LPARAM, LRESULT, POINT, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+                WindowsAndMessaging::{
+                    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                    DispatchMessageW, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
+                    RegisterClassExW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+                    TranslateMessage, WM_MOUSEACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+                    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+                },
+            },
+        };
+
+        unsafe extern "system" fn backdrop_wnd_proc(
+            hwnd: SYS_HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_MOUSEACTIVATE {
+                return MA_NOACTIVATE as LRESULT;
+            }
+            // SAFETY: Forwarding messages to Windows' default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let (tx_ready, rx_ready) = mpsc::channel::<isize>();
+        let (tx_query, rx_query) = mpsc::channel::<(i32, i32)>();
+        let (tx_hit, rx_hit) = mpsc::channel::<isize>();
+        let handle = thread::spawn(move || {
+            let class_name: Vec<u16> = "AoiOverlayClickThroughBackdrop\0".encode_utf16().collect();
+            // SAFETY: Temporary non-activating test window on its own thread to exercise
+            // cross-thread / cross-process `WindowFromPoint` hit-testing.
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let hinst = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(backdrop_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: null_mut(),
+                };
+                let _ = RegisterClassExW(&raw const wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class_name.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    placement.x,
+                    placement.y,
+                    placement.width as i32,
+                    placement.height as i32,
+                    null_mut(),
+                    null_mut(),
+                    hinst,
+                    null(),
+                );
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    placement.x,
+                    placement.y,
+                    placement.width as i32,
+                    placement.height as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = tx_ready.send(hwnd as isize);
+                let mut msg = MSG::default();
+                loop {
+                    while PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&raw const msg);
+                        DispatchMessageW(&raw const msg);
+                    }
+                    match rx_query.try_recv() {
+                        Ok((x, y)) => {
+                            let hit = WindowFromPoint(POINT { x, y }) as isize;
+                            let _ = tx_hit.send(hit);
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let bg_hwnd = rx_ready.recv().expect("backdrop window created");
+        ClickThroughBackdrop {
+            hwnd: bg_hwnd,
+            tx_query: Some(tx_query),
+            rx_hit,
+            handle: Some(handle),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_window_passes_cross_thread_window_from_point_through() {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+
+        // SAFETY: Physical-pixel coordinates match `OverlayWindow::create`.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+
+        let placement = OverlayPlacement {
+            x: 60,
+            y: 60,
+            width: 320,
+            height: 200,
+        };
+        let probe_pt = (
+            placement.x + (placement.width as i32) / 2,
+            placement.y + (placement.height as i32) / 2,
+        );
+        let backdrop = spawn_clickthrough_backdrop(placement);
+        assert_ne!(backdrop.hwnd, 0, "backdrop test HWND must be non-null");
+
+        // Negative control: omitting WS_EX_LAYERED intercepts cross-thread WindowFromPoint
+        // even when WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP and HTTRANSPARENT are set.
+        let non_layered =
+            win::create_non_layered_control(placement).expect("non-layered control window creates");
+        let non_layered_hwnd = non_layered.hwnd().0 as isize;
+        assert_eq!(
+            backdrop.query_point(probe_pt),
+            non_layered_hwnd,
+            "omitting WS_EX_LAYERED intercepts cross-thread WindowFromPoint"
+        );
+        drop(non_layered);
+
+        let mut win = win::OverlayWindow::create().expect("overlay window creates");
+        let overlay_hwnd = win.hwnd().0 as isize;
+        let mut pipe =
+            win::DirectCompositionPipeline::new(win.hwnd(), placement.width, placement.height)
+                .expect("DirectComposition pipeline initializes on layered overlay HWND");
+        pipe.render_and_present(&[Mark::plate(
+            (960.0, 540.0),
+            64.0,
+            Align::Center,
+            Role::Recommend,
+            "HUD",
+        )])
+        .expect("render and present succeeds");
+        win.show_at(placement);
+        win.pump_messages();
+
+        let hit = backdrop.query_point(probe_pt);
+        assert_ne!(
+            hit, overlay_hwnd,
+            "click-through overlay HWND must never intercept cross-thread WindowFromPoint"
+        );
+        assert_eq!(
+            hit, backdrop.hwnd,
+            "WindowFromPoint passes directly through the DirectComposition overlay to the underlying window"
+        );
+
+        win.hide();
+        drop(pipe);
+        drop(win);
+        drop(backdrop);
     }
 }
