@@ -62,6 +62,27 @@ pub const TICKET_COUNT: Area = Area {
     anchor: Anchor::Top,
 };
 
+/// White header strip containing `保有チケット X/Y` inside the left academy info card on
+/// Scrimmage Stage List screens (below the academy name and above the academy illustration),
+/// measured on 2026-12-07 across live Trinity/Gehenna/Millennium captures (2354x1324 -> 1920x1080):
+/// `保有チケット` ends at `x = 374` (`0.346`), `0/6` spans `x = 399..443, y = 283..305`.
+pub const STAGE_TICKET_PILL: Area = Area {
+    from_right: false,
+    x: (0.140, 0.560),
+    y: (0.250, 0.296),
+    anchor: Anchor::Middle,
+};
+
+/// Numeric `X/Y` portion inside `STAGE_TICKET_PILL` on Scrimmage Stage List screens,
+/// expanded horizontally for 2-digit counts (`12/6`, `10/10`) while staying clear of `ト`
+/// (`x <= 0.346`) and vertical borders (`y = 283..305` in 1080p -> `0.262..0.282`).
+pub const STAGE_TICKET_COUNT: Area = Area {
+    from_right: false,
+    x: (0.356, 0.455),
+    y: (0.252, 0.294),
+    anchor: Anchor::Middle,
+};
+
 /// Right-hand panel region kept by `mask_fixture` for scrimmage fixtures (covers the
 /// `Academy Select` navy header bar, all 3 academy cards, and stage list rows A-D).
 pub const RIGHT_PANEL: Area = Area {
@@ -84,9 +105,12 @@ pub const ACADEMY_CARDS: [RefArea; 3] = [
 /// measured on `title-gakuen-koryukai-2370.png`: `(957.6, 117.5)-(1918.4, 202.6)`.
 const HEADER_BAR: RefArea = (965.0, 125.0, 1910.0, 198.0);
 
-/// Italic slant compensation for the `X/Y` ticket digits (`tan(12.5 deg) ≈ 0.22`).
+/// Italic slant compensation for Academy Select's `X/Y` ticket digits (`tan(12.5 deg) ≈ 0.22`).
 /// Measured on `title-gakuen-koryukai-2370.png`: `0` shifts 6.5 px across 28 px height (0.232).
 const TICKET_SKEW: f32 = 0.22;
+
+/// Stage List's `X/Y` ticket counter inside the left card is upright sans-serif (`skew = 0.0`).
+const STAGE_TICKET_SKEW: f32 = 0.0;
 
 /// Minimum share of bright neutral pill background pixels inside `TICKET_PILL`.
 const PILL_WHITE_MIN: f32 = 0.40;
@@ -94,23 +118,52 @@ const PILL_WHITE_MIN: f32 = 0.40;
 /// Minimum ratio of dark navy pixels inside `HEADER_BAR` on Academy Select.
 const HEADER_NAVY_MIN: f32 = 0.40;
 
-/// Stage List right-side `入場` button search band in 1920x1080 reference coordinates.
-/// Measured on `event-stages.png`: buttons sit at `x: 1605..1779`; Scrimmage right panel
-/// extends to `x ≈ 1861`, so `1480..1890` covers both layouts dynamically.
-const STAGE_BTN_X_MIN: f32 = 1480.0;
-const STAGE_BTN_X_MAX: f32 = 1890.0;
-const STAGE_BTN_Y_MIN: f32 = 190.0;
-const STAGE_BTN_Y_MAX: f32 = 1040.0;
-const STAGE_BTN_MIN_W: f32 = 105.0;
-const STAGE_BTN_MAX_W: f32 = 290.0;
-const STAGE_BTN_MIN_H: f32 = 55.0;
-const STAGE_BTN_MAX_H: f32 = 145.0;
+/// Search and geometric validation bounds for slanted sky-cyan `入場` stage buttons in
+/// 1920x1080 reference coordinates (`Anchor::Middle`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageButtonBounds {
+    pub x_min: f32,
+    pub x_max: f32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub min_w: f32,
+    pub max_w: f32,
+    pub min_h: f32,
+    pub max_h: f32,
+    pub aspect_min: f32,
+    pub aspect_max: f32,
+}
+
+/// Stage List right-side `入場` button bounds for Scrimmage and Special Commission screens.
+/// Measured across live Scrimmage (`x = 1589..1760`, `w = 160`, `h = 94`), live Special
+/// Commission (`x = 1590..1761`, `w = 160`, `h = 94`), and `event-stages.png`
+/// (`x = 1605..1780`, `w = 160`, `h = 117.5`). Keeping `x_max = 1800` stays inside the
+/// stage-row card and clear of cyan screen backgrounds outside the panel (`x >= 1798`).
+const STAGE_BTN_BOUNDS: StageButtonBounds = StageButtonBounds {
+    x_min: 1530.0,
+    x_max: 1800.0,
+    y_min: 190.0,
+    y_max: 1040.0,
+    min_w: 120.0,
+    max_w: 205.0,
+    min_h: 55.0,
+    max_h: 145.0,
+    aspect_min: 1.15,
+    aspect_max: 2.60,
+};
+
 const STAGE_BTN_FILL_MIN: f32 = 0.45;
 const STAGE_ROW_WHITE_MIN: f32 = 0.45;
+/// Maximum allowed internal horizontal gap inside a `入場` button for dark kanji strokes
+/// (measured max internal gap across live captures: 30 px in 1920x1080).
+const STAGE_BTN_MAX_TEXT_GAP: f32 = 38.0;
+/// Maximum allowed width discrepancy between a button's top and bottom bands (1920x1080 px).
+/// Real slanted parallelogram `入場` buttons agree within ~2 px across both bands.
+const STAGE_BTN_BAND_WIDTH_DIFF_MAX: f32 = 20.0;
 
 /// Screen areas inspected by scrimmage recognition (used by fixture masking tools).
 pub fn areas() -> Vec<Area> {
-    vec![title::AREA, TICKET_PILL, RIGHT_PANEL]
+    vec![title::AREA, TICKET_PILL, STAGE_TICKET_PILL, RIGHT_PANEL]
 }
 
 /// Reads the Scrimmage sub-screen and ticket count from a normalized frame, first verifying
@@ -125,15 +178,25 @@ pub fn read(image: &RgbImage, glyphs: &Bank, fonts: &Fonts) -> Option<ScrimmageS
 /// Reads the Scrimmage sub-screen and ticket count from a normalized frame whose top-left
 /// title has already been verified as `"学園交流会"`.
 pub fn read_after_title(image: &RgbImage, fonts: &Fonts) -> Option<ScrimmageSeen> {
-    let tickets = read_tickets(image, fonts);
     let buttons = detect_stage_buttons(image);
     if let Some(&enter_button) = buttons.last() {
+        // Stage List displays `保有チケット X/Y` inside the left academy card; fall back to
+        // the floating top-left pill only if the left card counter is absent.
+        let tickets = read_tickets_at(
+            image,
+            fonts,
+            STAGE_TICKET_PILL,
+            STAGE_TICKET_COUNT,
+            STAGE_TICKET_SKEW,
+        )
+        .or_else(|| read_tickets_at(image, fonts, TICKET_PILL, TICKET_COUNT, TICKET_SKEW));
         return Some(ScrimmageSeen {
             screen: ScrimmageScreen::StageList { enter_button },
             tickets,
         });
     }
     let cards = detect_academy_cards(image)?;
+    let tickets = read_tickets_at(image, fonts, TICKET_PILL, TICKET_COUNT, TICKET_SKEW);
     Some(ScrimmageSeen {
         screen: ScrimmageScreen::AcademySelect { cards },
         tickets,
@@ -179,17 +242,38 @@ fn is_enter_cyan([r, g, b]: [u8; 3]) -> bool {
     b >= 195 && g >= 170 && r <= 175 && b.saturating_sub(r) >= 50
 }
 
-/// Reads the remaining ticket count `X` from the top-left `保有チケット X/Y` pill.
+/// Reads the remaining ticket count `X` from the `保有チケット X/Y` counter (supporting both
+/// Academy Select's top-left floating pill and Stage List's left-card header strip).
 ///
-/// Returns `None` if the pill is not visible or if any digit / the `/` separator cannot be
+/// Returns `None` if neither counter is visible or if any digit / the `/` separator cannot be
 /// matched with high confidence (never guesses).
 pub fn read_tickets(image: &RgbImage, fonts: &Fonts) -> Option<u32> {
-    let pill = student::rect(image, TICKET_PILL)?;
+    read_tickets_at(image, fonts, TICKET_PILL, TICKET_COUNT, TICKET_SKEW).or_else(|| {
+        read_tickets_at(
+            image,
+            fonts,
+            STAGE_TICKET_PILL,
+            STAGE_TICKET_COUNT,
+            STAGE_TICKET_SKEW,
+        )
+    })
+}
+
+/// Reads the `X/Y` remaining ticket count from a specific `(pill_area, count_area)` region
+/// with italic deskew `skew`.
+fn read_tickets_at(
+    image: &RgbImage,
+    fonts: &Fonts,
+    pill_area: Area,
+    count_area: Area,
+    skew: f32,
+) -> Option<u32> {
+    let pill = student::rect(image, pill_area)?;
     if area_share(image, pill, is_card_white) < PILL_WHITE_MIN {
         return None;
     }
-    let rect = student::rect(image, TICKET_COUNT)?;
-    let (mask, width, height) = glyph::mask(image, rect, is_ticket_ink, TICKET_SKEW);
+    let rect = student::rect(image, count_area)?;
+    let (mask, width, height) = glyph::mask(image, rect, is_ticket_ink, skew);
     let (mut blobs, on) = glyph::blobs(mask, width, height, false);
     // Drop blobs touching the top/bottom edge (pill borders) or tiny specks.
     blobs.retain(|b| b.top > 0 && b.bottom + 1 < height as u32);
@@ -206,7 +290,7 @@ pub fn read_tickets(image: &RgbImage, fonts: &Fonts) -> Option<u32> {
 
     // Classify each blob: try the upright `digits` font first (which matches 0-9 and
     // rejects `/`), then identify the single diagonal `/` slash, and only for non-slash
-    // blobs fall back to the italic `level` digit bank if `digits` was borderline.
+    // blobs fall back to secondary digit banks if `digits` was borderline.
     let mut slash_idx = None;
     let mut digits: Vec<Option<char>> = Vec::with_capacity(blobs.len());
     for (idx, blob) in blobs.iter().enumerate() {
@@ -219,8 +303,12 @@ pub fn read_tickets(image: &RgbImage, fonts: &Fonts) -> Option<u32> {
             }
             slash_idx = Some(idx);
             None
-        } else {
+        } else if skew > 0.0 {
             fonts.character_among("level", &shape, |c| c.is_ascii_digit())
+        } else {
+            ["bond", "price", "bar"]
+                .into_iter()
+                .find_map(|style| fonts.character_among(style, &shape, |c| c.is_ascii_digit()))
         };
         digits.push(ch);
     }
@@ -419,24 +507,31 @@ pub fn detect_stage_buttons(image: &RgbImage) -> Vec<RefArea> {
     let Some(vp) = Viewport::new(image.width(), image.height()) else {
         return Vec::new();
     };
+    detect_stage_buttons_in(image, &vp, STAGE_BTN_BOUNDS)
+}
+
+/// Shared slanted sky-cyan `入場` button detector parameterized by `bounds` so Scrimmage,
+/// Special Commission, and Mission screens share one exact span-scanning and validation path.
+pub(crate) fn detect_stage_buttons_in(
+    image: &RgbImage,
+    vp: &Viewport,
+    bounds: StageButtonBounds,
+) -> Vec<RefArea> {
     let Some((sx0, sy0, sx1, sy1)) = ref_to_px(
-        &vp,
-        (
-            STAGE_BTN_X_MIN,
-            STAGE_BTN_Y_MIN,
-            STAGE_BTN_X_MAX,
-            STAGE_BTN_Y_MAX,
-        ),
+        vp,
+        (bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max),
         Anchor::Middle,
     ) else {
         return Vec::new();
     };
 
-    let min_span_px = (STAGE_BTN_MIN_W * vp.scale).round() as u32;
-    let min_cyan_row_px = (55.0 * vp.scale).round().max(12.0) as u32;
-    let max_text_gap_px = (52.0 * vp.scale).round().max(8.0) as u32;
+    let min_span_px = (bounds.min_w * vp.scale).round() as u32;
+    let min_cyan_row_px = (60.0 * vp.scale).round().max(12.0) as u32;
+    let max_text_gap_px = (STAGE_BTN_MAX_TEXT_GAP * vp.scale).round().max(6.0) as u32;
 
-    // For each row, find the longest cyan span allowing narrow gaps for the dark `入場` text.
+    // For each row, find the longest cyan span allowing narrow dark-ink gaps for the `入場`
+    // text, while breaking immediately on card-white pixels so a span can never bridge across
+    // the white card margin into a cyan background outside the stage panel.
     let mut row_spans: Vec<Option<(u32, u32)>> = Vec::with_capacity((sy1 - sy0) as usize);
     for y in sy0..sy1 {
         let mut best: Option<(u32, u32, u32)> = None; // (start, end, cyan_pixels)
@@ -445,7 +540,8 @@ pub fn detect_stage_buttons(image: &RgbImage) -> Vec<RefArea> {
         let mut cur_cyan = 0u32;
         let mut gap = 0u32;
         for x in sx0..sx1 {
-            if is_enter_cyan(image.get_pixel(x, y).0) {
+            let px = image.get_pixel(x, y).0;
+            if is_enter_cyan(px) {
                 if cur_start.is_none() {
                     cur_start = Some(x);
                     cur_cyan = 0;
@@ -454,14 +550,23 @@ pub fn detect_stage_buttons(image: &RgbImage) -> Vec<RefArea> {
                 cur_cyan += 1;
                 gap = 0;
             } else if cur_start.is_some() {
-                gap += 1;
-                if gap > max_text_gap_px {
+                if is_card_white(px) {
                     if let Some(st) = cur_start
                         && best.is_none_or(|b| cur_cyan > b.2)
                     {
                         best = Some((st, cur_end, cur_cyan));
                     }
                     cur_start = None;
+                } else {
+                    gap += 1;
+                    if gap > max_text_gap_px {
+                        if let Some(st) = cur_start
+                            && best.is_none_or(|b| cur_cyan > b.2)
+                        {
+                            best = Some((st, cur_end, cur_cyan));
+                        }
+                        cur_start = None;
+                    }
                 }
             }
         }
@@ -485,7 +590,8 @@ pub fn detect_stage_buttons(image: &RgbImage) -> Vec<RefArea> {
         match (active, run_start) {
             (true, None) => run_start = Some(idx),
             (false, Some(st)) => {
-                if let Some(area) = validate_stage_button(image, &vp, sy0, &row_spans[st..idx], st)
+                if let Some(area) =
+                    validate_stage_button(image, vp, sy0, &row_spans[st..idx], st, bounds)
                 {
                     buttons.push(area);
                 }
@@ -505,11 +611,12 @@ fn validate_stage_button(
     sy0: u32,
     spans: &[Option<(u32, u32)>],
     offset: usize,
+    bounds: StageButtonBounds,
 ) -> Option<RefArea> {
     let py0 = sy0 + offset as u32;
     let py1 = py0 + spans.len() as u32;
     let ref_h = spans.len() as f32 / vp.scale;
-    if !(STAGE_BTN_MIN_H..=STAGE_BTN_MAX_H).contains(&ref_h) {
+    if !(bounds.min_h..=bounds.max_h).contains(&ref_h) {
         return None;
     }
 
@@ -521,14 +628,21 @@ fn validate_stage_button(
     let (top_l, top_r) = median_span(top_band)?;
     let (bot_l, bot_r) = median_span(bot_band)?;
 
+    // Reject asymmetric shapes whose top and bottom widths diverge (e.g. partial background bleed).
+    let top_w = (top_r - top_l + 1.0) / vp.scale;
+    let bot_w = (bot_r - bot_l + 1.0) / vp.scale;
+    if (top_w - bot_w).abs() > STAGE_BTN_BAND_WIDTH_DIFF_MAX {
+        return None;
+    }
+
     let mid_l = f32::midpoint(top_l, bot_l);
     let mid_r = f32::midpoint(top_r, bot_r) + 1.0;
     let ref_w = (mid_r - mid_l) / vp.scale;
-    if !(STAGE_BTN_MIN_W..=STAGE_BTN_MAX_W).contains(&ref_w) {
+    if !(bounds.min_w..=bounds.max_w).contains(&ref_w) {
         return None;
     }
     let aspect = ref_w / ref_h;
-    if !(1.1..=3.2).contains(&aspect) {
+    if !(bounds.aspect_min..=bounds.aspect_max).contains(&aspect) {
         return None;
     }
 
@@ -951,6 +1065,49 @@ mod tests {
         }
     }
 
+    /// Replaces the numerator digit (`0`) of `0/6` inside the left-card ticket counter of a
+    /// normalized 1920x1080 real Scrimmage Stage List fixture with its authentic `6` digit.
+    fn edit_stage_list_tickets_to_six(base_1080p: &RgbImage) -> RgbImage {
+        assert_eq!(base_1080p.dimensions(), (1920, 1080));
+        let mut edited = base_1080p.clone();
+        // Measured on 1920x1080 normalized `titles/gakuen-koryukai-stages.png`:
+        // `0` spans x=399..414, `/` spans x=415..427, `6` spans x=428..443, y=282..306.
+        let src_x0 = 428u32;
+        let dst_x0 = 399u32;
+        let copy_w = 16u32;
+        for y in 281..307 {
+            for dx in 0..copy_w {
+                let px = *base_1080p.get_pixel(src_x0 + dx, y);
+                edited.put_pixel(dst_x0 + dx, y, px);
+            }
+        }
+        edited
+    }
+
+    /// Embeds a 16:9 frame into a 4:3 surface (same width, taller height) with top/bottom
+    /// padding, mirroring how Blue Archive anchors top-bar elements (`Anchor::Top`) and
+    /// vertically centered stage panels (`Anchor::Middle`) on 4:3 screens.
+    fn embed_in_4x3(frame_16x9: &RgbImage) -> RgbImage {
+        let (w, h) = frame_16x9.dimensions();
+        let tall_h = (w as f32 * 3.0 / 4.0).round() as u32;
+        let pad_y = (tall_h - h) / 2;
+        let top_bar_h = (0.095 * h as f32).round() as u32;
+        let mut out = RgbImage::new(w, tall_h);
+        // Copy top bar to `Anchor::Top` (y = 0..top_bar_h).
+        for y in 0..top_bar_h {
+            for x in 0..w {
+                out.put_pixel(x, y, *frame_16x9.get_pixel(x, y));
+            }
+        }
+        // Copy vertically centered panel region (`Anchor::Middle`) at `pad_y + y`.
+        for y in top_bar_h..h {
+            for x in 0..w {
+                out.put_pixel(x, pad_y + y, *frame_16x9.get_pixel(x, y));
+            }
+        }
+        out
+    }
+
     #[test]
     fn non_scrimmage_screens_return_none() {
         let rec = Recognizer::embedded().expect("embedded recognizer loads");
@@ -963,6 +1120,7 @@ mod tests {
             "shops/daikessen.png",
             "titles/shimeitehai.png",
             "titles/tokubetsu.png",
+            "titles/tokubetsu-stages.png",
             "titles/ninmu-normal.png",
             "titles/shop-normal.png",
         ] {
@@ -972,6 +1130,175 @@ mod tests {
                 None,
                 "{rel} must not be classified as a scrimmage screen"
             );
+        }
+    }
+
+    #[test]
+    fn real_stage_list_fixture_reads_tickets_and_stage_d_button_across_resolutions_and_aspects() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("titles/gakuen-koryukai-stages.png"))
+            .expect("gakuen-koryukai-stages fixture opens")
+            .to_rgb8();
+
+        // 16:9 captures across supported recognition widths.
+        for width in [2354u32, 1920, 1760, 1600, 1500] {
+            let scaled = if width == raw.width() {
+                raw.clone()
+            } else {
+                let h = (raw.height() as f32 * width as f32 / raw.width() as f32).round() as u32;
+                imageops::resize(&raw, width, h, imageops::FilterType::Triangle)
+            };
+            let norm = screen::normalize(&scaled).into_owned();
+            let seen = rec
+                .read_scrimmage(&norm)
+                .unwrap_or_else(|| panic!("stage list should detect at width {width}"));
+            assert_eq!(
+                seen.tickets,
+                Some(0),
+                "real Stage List left-card 0/6 ticket counter must read Some(0) at width {width}"
+            );
+            let ScrimmageScreen::StageList { enter_button } = seen.screen else {
+                panic!("expected StageList at width {width}, got {:?}", seen.screen);
+            };
+            let (left, top, right, bottom) = enter_button;
+            let btn_w = right - left;
+            let btn_h = bottom - top;
+            assert!(
+                (1588.0..=1602.0).contains(&left)
+                    && (1748.0..=1762.0).contains(&right)
+                    && (152.0..=168.0).contains(&btn_w)
+                    && (674.0..=686.0).contains(&top)
+                    && (768.0..=780.0).contains(&bottom)
+                    && (88.0..=100.0).contains(&btn_h),
+                "width {width} Stage D button bounds out of range: {enter_button:?} (w={btn_w:.1}, h={btn_h:.1})"
+            );
+            assert!(
+                guide::for_scrimmage(&seen, &sample_schools()).is_empty(),
+                "0/6 tickets must emit no frame at width {width}"
+            );
+        }
+
+        // 4:3 aspect ratio (1920x1440) with Anchor::Middle vertical centering.
+        let norm_1080p = screen::normalize(&raw).into_owned();
+        let frame_4x3 = embed_in_4x3(&norm_1080p);
+        let seen_4x3 = rec
+            .read_scrimmage(&frame_4x3)
+            .expect("4:3 Stage List should detect cleanly");
+        assert_eq!(
+            seen_4x3.tickets,
+            Some(0),
+            "4:3 Stage List left-card 0/6 ticket counter must read Some(0)"
+        );
+        let ScrimmageScreen::StageList { enter_button } = seen_4x3.screen else {
+            panic!("expected StageList at 4:3, got {:?}", seen_4x3.screen);
+        };
+        assert!(
+            (1588.0..=1602.0).contains(&enter_button.0)
+                && (1748.0..=1762.0).contains(&enter_button.2)
+                && (674.0..=686.0).contains(&enter_button.1)
+                && (768.0..=780.0).contains(&enter_button.3),
+            "4:3 Stage D button bounds must match 16:9 reference coords: {enter_button:?}"
+        );
+    }
+
+    #[test]
+    fn real_stage_list_with_tickets_frames_only_stage_d_without_right_edge_bleed() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let base = open_norm("titles/gakuen-koryukai-stages.png");
+        let with_six = edit_stage_list_tickets_to_six(&base);
+
+        let seen = rec
+            .read_scrimmage(&with_six)
+            .expect("real Stage List detects with 6/6 tickets");
+        assert_eq!(seen.tickets, Some(6));
+        let ScrimmageScreen::StageList { enter_button } = seen.screen else {
+            panic!("expected StageList, got {:?}", seen.screen);
+        };
+        assert!(
+            (1588.0..=1602.0).contains(&enter_button.0)
+                && (1748.0..=1762.0).contains(&enter_button.2),
+            "Stage D button must stay tightly bounded: {enter_button:?}"
+        );
+
+        let marks = guide::for_scrimmage(&seen, &sample_schools());
+        assert_eq!(
+            marks,
+            vec![
+                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
+            ]
+        );
+
+        #[cfg(windows)]
+        {
+            let comp = composite_windows(&with_six, marks);
+            assert!(comp.overlay_active);
+            let is_urgent_red = |[r, g, b]: [u8; 3]| {
+                r > 180 && r > g.saturating_add(60) && r > b.saturating_add(60)
+            };
+            // Stage D button top edge must show vivid red frame pixels.
+            let ty = enter_button.1.round() as u32;
+            let red_top = ((enter_button.0 as u32 + 12)..(enter_button.2 as u32 - 4))
+                .filter(|&x| is_urgent_red(comp.image.get_pixel(x, ty).0))
+                .count();
+            assert!(
+                red_top > 80,
+                "Stage D button top edge must show urgent red frame, got {red_top}"
+            );
+            // Area past the white card right border toward screen right edge must have ZERO red pixels.
+            let red_past_card: usize = (660..790)
+                .flat_map(|y| (1790..1920).map(move |x| (x, y)))
+                .filter(|&(x, y)| is_urgent_red(comp.image.get_pixel(x, y).0))
+                .count();
+            assert_eq!(
+                red_past_card, 0,
+                "urgent frame must never extend past stage card toward right edge"
+            );
+            // Earlier stage rows A, B, C (y = 225..635) must have ZERO red frame pixels.
+            let red_upper_rows: usize = (225..635)
+                .flat_map(|y| (1580..1785).map(move |x| (x, y)))
+                .filter(|&(x, y)| is_urgent_red(comp.image.get_pixel(x, y).0))
+                .count();
+            assert_eq!(
+                red_upper_rows, 0,
+                "only Stage D (highest stage) may be framed, upper rows must stay clean"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_stage_buttons_does_not_bleed_into_right_edge_cyan_background() {
+        let base = open_norm("titles/gakuen-koryukai-stages.png");
+        let mut frame = base.clone();
+        // Paint bright cyan background (`is_enter_cyan`) immediately outside the right edge of
+        // the stage panel (`x = 1785..1920`), reproducing bright cyan backdrops behind stage rows.
+        for y in 190..1040 {
+            for x in 1785..1920 {
+                frame.put_pixel(x, y, image::Rgb([118, 214, 248]));
+            }
+        }
+        for width in [1920u32, 1600, 1500] {
+            let scaled = if width == frame.width() {
+                frame.clone()
+            } else {
+                let h =
+                    (frame.height() as f32 * width as f32 / frame.width() as f32).round() as u32;
+                imageops::resize(&frame, width, h, imageops::FilterType::Triangle)
+            };
+            let buttons = detect_stage_buttons(&scaled);
+            assert_eq!(
+                buttons.len(),
+                4,
+                "all 4 stage buttons must still be found at width {width}"
+            );
+            for (idx, &(l, t, r, b)) in buttons.iter().enumerate() {
+                let w = r - l;
+                assert!(
+                    (1588.0..=1604.0).contains(&l)
+                        && (1746.0..=1764.0).contains(&r)
+                        && (150.0..=170.0).contains(&w),
+                    "width {width} row {idx} button bled into right background: ({l:.1}, {t:.1}, {r:.1}, {b:.1}), w={w:.1}"
+                );
+            }
         }
     }
 }

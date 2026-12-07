@@ -1141,10 +1141,86 @@ mod tests {
     }
 
     #[test]
+    fn real_tokubetsu_stages_fixture_frames_stage_14_tightly_without_cyan_background_bleed() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("titles/tokubetsu-stages.png"))
+            .expect("tokubetsu-stages fixture opens")
+            .to_rgb8();
+
+        for width in [2354u32, 1920, 1760, 1600, 1500] {
+            let scaled = if width == raw.width() {
+                raw.clone()
+            } else {
+                let h = (raw.height() as f32 * width as f32 / raw.width() as f32).round() as u32;
+                imageops::resize(&raw, width, h, imageops::FilterType::Triangle)
+            };
+            let norm = screen::normalize(&scaled).into_owned();
+            let seen = rec
+                .read_commission(&norm)
+                .unwrap_or_else(|| panic!("tokubetsu-stages should detect at width {width}"));
+            let CommissionScreen::StageSelect {
+                stage_14_enter: Some(btn),
+            } = seen.screen
+            else {
+                panic!(
+                    "expected StageSelect with Stage 14 at width {width}, got {:?}",
+                    seen.screen
+                );
+            };
+            let w = btn.2 - btn.0;
+            assert!(
+                (1588.0..=1602.0).contains(&btn.0)
+                    && (1748.0..=1762.0).contains(&btn.2)
+                    && (152.0..=168.0).contains(&w),
+                "width {width} Stage 14 button bled into cyan background: {btn:?} (w={w:.1})"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let norm = screen::normalize(&raw).into_owned();
+            let seen = rec
+                .read_commission(&norm)
+                .expect("tokubetsu-stages detects");
+            let CommissionScreen::StageSelect {
+                stage_14_enter: Some(btn),
+            } = seen.screen
+            else {
+                unreachable!()
+            };
+            let marks = guide::for_commission(&seen, &sample_commission(5.0, Some(8.0)));
+            assert_eq!(marks.len(), 1);
+            let comp = composite_windows(&norm, marks);
+            assert!(comp.overlay_active);
+            let is_urgent_red = |[r, g, b]: [u8; 3]| {
+                r > 180 && r > g.saturating_add(60) && r > b.saturating_add(60)
+            };
+            let ty = btn.1.round() as u32;
+            let red_top = ((btn.0 as u32 + 12)..(btn.2 as u32 - 4))
+                .filter(|&x| is_urgent_red(comp.image.get_pixel(x, ty).0))
+                .count();
+            assert!(
+                red_top > 80,
+                "Stage 14 button top edge must show urgent red frame, got {red_top}"
+            );
+            let red_past_card: usize = ((btn.1 as u32).saturating_sub(15)
+                ..(btn.3 as u32 + 15).min(norm.height()))
+                .flat_map(|y| (1790..1920).map(move |x| (x, y)))
+                .filter(|&(x, y)| is_urgent_red(comp.image.get_pixel(x, y).0))
+                .count();
+            assert_eq!(
+                red_past_card, 0,
+                "Stage 14 urgent frame must never bleed past card into cyan background"
+            );
+        }
+    }
+
+    #[test]
     fn non_commission_screens_never_detect_as_commission() {
         let rec = Recognizer::embedded().expect("embedded recognizer loads");
         for rel in [
             "titles/gakuen-koryukai.png",
+            "titles/gakuen-koryukai-stages.png",
             "titles/shimeitehai.png",
             "titles/shop-normal.png",
             "titles/ninmu-normal.png",

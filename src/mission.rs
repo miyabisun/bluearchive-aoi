@@ -17,6 +17,7 @@ use crate::{
     glyph::{self, Blob, Fonts, bank::Bank},
     guide::{Area as RefArea, Viewport},
     screen::Anchor,
+    scrimmage::{self, StageButtonBounds},
     student::Area,
     title,
 };
@@ -120,19 +121,21 @@ const AREA_BADGE_BOX: RefArea = (166.0, 226.0, 264.0, 318.0);
 /// `"Area"` caption (`y <= 262.5`) and above the badge's bottom shadow (`y >= 321`).
 const AREA_NUMBER_BOX: RefArea = (172.0, 266.0, 258.0, 318.0);
 
-/// Scrollable stage list `入場` button search band in 1920x1080 reference coordinates.
-/// Measured on `title-ninmu-normal-2370.png`: buttons sit at `x: 1590..1762` (width ~159,
-/// height ~95) inside the list viewport `y: 285..942`.
-const STAGE_BTN_X_MIN: f32 = 1530.0;
-const STAGE_BTN_X_MAX: f32 = 1805.0;
-const STAGE_BTN_Y_MIN: f32 = 285.0;
-const STAGE_BTN_Y_MAX: f32 = 942.0;
-const STAGE_BTN_MIN_W: f32 = 120.0;
-const STAGE_BTN_MAX_W: f32 = 205.0;
-const STAGE_BTN_MIN_H: f32 = 68.0;
-const STAGE_BTN_MAX_H: f32 = 125.0;
-const STAGE_BTN_FILL_MIN: f32 = 0.45;
-const STAGE_ROW_WHITE_MIN: f32 = 0.45;
+/// Scrollable stage list `入場` button bounds in 1920x1080 reference coordinates.
+/// Measured on `title-ninmu-normal-2370.png`: buttons sit at `x: 1590..1762` (width ~160,
+/// height ~94) inside the list viewport `y: 285..942`.
+const STAGE_BTN_BOUNDS: StageButtonBounds = StageButtonBounds {
+    x_min: 1530.0,
+    x_max: 1800.0,
+    y_min: 285.0,
+    y_max: 942.0,
+    min_w: 120.0,
+    max_w: 205.0,
+    min_h: 68.0,
+    max_h: 125.0,
+    aspect_min: 1.20,
+    aspect_max: 2.60,
+};
 
 /// Horizontal reference span of the stage label (`"14-2"`) on each stage row, measured on
 /// `title-ninmu-normal-2370.png`: `"14-2"` spans `x = 1042.6..1122.0` inside card left `1018.3`
@@ -217,12 +220,6 @@ fn is_tab_yellow([r, g, b]: [u8; 3]) -> bool {
 #[inline]
 fn is_digit_ink(c: [u8; 3]) -> bool {
     luma(c) < 115.0
-}
-
-/// Whether `c` is the bright sky-cyan fill of a Blue Archive `入場` stage button.
-#[inline]
-fn is_enter_cyan([r, g, b]: [u8; 3]) -> bool {
-    b >= 195 && g >= 170 && r <= 175 && b.saturating_sub(r) >= 50
 }
 
 /// Fraction of pixels inside pixel rectangle `(x0, y0, x1, y1)` matching `pred`.
@@ -534,149 +531,7 @@ fn split_attached_hyphen(
 /// Dynamically detects slanted sky-cyan `入場` buttons in the right-hand stage list viewport,
 /// returning their 1920x1080 slanted-midpoint rectangles ordered top-to-bottom.
 fn detect_enter_buttons(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
-    let Some((sx0, sy0, sx1, sy1)) = ref_to_px(
-        vp,
-        (
-            STAGE_BTN_X_MIN,
-            STAGE_BTN_Y_MIN,
-            STAGE_BTN_X_MAX,
-            STAGE_BTN_Y_MAX,
-        ),
-        Anchor::Middle,
-    ) else {
-        return Vec::new();
-    };
-
-    let min_span_px = (STAGE_BTN_MIN_W * vp.scale).round() as u32;
-    let min_cyan_row_px = (60.0 * vp.scale).round().max(12.0) as u32;
-    let max_text_gap_px = (52.0 * vp.scale).round().max(8.0) as u32;
-
-    let mut row_spans: Vec<Option<(u32, u32)>> = Vec::with_capacity((sy1 - sy0) as usize);
-    for y in sy0..sy1 {
-        let mut best: Option<(u32, u32, u32)> = None;
-        let mut cur_start: Option<u32> = None;
-        let mut cur_end = 0u32;
-        let mut cur_cyan = 0u32;
-        let mut gap = 0u32;
-        for x in sx0..sx1 {
-            if is_enter_cyan(image.get_pixel(x, y).0) {
-                if cur_start.is_none() {
-                    cur_start = Some(x);
-                    cur_cyan = 0;
-                }
-                cur_end = x;
-                cur_cyan += 1;
-                gap = 0;
-            } else if cur_start.is_some() {
-                gap += 1;
-                if gap > max_text_gap_px {
-                    if let Some(st) = cur_start
-                        && best.is_none_or(|b| cur_cyan > b.2)
-                    {
-                        best = Some((st, cur_end, cur_cyan));
-                    }
-                    cur_start = None;
-                }
-            }
-        }
-        if let Some(st) = cur_start
-            && best.is_none_or(|b| cur_cyan > b.2)
-        {
-            best = Some((st, cur_end, cur_cyan));
-        }
-        let accepted = best.and_then(|(st, en, count)| {
-            let span_w = en.saturating_sub(st) + 1;
-            (span_w >= min_span_px && count >= min_cyan_row_px).then_some((st, en))
-        });
-        row_spans.push(accepted);
-    }
-
-    let mut buttons = Vec::new();
-    let mut run_start: Option<usize> = None;
-    for idx in 0..=row_spans.len() {
-        let active = idx < row_spans.len() && row_spans[idx].is_some();
-        match (active, run_start) {
-            (true, None) => run_start = Some(idx),
-            (false, Some(st)) => {
-                if let Some(area) = validate_enter_button(image, vp, sy0, &row_spans[st..idx], st) {
-                    buttons.push(area);
-                }
-                run_start = None;
-            }
-            _ => {}
-        }
-    }
-    buttons
-}
-
-/// Validates a contiguous vertical run of cyan spans as a real `入場` button and returns its
-/// 1920x1080 slanted-midpoint bounding box.
-fn validate_enter_button(
-    image: &RgbImage,
-    vp: &Viewport,
-    sy0: u32,
-    spans: &[Option<(u32, u32)>],
-    offset: usize,
-) -> Option<RefArea> {
-    let py0 = sy0 + offset as u32;
-    let py1 = py0 + spans.len() as u32;
-    let ref_h = spans.len() as f32 / vp.scale;
-    if !(STAGE_BTN_MIN_H..=STAGE_BTN_MAX_H).contains(&ref_h) {
-        return None;
-    }
-
-    let n = spans.len();
-    let top_band = &spans[(n * 12 / 100)..(n * 26 / 100).max(n * 12 / 100 + 1)];
-    let bot_band = &spans[(n * 74 / 100)..(n * 88 / 100).max(n * 74 / 100 + 1)];
-    let (top_l, top_r) = median_span(top_band)?;
-    let (bot_l, bot_r) = median_span(bot_band)?;
-
-    let mid_l = f32::midpoint(top_l, bot_l);
-    let mid_r = f32::midpoint(top_r, bot_r) + 1.0;
-    let ref_w = (mid_r - mid_l) / vp.scale;
-    if !(STAGE_BTN_MIN_W..=STAGE_BTN_MAX_W).contains(&ref_w) {
-        return None;
-    }
-    let aspect = ref_w / ref_h;
-    if !(1.20..=2.60).contains(&aspect) {
-        return None;
-    }
-
-    let bbox_l = top_l.min(bot_l).floor().max(0.0) as u32;
-    let bbox_r = (top_r.max(bot_r).ceil() as u32 + 1).min(image.width());
-    if area_share(image, (bbox_l, py0, bbox_r, py1), is_enter_cyan) < STAGE_BTN_FILL_MIN {
-        return None;
-    }
-
-    let row_l = (mid_l - 115.0 * vp.scale).max(0.0) as u32;
-    let row_r = (mid_l - 16.0 * vp.scale).max(0.0) as u32;
-    let pad_y = (10.0 * vp.scale).round() as u32;
-    if row_l < row_r
-        && py0 + pad_y < py1.saturating_sub(pad_y)
-        && area_share(
-            image,
-            (row_l, py0 + pad_y, row_r, py1 - pad_y),
-            is_card_white,
-        ) < STAGE_ROW_WHITE_MIN
-    {
-        return None;
-    }
-
-    let (left, top) = vp.unproject((mid_l, py0 as f32), Anchor::Middle);
-    let (right, bottom) = vp.unproject((mid_r, py1 as f32), Anchor::Middle);
-    Some((left, top, right, bottom))
-}
-
-fn median_span(band: &[Option<(u32, u32)>]) -> Option<(f32, f32)> {
-    let mut lefts: Vec<u32> = band.iter().flatten().map(|&(l, _)| l).collect();
-    let mut rights: Vec<u32> = band.iter().flatten().map(|&(_, r)| r).collect();
-    if lefts.is_empty() {
-        return None;
-    }
-    lefts.sort_unstable();
-    rights.sort_unstable();
-    let mid = lefts.len() / 2;
-    Some((lefts[mid] as f32, rights[mid] as f32))
+    scrimmage::detect_stage_buttons_in(image, vp, STAGE_BTN_BOUNDS)
 }
 
 #[cfg(test)]
@@ -1052,5 +907,32 @@ mod tests {
             0,
             "unmarked stage 14-3 button remains unpainted"
         );
+    }
+
+    #[test]
+    fn mission_enter_buttons_do_not_bleed_into_right_edge_cyan_background() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let mut frame = open_norm("titles/ninmu-normal.png");
+        for y in 285..942 {
+            for x in 1784..1850 {
+                frame.put_pixel(x, y, Rgb([118, 214, 248]));
+            }
+        }
+        let seen = rec
+            .read_mission(&frame)
+            .expect("mission still detects with cyan right background");
+        assert_eq!(seen.stages.len(), 4);
+        for stage in &seen.stages {
+            let (l, _, r, _) = stage.enter_button;
+            let w = r - l;
+            assert!(
+                (1588.0..=1608.0).contains(&l)
+                    && (1748.0..=1768.0).contains(&r)
+                    && (150.0..=170.0).contains(&w),
+                "mission stage {} bled into right background: {:?} (w={w:.1})",
+                stage.name,
+                stage.enter_button
+            );
+        }
     }
 }
