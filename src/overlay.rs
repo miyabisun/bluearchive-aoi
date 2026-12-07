@@ -25,7 +25,9 @@ use crate::guide::{
     Align, COUNT_GRID_COL_GAP, COUNT_GRID_COL_W, COUNT_GRID_GROUP_GAP, COUNT_GRID_HEADER_GAP,
     COUNT_GRID_HEADER_H, COUNT_GRID_LEFT_CHROME, COUNT_GRID_PAD_RIGHT, COUNT_GRID_PAD_Y,
     COUNT_GRID_ROW_GAP, COUNT_GRID_ROW_H, Direction, STOCK_TABLE_PAD_Y, STOCK_TABLE_ROW_GAP,
-    STOCK_TABLE_ROW_H,
+    STOCK_TABLE_ROW_H, STUDENT_GRID_COL_GAP, STUDENT_GRID_HEADER_GAP, STUDENT_GRID_HEADER_H,
+    STUDENT_GRID_LEFT_CHROME, STUDENT_GRID_MIN_TITLE_W, STUDENT_GRID_PAD_RIGHT, STUDENT_GRID_PAD_Y,
+    STUDENT_GRID_ROW_GAP, STUDENT_GRID_TILE_H, STUDENT_GRID_TILE_W,
 };
 use crate::{
     guide::{Mark, Viewport},
@@ -1188,6 +1190,169 @@ fn compute_count_grid_layout(m: CountGridMetrics) -> Option<CountGridLayout> {
     })
 }
 
+/// Inputs describing a `Mark::StudentGrid` for pure pixel-space layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct StudentGridMetrics {
+    left: f32,
+    bottom: f32,
+    col_count: usize,
+    tile_count: usize,
+    has_header: bool,
+    scale: f32,
+}
+
+/// Computed slot coordinates for one student portrait tile inside a `Mark::StudentGrid`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StudentGridTileLayout {
+    rect: (f32, f32, f32, f32),
+    icon_box: (f32, f32, f32, f32),
+    star_center: (f32, f32),
+    star_size: f32,
+    count_rect: (f32, f32, f32, f32),
+}
+
+/// Computed panel, accent bar, header, and per-tile geometry for a bottom-left anchored
+/// `Mark::StudentGrid`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq)]
+struct StudentGridLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    accent_bar: (f32, f32, f32, f32),
+    header: Option<(f32, f32, f32, f32)>,
+    header_rule_y: Option<f32>,
+    tiles: Vec<StudentGridTileLayout>,
+}
+
+#[cfg(any(windows, test))]
+fn compute_student_grid_tile(
+    tx: f32,
+    ty: f32,
+    tile_w: f32,
+    tile_h: f32,
+    scale: f32,
+) -> StudentGridTileLayout {
+    let pad_x = (3.0 * scale).max(1.5);
+    let pad_top = (2.0 * scale).max(1.0);
+    let pad_bot = (2.0 * scale).max(1.0);
+    let strip_h = (25.0 * scale).min(tile_h * 0.34).max(12.0);
+    let icon_gap = (1.5 * scale).max(1.0);
+    let strip_top = ty + tile_h - pad_bot - strip_h;
+    let icon_bottom = (strip_top - icon_gap).max(ty + pad_top + 8.0);
+    let icon_pad_x = (2.0 * scale).max(1.0);
+
+    let star_size = (24.0 * scale)
+        .min(strip_h - 1.0)
+        .min(tile_w * 0.34)
+        .max(10.0);
+    let star_center = (
+        tx + pad_x + star_size * 0.5,
+        strip_top + strip_h * 0.5 + 0.6 * scale,
+    );
+    let count_gap = (2.0 * scale).max(1.0);
+    let count_x = tx + pad_x + star_size + count_gap;
+    let count_w = (tx + tile_w - pad_x - count_x).max(8.0);
+
+    StudentGridTileLayout {
+        rect: (tx, ty, tx + tile_w, ty + tile_h),
+        icon_box: (
+            tx + icon_pad_x,
+            ty + pad_top,
+            tx + tile_w - icon_pad_x,
+            icon_bottom,
+        ),
+        star_center,
+        star_size,
+        count_rect: (count_x, strip_top, count_x + count_w, strip_top + strip_h),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn compute_student_grid_layout(m: StudentGridMetrics) -> Option<StudentGridLayout> {
+    if m.col_count == 0 || m.tile_count == 0 || !m.scale.is_finite() || m.scale <= 0.0 {
+        return None;
+    }
+    let scale = m.scale;
+    let cols = m.col_count.min(m.tile_count);
+    let rows = m.tile_count.div_ceil(cols);
+
+    let left_chrome = (STUDENT_GRID_LEFT_CHROME * scale).max(6.0);
+    let pad_right = (STUDENT_GRID_PAD_RIGHT * scale).max(4.0);
+    let tile_w = (STUDENT_GRID_TILE_W * scale).max(38.0);
+    let tile_h = (STUDENT_GRID_TILE_H * scale).max(42.0);
+    let col_gap = (STUDENT_GRID_COL_GAP * scale).max(2.0);
+    let row_gap = (STUDENT_GRID_ROW_GAP * scale).max(2.0);
+    let pad_y = (STUDENT_GRID_PAD_Y * scale).max(2.0);
+    let header_h = (STUDENT_GRID_HEADER_H * scale).max(11.0);
+    let header_gap = (STUDENT_GRID_HEADER_GAP * scale).max(1.5);
+
+    let raw_width = left_chrome
+        + (cols as f32) * tile_w
+        + (cols.saturating_sub(1) as f32) * col_gap
+        + pad_right;
+    let width = if m.has_header {
+        raw_width.max(STUDENT_GRID_MIN_TITLE_W * scale)
+    } else {
+        raw_width
+    };
+    let header_band = if m.has_header {
+        header_h + header_gap
+    } else {
+        0.0
+    };
+    let height = pad_y * 2.0
+        + header_band
+        + (rows as f32) * tile_h
+        + (rows.saturating_sub(1) as f32) * row_gap;
+
+    let left = m.left;
+    let top = m.bottom - height;
+    let bar_x = left + (4.0 * scale).max(2.0);
+    let bar_w = (3.0 * scale).max(2.0);
+    let bar_inset_y = (4.0 * scale).max(2.0);
+    let accent_bar = (
+        bar_x,
+        top + bar_inset_y,
+        bar_x + bar_w,
+        m.bottom - bar_inset_y,
+    );
+    let grid_left = left + left_chrome;
+    let header = m.has_header.then_some((
+        grid_left,
+        top + pad_y,
+        (width - left_chrome - pad_right).max(16.0),
+        header_h,
+    ));
+    let header_rule_y = m
+        .has_header
+        .then_some(top + pad_y + header_h + header_gap * 0.5);
+
+    let grid_top = top + pad_y + header_band;
+    let mut tiles = Vec::with_capacity(m.tile_count);
+    for idx in 0..m.tile_count {
+        let r = idx / cols;
+        let c = idx % cols;
+        let tx = grid_left + (c as f32) * (tile_w + col_gap);
+        let ty = grid_top + (r as f32) * (tile_h + row_gap);
+        tiles.push(compute_student_grid_tile(tx, ty, tile_w, tile_h, scale));
+    }
+
+    Some(StudentGridLayout {
+        left,
+        top,
+        width,
+        height,
+        accent_bar,
+        header,
+        header_rule_y,
+        tiles,
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -1280,15 +1445,15 @@ mod win {
 
     use super::{
         BufferAction, BufferLifecycle, CountGridMetrics, ListRowMetrics, OverlayPlacement,
-        OverlayState, PlateMetrics, SeekMetrics, StockTableMetrics, TAN_10_DEG, TargetPlatform,
-        VisibilityInput, WindowPresence, compute_count_grid_layout, compute_list_row_layout,
-        compute_plate_layout, compute_seek_layout, compute_stock_table_layout, fit_aspect_rect,
-        host_poll_delay,
+        OverlayState, PlateMetrics, SeekMetrics, StockTableMetrics, StudentGridMetrics, TAN_10_DEG,
+        TargetPlatform, VisibilityInput, WindowPresence, compute_count_grid_layout,
+        compute_list_row_layout, compute_plate_layout, compute_seek_layout,
+        compute_stock_table_layout, compute_student_grid_layout, fit_aspect_rect, host_poll_delay,
     };
     use crate::{
         guide::{
             Align, CountColumn, Direction, LIST_HEADER_H, LIST_PAD_BOTTOM, LIST_ROW_H, ListItem,
-            Mark, Role, Shape, StockCell, StockRow, StockValue, Viewport,
+            Mark, Role, Shape, StarBadge, StockCell, StockRow, StockValue, StudentTile, Viewport,
         },
         live::{CaptureSource, LiveState},
         watch::window as game_window,
@@ -1381,12 +1546,9 @@ mod win {
         a: 0.90,
     };
 
-    /// High-contrast semantic ink color for a `StockValue` inside a tinted rarity-tier cell.
-    const fn stock_value_color(val: &StockValue) -> D2D1_COLOR_F {
-        if val.unread {
-            return STOCK_UNREAD_COLOR;
-        }
-        match val.role {
+    /// High-contrast semantic ink color for a `Role` on dark glass / tinted cells.
+    const fn stock_role_color(role: Role) -> D2D1_COLOR_F {
+        match role {
             Role::Urgent => D2D1_COLOR_F {
                 r: 1.0,
                 g: 118.0 / 255.0,
@@ -1419,6 +1581,14 @@ mod win {
             },
             Role::Neutral | Role::TierN | Role::TierR | Role::TierSr | Role::TierSsr => TEXT_WHITE,
         }
+    }
+
+    /// High-contrast semantic ink color for a `StockValue` inside a tinted rarity-tier cell.
+    const fn stock_value_color(val: &StockValue) -> D2D1_COLOR_F {
+        if val.unread {
+            return STOCK_UNREAD_COLOR;
+        }
+        stock_role_color(val.role)
     }
 
     const fn role_rgb(role: Role) -> (f32, f32, f32) {
@@ -1548,6 +1718,16 @@ mod win {
         row_h: f32,
         scale: f32,
         detail_col_w: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct StudentGridSpec<'a> {
+        bottom_left: (f32, f32),
+        title: &'a str,
+        overflow: Option<&'a str>,
+        role: Role,
+        columns: usize,
+        tiles: &'a [StudentTile],
     }
 
     /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
@@ -1864,7 +2044,10 @@ mod win {
                     };
                     self.draw_seek(spec, vp);
                 }
-                Mark::List { .. } | Mark::StockTable { .. } | Mark::CountGrid { .. } => {
+                Mark::List { .. }
+                | Mark::StockTable { .. }
+                | Mark::CountGrid { .. }
+                | Mark::StudentGrid { .. } => {
                     self.render_panel_mark(vp, mark);
                 }
             }
@@ -1910,6 +2093,25 @@ mod win {
                 } => {
                     let pos = vp.point(*bottom_right, *anchor);
                     self.draw_count_grid(pos, *role, *group_size, columns, vp.scale);
+                }
+                Mark::StudentGrid {
+                    bottom_left,
+                    title,
+                    overflow,
+                    role,
+                    columns,
+                    tiles,
+                    anchor,
+                } => {
+                    let spec = StudentGridSpec {
+                        bottom_left: vp.point(*bottom_left, *anchor),
+                        title,
+                        overflow: overflow.as_deref(),
+                        role: *role,
+                        columns: *columns,
+                        tiles,
+                    };
+                    self.draw_student_grid(spec, vp.scale);
                 }
                 Mark::Frame { .. }
                 | Mark::Plate { .. }
@@ -2770,6 +2972,322 @@ mod win {
                         cell.row_h,
                         font_size,
                         scale,
+                    );
+                }
+            }
+        }
+
+        fn draw_student_grid(&mut self, spec: StudentGridSpec<'_>, scale: f32) {
+            let overflow = spec.overflow.filter(|s| !s.is_empty());
+            let has_header = !spec.title.is_empty() || overflow.is_some();
+            let Some(layout) = compute_student_grid_layout(StudentGridMetrics {
+                left: spec.bottom_left.0,
+                bottom: spec.bottom_left.1,
+                col_count: spec.columns,
+                tile_count: spec.tiles.len(),
+                has_header,
+                scale,
+            }) else {
+                return;
+            };
+            self.draw_student_grid_chrome(&layout, spec.title, overflow, spec.role, scale);
+            self.draw_student_grid_tiles(&layout, spec.tiles, scale);
+        }
+
+        fn draw_student_grid_chrome(
+            &mut self,
+            layout: &super::StudentGridLayout,
+            title: &str,
+            overflow: Option<&str>,
+            role: Role,
+            scale: f32,
+        ) {
+            let radius = (6.0 * scale).max(3.0);
+            let rgb = role_rgb(role);
+            let panel = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.left,
+                    top: layout.top,
+                    right: layout.left + layout.width,
+                    bottom: layout.top + layout.height,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let (bl, bt, br, bb) = layout.accent_bar;
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bl,
+                    top: bt,
+                    right: br,
+                    bottom: bb,
+                },
+                radiusX: (br - bl) * 0.5,
+                radiusY: (br - bl) * 0.5,
+            };
+
+            // SAFETY: Drawing upright dark-glass student grid panel on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+                self.brush.SetColor(&rgba(rgb, 0.18));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (5.0 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const panel, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const bar, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.72));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (1.3 * scale).max(1.0),
+                    None,
+                );
+                if let Some(hy) = layout.header_rule_y {
+                    let rule_left = br + (4.0 * scale).max(2.0);
+                    let rule_right = layout.left + layout.width - (5.0 * scale).max(2.5);
+                    self.brush.SetColor(&rgba(rgb, 0.34));
+                    self.d2d_context.DrawLine(
+                        Vector2::new(rule_left, hy),
+                        Vector2::new(rule_right, hy),
+                        &self.brush,
+                        (1.0 * scale).max(1.0),
+                        None,
+                    );
+                }
+            }
+
+            if let Some((hx, hy, hw, hh)) = layout.header {
+                let header_font = (12.5 * scale).clamp(8.5, 36.0);
+                let header_gap = (4.0 * scale).max(2.0);
+                let overflow_w = if overflow.is_some() {
+                    (hw * 0.42).min(110.0 * scale)
+                } else {
+                    0.0
+                };
+                if !title.is_empty() {
+                    let title_w = if overflow.is_some() {
+                        (hw - overflow_w - header_gap).max(16.0)
+                    } else {
+                        hw
+                    };
+                    if let Ok((tl, _)) =
+                        self.create_layout(title, header_font, true, 0, title_w, hh)
+                    {
+                        self.draw_text_with_shadow(&tl, hx, hy, TEXT_WHITE, scale);
+                    }
+                }
+                if let Some(ov) = overflow
+                    && let Ok((ol, _)) =
+                        self.create_layout(ov, header_font, true, 2, overflow_w.max(16.0), hh)
+                {
+                    let ox = if title.is_empty() {
+                        hx
+                    } else {
+                        hx + hw - overflow_w.max(16.0)
+                    };
+                    self.draw_text_with_shadow(
+                        &ol,
+                        ox,
+                        hy,
+                        rgba(role_rgb(Role::Warn), 0.98),
+                        scale,
+                    );
+                }
+            }
+        }
+
+        fn draw_student_grid_tiles(
+            &mut self,
+            layout: &super::StudentGridLayout,
+            tiles: &[StudentTile],
+            scale: f32,
+        ) {
+            let tile_radius = (4.5 * scale).max(2.0);
+            let tile_stroke = (1.0 * scale).max(0.8);
+            let count_font = (14.5 * scale).clamp(9.0, 44.0);
+            let good_rgb = role_rgb(Role::Good);
+
+            for (tile, slot) in tiles.iter().zip(&layout.tiles) {
+                let (x0, y0, x1, y1) = slot.rect;
+                let card = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x0,
+                        top: y0,
+                        right: x1,
+                        bottom: y1,
+                    },
+                    radiusX: tile_radius,
+                    radiusY: tile_radius,
+                };
+                let (fill, border) = if tile.done {
+                    (rgba(good_rgb, 0.13), rgba(good_rgb, 0.56))
+                } else {
+                    (rgba((0.88, 0.94, 1.0), 0.08), rgba((0.88, 0.94, 1.0), 0.18))
+                };
+                // SAFETY: Drawing student tile backing card on active D2D1 context.
+                unsafe {
+                    self.brush.SetColor(&raw const fill);
+                    self.d2d_context
+                        .FillRoundedRectangle(&raw const card, &self.brush);
+                    self.brush.SetColor(&raw const border);
+                    self.d2d_context.DrawRoundedRectangle(
+                        &raw const card,
+                        &self.brush,
+                        tile_stroke,
+                        None,
+                    );
+                }
+
+                if let Some(icon_name) = tile.icon.as_deref()
+                    && let Some(bmp) = self.icon_bitmap(icon_name)
+                {
+                    let opacity = if tile.done { 0.62 } else { 1.0 };
+                    self.draw_bitmap_fit(&bmp, slot.icon_box, opacity);
+                } else if !tile.fallback_label.is_empty() {
+                    let (ix0, iy0, ix1, iy1) = slot.icon_box;
+                    let fallback_font = (11.5 * scale).clamp(8.5, 28.0);
+                    let fallback_color = if tile.done { TEXT_MUTED } else { TEXT_WHITE };
+                    if let Ok((fl, _)) = self.create_layout(
+                        &tile.fallback_label,
+                        fallback_font,
+                        true,
+                        1,
+                        (ix1 - ix0).max(8.0),
+                        (iy1 - iy0).max(10.0),
+                    ) {
+                        self.draw_text_with_shadow(&fl, ix0, iy0, fallback_color, scale);
+                    }
+                }
+
+                self.draw_star_badge(slot.star_center, slot.star_size, tile.star, scale);
+
+                let (cx0, cy0, cx1, cy1) = slot.count_rect;
+                let count_color = if tile.count_unread {
+                    STOCK_UNREAD_COLOR
+                } else if tile.done {
+                    stock_role_color(Role::Good)
+                } else {
+                    TEXT_WHITE
+                };
+                if let Ok((cl, _)) = self.create_layout(
+                    &tile.count,
+                    count_font,
+                    !tile.count_unread,
+                    2,
+                    (cx1 - cx0).max(8.0),
+                    (cy1 - cy0).max(10.0),
+                ) {
+                    self.draw_text_with_shadow(&cl, cx0, cy0, count_color, scale);
+                }
+            }
+        }
+
+        fn create_star_geometry(
+            &self,
+            cx: f32,
+            cy: f32,
+            outer_r: f32,
+            inner_r: f32,
+        ) -> Result<ID2D1PathGeometry1, String> {
+            use std::f32::consts::FRAC_PI_2;
+            use std::f32::consts::PI;
+
+            let mut pts = [Vector2::new(0.0, 0.0); 10];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let angle = -FRAC_PI_2 + (i as f32) * (PI / 5.0);
+                let r = if i % 2 == 0 { outer_r } else { inner_r };
+                *pt = Vector2::new(cx + r * angle.cos(), cy + r * angle.sin());
+            }
+            // SAFETY: Creating a local D2D1 path geometry and populating its closed 10-vertex star.
+            unsafe {
+                let geom = self
+                    .d2d_factory
+                    .CreatePathGeometry()
+                    .map_err(|e| format!("CreatePathGeometry failed: {e}"))?;
+                let sink = geom
+                    .Open()
+                    .map_err(|e| format!("ID2D1PathGeometry::Open failed: {e}"))?;
+                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&pts[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()
+                    .map_err(|e| format!("ID2D1GeometrySink::Close failed: {e}"))?;
+                Ok(geom)
+            }
+        }
+
+        fn draw_star_badge(
+            &mut self,
+            (cx, cy): (f32, f32),
+            size: f32,
+            badge: StarBadge,
+            scale: f32,
+        ) {
+            let outer_r = (size * 0.50).max(5.0);
+            let inner_r = outer_r * 0.54;
+            let (fill, rim, ink, text) = match badge {
+                StarBadge::Student(n) => (
+                    rgba((1.0, 212.0 / 255.0, 58.0 / 255.0), 0.98),
+                    rgba((232.0 / 255.0, 137.0 / 255.0, 12.0 / 255.0), 0.98),
+                    rgba(CONTRAST_RIM_RGB, 0.98),
+                    n.to_string(),
+                ),
+                StarBadge::Weapon(n) => (
+                    rgba((100.0 / 255.0, 228.0 / 255.0, 1.0), 0.98),
+                    rgba((36.0 / 255.0, 132.0 / 255.0, 174.0 / 255.0), 0.98),
+                    rgba(CONTRAST_RIM_RGB, 0.98),
+                    n.to_string(),
+                ),
+                StarBadge::Unknown => (
+                    rgba((88.0 / 255.0, 100.0 / 255.0, 118.0 / 255.0), 0.94),
+                    rgba((58.0 / 255.0, 68.0 / 255.0, 84.0 / 255.0), 0.94),
+                    TEXT_WHITE,
+                    "?".to_owned(),
+                ),
+            };
+            if let Ok(geom) = self.create_star_geometry(cx, cy, outer_r, inner_r) {
+                // SAFETY: Drawing 5-pointed star polygon with dark contrast halo and colored rim.
+                unsafe {
+                    self.d2d_context.SetTransform(&Matrix3x2::identity());
+                    self.brush.SetColor(&rgba(CONTRAST_RIM_RGB, 0.72));
+                    self.d2d_context.DrawGeometry(
+                        &geom,
+                        &self.brush,
+                        (2.8 * scale).max(1.5),
+                        Some(&self.round_stroke),
+                    );
+                    self.brush.SetColor(&raw const fill);
+                    self.d2d_context.FillGeometry(&geom, &self.brush, None);
+                    self.brush.SetColor(&raw const rim);
+                    self.d2d_context.DrawGeometry(
+                        &geom,
+                        &self.brush,
+                        (1.4 * scale).max(0.9),
+                        Some(&self.round_stroke),
+                    );
+                }
+            }
+
+            let digit_box = outer_r * 1.45;
+            let font_size = (size * 0.54).clamp(8.5, 28.0);
+            if let Ok((layout, _)) =
+                self.create_layout(&text, font_size, true, 1, digit_box, digit_box)
+            {
+                self.set_color(ink);
+                // SAFETY: Drawing centered digit directly inside the star's visual body.
+                unsafe {
+                    self.d2d_context.DrawTextLayout(
+                        Vector2::new(cx - digit_box * 0.5, cy - digit_box * 0.5 - 0.6 * scale),
+                        &layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
             }
@@ -5927,5 +6445,150 @@ mod tests {
             stage_list_lit, 0,
             "CountGrid must never bleed into stage list (x >= 1002)"
         );
+    }
+
+    #[test]
+    fn compute_student_grid_layout_anchors_bottom_left_and_separates_tiles_and_slots() {
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2354, 1324), (1600, 1200)] {
+            let vp = Viewport::new(w, h).expect("valid viewport");
+            let (lx, by) = vp.point((148.0, 818.0), crate::screen::Anchor::Middle);
+            for (cols, count) in [(1usize, 1usize), (5, 15), (7, 21)] {
+                let layout = compute_student_grid_layout(StudentGridMetrics {
+                    left: lx,
+                    bottom: by,
+                    col_count: cols,
+                    tile_count: count,
+                    has_header: true,
+                    scale: vp.scale,
+                })
+                .expect("valid student grid layout");
+                assert!((layout.left - lx).abs() < 0.05);
+                assert!((layout.top + layout.height - by).abs() < 0.05);
+                assert_eq!(layout.tiles.len(), count);
+                for (i, tile) in layout.tiles.iter().enumerate() {
+                    assert!(
+                        tile.icon_box.3 < tile.count_rect.1,
+                        "{w}x{h} icon must stay above star/count strip"
+                    );
+                    assert!(
+                        tile.star_center.0 + tile.star_size * 0.5 < tile.count_rect.0,
+                        "{w}x{h} star badge must stay left of eleph count"
+                    );
+                    assert!(
+                        tile.count_rect.2 <= tile.rect.2,
+                        "{w}x{h} count rect must stay inside tile"
+                    );
+                    let r = i / cols;
+                    let c = i % cols;
+                    if c > 0 {
+                        assert!(layout.tiles[i - 1].rect.2 < tile.rect.0);
+                    }
+                    if r > 0 {
+                        assert!(layout.tiles[i - cols].rect.3 < tile.rect.1);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compute_student_grid_layout(StudentGridMetrics {
+                left: 148.0,
+                bottom: 818.0,
+                col_count: 0,
+                tile_count: 5,
+                has_header: true,
+                scale: 1.0,
+            }),
+            None
+        );
+        assert_eq!(
+            compute_student_grid_layout(StudentGridMetrics {
+                left: 148.0,
+                bottom: 818.0,
+                col_count: 7,
+                tile_count: 0,
+                has_header: true,
+                scale: 1.0,
+            }),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offscreen_student_grid_renders_21_tiles_within_mission_left_card_bounds() {
+        use crate::guide::{Role, StarBadge, StudentTile};
+
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let tiles: Vec<StudentTile> = (0..21)
+            .map(|i| StudentTile {
+                icon: (i != 20).then(|| "item_icon_secretstone_aris".to_owned()),
+                fallback_label: format!("生徒{i}"),
+                star: match i % 4 {
+                    0 => StarBadge::Student(3),
+                    1 => StarBadge::Weapon(2),
+                    2 => StarBadge::Weapon(4),
+                    _ => StarBadge::Unknown,
+                },
+                count: if i % 4 == 3 {
+                    "?".to_owned()
+                } else {
+                    format!("{}", 15 + i * 7)
+                },
+                count_unread: i % 4 == 3,
+                done: i % 4 == 2,
+            })
+            .collect();
+        for left in [148.0f32, 204.0] {
+            let mark = Mark::student_grid(
+                (left, 818.0),
+                "任務 Hard 予約",
+                Some("ほか 3 名".to_owned()),
+                Role::Recommend,
+                7,
+                tiles.clone(),
+            )
+            .with_anchor(crate::screen::Anchor::Middle);
+            let bgra =
+                win::render_offscreen_bgra(&vp, &[mark]).expect("StudentGrid renders offscreen");
+            let mut inside_lit = 0usize;
+            let mut below_bar_lit = 0usize;
+            let mut into_campaign_lit = 0usize;
+            let mut into_equip_lit = 0usize;
+            for y in 0..1080u32 {
+                for x in 0..1920u32 {
+                    let a = bgra[((y * 1920 + x) * 4 + 3) as usize];
+                    if a > 16 {
+                        if (140..=802).contains(&x) && (510..=825).contains(&y) {
+                            inside_lit += 1;
+                        }
+                        if y >= 826 {
+                            below_bar_lit += 1;
+                        }
+                        if y <= 496 {
+                            into_campaign_lit += 1;
+                        }
+                        if x >= 806 {
+                            into_equip_lit += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                inside_lit > 80_000,
+                "left={left}: StudentGrid must draw visible pixels"
+            );
+            assert_eq!(
+                below_bar_lit, 0,
+                "left={left}: StudentGrid must never bleed into bottom bar (y >= 826)"
+            );
+            assert_eq!(
+                into_campaign_lit, 0,
+                "left={left}: StudentGrid must never bleed into campaign banner (y <= 496)"
+            );
+            assert_eq!(
+                into_equip_lit, 0,
+                "left={left}: StudentGrid must never bleed into Area 31 2-col equipment grid (x >= 806)"
+            );
+        }
     }
 }

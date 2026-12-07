@@ -1789,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn core_mission_hard_tab_keeps_equipment_grid_and_reserved_hard_list() {
+    fn core_mission_hard_tab_keeps_equipment_grid_and_reserved_hard_grid() {
         use crate::{guide::Mark, mission::MissionTab};
 
         let (core, dir, mut rx) = shop_overlay_test_core("mission-hard", &Kept::default());
@@ -1823,9 +1823,9 @@ mod tests {
         );
         if cfg!(windows) {
             let marks = core.overlay_marks();
-            assert_eq!(marks.len(), 2, "Hard tab keeps CountGrid + Hard list");
+            assert_eq!(marks.len(), 2, "Hard tab keeps CountGrid + StudentGrid");
             assert!(matches!(marks[0], Mark::CountGrid { .. }));
-            assert!(matches!(marks[1], Mark::List { .. }));
+            assert!(matches!(marks[1], Mark::StudentGrid { .. }));
         } else {
             assert_eq!(core.overlay_marks(), Vec::new());
         }

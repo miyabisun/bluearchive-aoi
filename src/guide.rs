@@ -277,6 +277,91 @@ pub fn count_grid_ref_size(columns: &[CountColumn], group_size: usize) -> (f32, 
     (width, height)
 }
 
+/// Star tier badge drawn inside a `Mark::StudentGrid` tile as a 5-pointed star containing a
+/// centered digit (or `?` when unread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarBadge {
+    /// Student star `★1..★4` (gold 5-pointed star with `1..=4` inside).
+    Student(u8),
+    /// Unique weapon star `固有1..固有4` (cyan 5-pointed star with `1..=4` inside).
+    Weapon(u8),
+    /// Unread student star (muted slate star with `?` inside).
+    Unknown,
+}
+
+impl StarBadge {
+    /// Converts a student's combined star value (`1..=4` student stars, `5..=8` unique weapon
+    /// stars, `None` unread) into a `StarBadge` via `view::star_marks`.
+    pub fn from_star(star: Option<u8>) -> Self {
+        let Some(star) = star.filter(|&s| s > 0) else {
+            return Self::Unknown;
+        };
+        let marks = view::star_marks(star);
+        match marks.kind {
+            view::StarKind::Student => Self::Student(marks.places.end),
+            view::StarKind::Weapon => Self::Weapon(marks.places.end),
+        }
+    }
+}
+
+/// One compact student portrait tile inside a `Mark::StudentGrid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudentTile {
+    /// Built-in eleph/portrait icon name resolved via `crate::icon`.
+    pub icon: Option<String>,
+    /// Short student name rendered centered inside the portrait slot only if `icon` is missing.
+    pub fallback_label: String,
+    /// Star or unique weapon star badge (`★1..4`, `固有1..4`, or `?`).
+    pub star: StarBadge,
+    /// Compact held eleph count text (e.g. `"32"`, `"136"`, `"1,234"`, or `"?"`).
+    pub count: String,
+    /// Whether the held count has never been read (`"?"`, rendered muted).
+    pub count_unread: bool,
+    /// Whether this student has reached `固有4` (rendered as completed).
+    pub done: bool,
+}
+
+/// Shared reference dimensions of `Mark::StudentGrid` in 1920x1080 coordinates.
+pub const STUDENT_GRID_HEADER_H: f32 = 20.0;
+pub const STUDENT_GRID_HEADER_GAP: f32 = 3.0;
+pub const STUDENT_GRID_TILE_W: f32 = 78.0;
+pub const STUDENT_GRID_TILE_H: f32 = 86.0;
+pub const STUDENT_GRID_COL_GAP: f32 = 4.0;
+pub const STUDENT_GRID_ROW_GAP: f32 = 4.0;
+pub const STUDENT_GRID_PAD_Y: f32 = 5.0;
+pub const STUDENT_GRID_LEFT_CHROME: f32 = 12.0;
+pub const STUDENT_GRID_PAD_RIGHT: f32 = 8.0;
+/// Minimum panel width when a header title is present so 1-column grids never clip the title.
+pub const STUDENT_GRID_MIN_TITLE_W: f32 = 140.0;
+
+/// Computes the `(width, height)` of a `Mark::StudentGrid` in 1920x1080 reference coordinates.
+pub fn student_grid_ref_size(columns: usize, tile_count: usize, has_header: bool) -> (f32, f32) {
+    if columns == 0 || tile_count == 0 {
+        return (0.0, 0.0);
+    }
+    let cols = columns.min(tile_count);
+    let rows = tile_count.div_ceil(cols);
+    let raw_width = STUDENT_GRID_LEFT_CHROME
+        + (cols as f32) * STUDENT_GRID_TILE_W
+        + (cols.saturating_sub(1) as f32) * STUDENT_GRID_COL_GAP
+        + STUDENT_GRID_PAD_RIGHT;
+    let width = if has_header {
+        raw_width.max(STUDENT_GRID_MIN_TITLE_W)
+    } else {
+        raw_width
+    };
+    let header_band = if has_header {
+        STUDENT_GRID_HEADER_H + STUDENT_GRID_HEADER_GAP
+    } else {
+        0.0
+    };
+    let height = STUDENT_GRID_PAD_Y * 2.0
+        + header_band
+        + (rows as f32) * STUDENT_GRID_TILE_H
+        + (rows.saturating_sub(1) as f32) * STUDENT_GRID_ROW_GAP;
+    (width, height)
+}
+
 /// Pure data description of one Tactical HUD overlay mark in 1920x1080 reference coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mark {
@@ -352,6 +437,20 @@ pub enum Mark {
         /// Optional row grouping stride (e.g. `3` for Attack/Defense/Support triplets; `0` = none).
         group_size: usize,
         columns: Vec<CountColumn>,
+        anchor: Anchor,
+    },
+    /// Compact dark-glass student portrait tile grid anchored at its bottom-left corner
+    /// `(left, bottom)` in 1920x1080 reference coordinates (used on 任務 for up to 21 reserved
+    /// Hard students, matching 一括掃討's 7 pages x 3 stages limit).
+    StudentGrid {
+        bottom_left: (f32, f32),
+        title: String,
+        /// Optional right-aligned overflow caption (e.g. `"ほか 3 名"` when > 21 reserved).
+        overflow: Option<String>,
+        role: Role,
+        /// Number of tile columns per row (`1..=7`).
+        columns: usize,
+        tiles: Vec<StudentTile>,
         anchor: Anchor,
     },
 }
@@ -523,6 +622,26 @@ impl Mark {
         }
     }
 
+    /// Creates a compact bottom-left anchored `Mark::StudentGrid` anchored to `Anchor::Middle`.
+    pub fn student_grid(
+        bottom_left: (f32, f32),
+        title: impl Into<String>,
+        overflow: Option<String>,
+        role: Role,
+        columns: usize,
+        tiles: Vec<StudentTile>,
+    ) -> Self {
+        Self::StudentGrid {
+            bottom_left,
+            title: title.into(),
+            overflow,
+            role,
+            columns,
+            tiles,
+            anchor: Anchor::Middle,
+        }
+    }
+
     /// Sets the vertical aspect-ratio anchor (`Top`, `Middle`, or `Bottom`) on this mark.
     #[must_use]
     pub fn with_anchor(mut self, target: Anchor) -> Self {
@@ -533,7 +652,8 @@ impl Mark {
             | Self::Arrow { anchor, .. }
             | Self::Seek { anchor, .. }
             | Self::StockTable { anchor, .. }
-            | Self::CountGrid { anchor, .. } => *anchor = target,
+            | Self::CountGrid { anchor, .. }
+            | Self::StudentGrid { anchor, .. } => *anchor = target,
         }
         self
     }
@@ -548,6 +668,7 @@ impl Mark {
             Self::Seek { .. } => "seek",
             Self::StockTable { .. } => "stock_table",
             Self::CountGrid { .. } => "count_grid",
+            Self::StudentGrid { .. } => "student_grid",
         }
     }
 }
@@ -1177,22 +1298,26 @@ const MISSION_EQUIP_ROWS_PER_COL: usize = 9;
 /// Row grouping stride matching Blue Archive's Attack / Defense / Support equipment triplets.
 const MISSION_EQUIP_GROUP_SIZE: usize = 3;
 
-/// Bottom-left placement of the reserved Hard students `Mark::List` above `☆ スター獲得状況`
-/// on 任務 in 1920x1080 reference coordinates (`Anchor::Middle`).
+/// Bottom-left placement of the reserved Hard students `Mark::StudentGrid` above
+/// `☆ スター獲得状況` on 任務 in 1920x1080 reference coordinates (`Anchor::Middle`).
 ///
 /// Measured on live `2354x1324` 任務 captures:
-/// - `☆ スター獲得状況` + gold progress bar spans `x ≈ 162..492`, `y ≈ 845..920`.
-/// - `獲得済み` button starts at `x ≈ 509.8`, so `x = 148..504` (`width = 356`) aligns cleanly
-///   over the star progress bar without overhanging the buttons.
-const MISSION_HARD_LIST_LEFT: f32 = 148.0;
-const MISSION_HARD_LIST_BOTTOM: f32 = 818.0;
-const MISSION_HARD_LIST_WIDTH: f32 = 356.0;
-const MISSION_HARD_LIST_TITLE: &str = "任務 Hard 予約";
-/// Maximum Hard list rows when no left `<` arrow plate is present (`top = 508 > 496` campaign).
-const MISSION_HARD_MAX_ROWS_DEFAULT: usize = 9;
-/// Maximum Hard list rows when a left `<` area arrow plate is present
-/// (`top = 628 > 609.5` arrow plate bottom + glow).
-const MISSION_HARD_MAX_ROWS_WITH_LEFT_ARROW: usize = 5;
+/// - `☆ スター獲得状況` + gold progress bar spans `x ≈ 162..492`, `y ≈ 845..920`; the bottom
+///   white bar starts at `y ≈ 826.3`, so `bottom = 818.0` stays strictly above the bar.
+/// - The campaign banner ends at `y ≈ 496.0`; 3 rows of 86 px tiles plus a 20 px header measure
+///   299 px tall (`y = 519..818`), leaving 23 px clear below the campaign banner.
+/// - A full 7-column grid (21 students = 一括掃討's 7 pages x 3 stages cap) measures 590 px wide:
+///   at `x = 148..738` it stays 68 px clear of Area 31's 2-column equipment grid (`x = 806..992`),
+///   and even when shifted to `x = 204..794` to clear a wide unmet `<` arrow plate (`x ≈ 24..198`,
+///   `y ≈ 573..605`), it still leaves a 12 px gap before `x = 806`.
+const MISSION_HARD_GRID_LEFT: f32 = 148.0;
+const MISSION_HARD_GRID_LEFT_CLEAR_ARROW: f32 = 204.0;
+const MISSION_HARD_GRID_BOTTOM: f32 = 818.0;
+const MISSION_HARD_GRID_TITLE: &str = "任務 Hard 予約";
+/// Maximum reserved Hard students displayed in full (7 sweep preset pages x 3 stages = 21).
+pub const MISSION_HARD_MAX_VISIBLE: usize = 21;
+/// Maximum tile columns per row (7 columns x 3 rows = 21 students).
+const MISSION_HARD_MAX_COLS: usize = 7;
 
 /// Extracts the numeric equipment tier from an icon identifier such as
 /// `"equipment_icon_hat_tier10"` (`Some(10)`) or `"equipment_icon_hat_tier11"` (`Some(11)`).
@@ -1286,63 +1411,61 @@ pub fn mission_equipment_grid(slots: &[SlotRow], equipment_read: bool) -> Option
     )
 }
 
-/// Builds the bottom-aligned reserved 任務 Hard student summary panel positioned directly above
-/// `☆ スター獲得状況`, showing each reserved student's current star/weapon tier and held eleph
-/// count (e.g. `"固有2 / 148文字"`). Returns `None` when no Hard students are reserved.
-pub fn mission_hard_list(hard: &[HardCard], has_left_arrow: bool) -> Option<Mark> {
-    let mut items: Vec<ListItem> = hard
-        .iter()
-        .filter(|card| card.reserved)
+/// Builds the compact reserved 任務 Hard student portrait grid positioned above
+/// `☆ スター獲得状況`, showing each reserved student's face icon (`card.icon`), a 5-pointed star
+/// containing their star / unique weapon tier digit, and their held eleph count.
+///
+/// Always displays up to `MISSION_HARD_MAX_VISIBLE` (21 = 7 sweep preset pages x 3 stages)
+/// students in balanced rows (up to 7 columns x 3 rows) without dropping any; when more than 21
+/// are reserved, keeps all 21 tiles visible and shows `"ほか N 名"` in the header. Returns `None`
+/// when no Hard students are reserved.
+pub fn mission_hard_grid(hard: &[HardCard], clear_left_arrow_plate: bool) -> Option<Mark> {
+    let reserved: Vec<&HardCard> = hard.iter().filter(|card| card.reserved).collect();
+    if reserved.is_empty() {
+        return None;
+    }
+
+    let overflow = (reserved.len() > MISSION_HARD_MAX_VISIBLE)
+        .then(|| format!("ほか {} 名", reserved.len() - MISSION_HARD_MAX_VISIBLE));
+    let tiles: Vec<StudentTile> = reserved
+        .into_iter()
+        .take(MISSION_HARD_MAX_VISIBLE)
         .map(|card| {
-            let label = card
+            let (count, count_unread) = match card.held {
+                Some(n) => (view::format_count(n), false),
+                None => ("?".to_owned(), true),
+            };
+            let fallback_label = card
                 .name
                 .strip_suffix("の神名文字")
                 .unwrap_or(&card.name)
                 .to_owned();
-            let star = card.star.map_or_else(|| "?".to_owned(), view::star_name);
-            let held = card.held.map_or_else(
-                || "?文字".to_owned(),
-                |count| format!("{}文字", view::format_count(count)),
-            );
-            let role = if card.done {
-                Role::Good
-            } else if card.star.is_none() && card.held.is_none() {
-                Role::Neutral
-            } else {
-                Role::Recommend
-            };
-            let mut item = ListItem::new(label, role)
-                .with_detail(format!("{star} / {held}"))
-                .with_done(card.done);
-            if !card.icon.is_empty() {
-                item = item.with_icon(card.icon.clone());
+            StudentTile {
+                icon: (!card.icon.is_empty()).then(|| card.icon.clone()),
+                fallback_label,
+                star: StarBadge::from_star(card.star),
+                count,
+                count_unread,
+                done: card.done,
             }
-            item
         })
         .collect();
-    if items.is_empty() {
-        return None;
-    }
 
-    let max_rows = if has_left_arrow {
-        MISSION_HARD_MAX_ROWS_WITH_LEFT_ARROW
+    let rows = tiles.len().div_ceil(MISSION_HARD_MAX_COLS);
+    let columns = tiles.len().div_ceil(rows);
+    let left = if clear_left_arrow_plate && rows >= 2 {
+        MISSION_HARD_GRID_LEFT_CLEAR_ARROW
     } else {
-        MISSION_HARD_MAX_ROWS_DEFAULT
+        MISSION_HARD_GRID_LEFT
     };
-    if items.len() > max_rows {
-        let omitted = items.len() - (max_rows - 1);
-        items.truncate(max_rows - 1);
-        items.push(ListItem::new(format!("ほか {omitted} 名"), Role::Neutral));
-    }
-
-    let top = MISSION_HARD_LIST_BOTTOM - list_ref_height(items.len());
     Some(
-        Mark::list(
-            (MISSION_HARD_LIST_LEFT, top),
-            MISSION_HARD_LIST_WIDTH,
-            MISSION_HARD_LIST_TITLE,
+        Mark::student_grid(
+            (left, MISSION_HARD_GRID_BOTTOM),
+            MISSION_HARD_GRID_TITLE,
+            overflow,
             Role::Recommend,
-            items,
+            columns,
+            tiles,
         )
         .with_anchor(Anchor::Middle),
     )
@@ -1364,9 +1487,10 @@ pub fn mission_hard_list(hard: &[HardCard], has_left_arrow: bool) -> Option<Mark
 /// - **Equipment blueprint stock (`Mark::CountGrid`)**: on both Normal and Hard tabs, places an
 ///   ultra-compact icon + piece-count grid above `一括掃討` and immediately left of the stage
 ///   list whenever `slots` is non-empty.
-/// - **Reserved Hard students (`Mark::List`)**: on both Normal and Hard tabs, places a compact
-///   summary panel above `☆ スター獲得状況` showing each reserved student's star/weapon tier and
-///   held elephs whenever at least one Hard student is reserved.
+/// - **Reserved Hard students (`Mark::StudentGrid`)**: on both Normal and Hard tabs, places a
+///   compact portrait tile grid above `☆ スター獲得状況` showing up to 21 reserved students
+///   (face icon, star + digit badge, and held eleph count) whenever at least one Hard student is
+///   reserved.
 pub fn for_mission(
     seen: &MissionSeen,
     farm: Option<&Farm>,
@@ -1386,20 +1510,25 @@ pub fn for_mission(
         Vec::new()
     };
 
-    let has_left_arrow = marks.iter().any(|m| {
+    // Short reached-ratio labels like `"#2 28-3"` (CJK-weighted width <= 9) stay completely left
+    // of the left card (x < 140), while multi-target labels with full-width `"など"` (e.g.
+    // `"#2 28-3 など"`, width 12) and unmet labels (`"Area 24 (24-1 など)"`, width 19) extend past
+    // x = 148 in the y = 573..605 band.
+    let clear_left_arrow_plate = marks.iter().any(|m| {
         matches!(
             m,
             Mark::Arrow {
                 direction: Direction::Left,
+                label: Some(text),
                 ..
-            }
+            } if text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>() > 9
         )
     });
     if let Some(grid) = mission_equipment_grid(slots, equipment_read) {
         marks.push(grid);
     }
-    if let Some(hard_list) = mission_hard_list(hard, has_left_arrow) {
-        marks.push(hard_list);
+    if let Some(hard_grid) = mission_hard_grid(hard, clear_left_arrow_plate) {
+        marks.push(hard_grid);
     }
     marks
 }
@@ -4782,8 +4911,8 @@ mod tests {
         );
 
         // Future Area 31: 9 T10 + 6 T11 = 15 items wraps into 2 ultra-narrow columns without
-        // growing taller or colliding with the Hard list on the left (x <= 504), deriving each
-        // column's tier header from its icon tier.
+        // growing taller or colliding with the full 21-student Hard grid on the left, deriving
+        // each column's tier header from its icon tier.
         let mut fifteen = nine;
         fifteen.extend(sample_nine_slots().into_iter().take(6).map(|mut s| {
             s.icon = s.icon.replace("_tier10", "_tier11");
@@ -4803,10 +4932,12 @@ mod tests {
         assert_eq!(cols2[1].entries.len(), 6);
         let (w2, h2) = count_grid_ref_size(&cols2, gs2);
         assert!((h2 - h1).abs() < 0.01, "wrapping keeps height unchanged");
+        let (max_hard_w, _) =
+            student_grid_ref_size(MISSION_HARD_MAX_COLS, MISSION_HARD_MAX_VISIBLE, true);
         assert!(
             MISSION_EQUIP_BOTTOM_RIGHT.0 - w2
-                > MISSION_HARD_LIST_LEFT + MISSION_HARD_LIST_WIDTH + 200.0,
-            "2-column T10+T11 grid stays well clear of reserved Hard students list"
+                > MISSION_HARD_GRID_LEFT_CLEAR_ARROW + max_hard_w + 10.0,
+            "2-column T10+T11 grid stays strictly clear of full 21-student Hard grid even when arrow-shifted"
         );
 
         // In-place T11 upgrade (all 9 slots upgraded to _tier11) derives "T11 個分" on column 0.
@@ -4827,7 +4958,7 @@ mod tests {
     }
 
     #[test]
-    fn mission_hard_list_formats_reserved_students_and_avoids_left_arrow_and_campaign() {
+    fn mission_hard_grid_formats_star_badges_and_counts() {
         let none_reserved = vec![sample_hard_card(
             1,
             "アルの神名文字",
@@ -4835,7 +4966,7 @@ mod tests {
             Some(80),
             false,
         )];
-        assert_eq!(mission_hard_list(&none_reserved, false), None);
+        assert_eq!(mission_hard_grid(&none_reserved, false), None);
 
         let cards = vec![
             sample_hard_card(1, "アルの神名文字", Some(6), Some(148), true),
@@ -4844,86 +4975,153 @@ mod tests {
             sample_hard_card(4, "イオリの神名文字", Some(8), Some(12), true),
             sample_hard_card(5, "シロコの神名文字", Some(5), Some(30), false),
         ];
-        let mark = mission_hard_list(&cards, false).expect("reserved Hard students emit List");
-        let Mark::List {
-            at,
-            width,
+        let mark =
+            mission_hard_grid(&cards, false).expect("reserved Hard students emit StudentGrid");
+        assert_eq!(mark.kind_name(), "student_grid");
+        let Mark::StudentGrid {
+            bottom_left,
             title,
-            items,
+            overflow,
+            role,
+            columns,
+            tiles,
             anchor,
-            ..
         } = mark
         else {
-            panic!("expected List");
+            panic!("expected StudentGrid");
         };
-        assert_eq!(title, MISSION_HARD_LIST_TITLE);
+        assert_eq!(title, MISSION_HARD_GRID_TITLE);
+        assert_eq!(overflow, None);
+        assert_eq!(role, Role::Recommend);
         assert_eq!(anchor, Anchor::Middle);
-        assert_eq!(at.0, MISSION_HARD_LIST_LEFT);
-        assert_eq!(width, MISSION_HARD_LIST_WIDTH);
-        assert!(
-            at.0 + width < 509.8,
-            "right edge stops cleanly left of 獲得済み button"
+        assert_eq!(
+            bottom_left,
+            (MISSION_HARD_GRID_LEFT, MISSION_HARD_GRID_BOTTOM)
         );
-        let bottom = at.1 + list_ref_height(items.len());
-        assert!((bottom - MISSION_HARD_LIST_BOTTOM).abs() < 0.01);
-        assert_eq!(items.len(), 4, "unreserved students excluded");
-        assert_eq!(items[0].label, "アル");
-        assert_eq!(items[0].detail.as_deref(), Some("固有2 / 148文字"));
-        assert_eq!(items[0].role, Role::Recommend);
-        assert!(!items[0].done);
+        assert_eq!(columns, 4, "4 students render in 1 row of 4 columns");
+        assert_eq!(tiles.len(), 4, "unreserved students excluded");
 
-        assert_eq!(items[1].label, "ヒナ");
-        assert_eq!(items[1].detail.as_deref(), Some("★3 / 85文字"));
+        assert_eq!(tiles[0].icon.as_deref(), Some("item_icon_secretstone_1"));
+        assert_eq!(tiles[0].fallback_label, "アル");
+        assert_eq!(tiles[0].star, StarBadge::Weapon(2));
+        assert_eq!(tiles[0].count, "148");
+        assert!(!tiles[0].count_unread);
+        assert!(!tiles[0].done);
 
-        assert_eq!(items[2].label, "ホシノ");
-        assert_eq!(items[2].detail.as_deref(), Some("? / ?文字"));
-        assert_eq!(items[2].role, Role::Neutral);
+        assert_eq!(tiles[1].star, StarBadge::Student(3));
+        assert_eq!(tiles[1].count, "85");
+        assert!(!tiles[1].done);
 
-        assert_eq!(items[3].label, "イオリ");
-        assert_eq!(items[3].detail.as_deref(), Some("固有4 / 12文字"));
-        assert_eq!(items[3].role, Role::Good);
-        assert!(items[3].done);
+        assert_eq!(tiles[2].star, StarBadge::Unknown);
+        assert_eq!(tiles[2].count, "?");
+        assert!(tiles[2].count_unread);
 
-        // Overflow capping: 11 reserved students cap to 5 rows with left arrow (below y=594 plate)
-        // and 9 rows without left arrow (below y=496 campaign banner).
-        let many: Vec<HardCard> = (0..11)
-            .map(|i| {
-                sample_hard_card(
-                    100 + i,
-                    &format!("生徒{i}の神名文字"),
-                    Some(5),
-                    Some(10),
-                    true,
-                )
-            })
-            .collect();
-        let Mark::List {
-            at: at_arrow,
-            items: items_arrow,
+        assert_eq!(tiles[3].star, StarBadge::Weapon(4));
+        assert_eq!(tiles[3].count, "12");
+        assert!(tiles[3].done);
+
+        assert_eq!(StarBadge::from_star(Some(0)), StarBadge::Unknown);
+        assert_eq!(
+            student_grid_ref_size(1, 1, true).0,
+            STUDENT_GRID_MIN_TITLE_W,
+            "1-column titled grid keeps minimum width floor so header never clips"
+        );
+        // 1-row grid (y = 699..818) stays well below < arrow plate (y <= 609.5) and never shifts.
+        let Mark::StudentGrid {
+            bottom_left: bl_one_row,
             ..
-        } = mission_hard_list(&many, true).expect("capped with arrow")
+        } = mission_hard_grid(&cards, true).expect("1-row grid with arrow")
         else {
-            panic!("expected List");
+            panic!("expected StudentGrid");
         };
-        assert_eq!(items_arrow.len(), 5);
-        assert_eq!(items_arrow[4].label, "ほか 7 名");
-        assert!(at_arrow.1 > 600.0, "stays strictly below < arrow plate");
-
-        let Mark::List {
-            at: at_plain,
-            items: items_plain,
-            ..
-        } = mission_hard_list(&many, false).expect("capped without arrow")
-        else {
-            panic!("expected List");
-        };
-        assert_eq!(items_plain.len(), 9);
-        assert_eq!(items_plain[8].label, "ほか 3 名");
-        assert!(at_plain.1 > 496.0, "stays strictly below campaign banner");
+        assert_eq!(bl_one_row.0, MISSION_HARD_GRID_LEFT);
     }
 
     #[test]
-    fn for_mission_emits_equipment_and_hard_lists_on_both_normal_and_hard_tabs() {
+    fn mission_hard_grid_shows_up_to_21_and_overflow_beyond_21() {
+        let make_n = |n: usize| -> Vec<HardCard> {
+            (0..n)
+                .map(|i| {
+                    sample_hard_card(
+                        100 + i as i64,
+                        &format!("生徒{i}の神名文字"),
+                        Some(5),
+                        Some(10 + i as u32),
+                        true,
+                    )
+                })
+                .collect()
+        };
+
+        let Mark::StudentGrid {
+            columns: cols_15,
+            tiles: tiles_15,
+            overflow: ov_15,
+            ..
+        } = mission_hard_grid(&make_n(15), false).expect("15 reserved")
+        else {
+            panic!("expected StudentGrid");
+        };
+        assert_eq!(tiles_15.len(), 15);
+        assert_eq!(cols_15, 5, "15 students balance into 5 cols x 3 rows");
+        assert_eq!(ov_15, None, "15 <= 21 must not truncate");
+
+        let Mark::StudentGrid {
+            bottom_left: bl_21,
+            columns: cols_21,
+            tiles: tiles_21,
+            overflow: ov_21,
+            ..
+        } = mission_hard_grid(&make_n(21), false).expect("21 reserved")
+        else {
+            panic!("expected StudentGrid");
+        };
+        assert_eq!(tiles_21.len(), 21, "all 21 students must be shown");
+        assert_eq!(cols_21, 7, "21 students fill 7 cols x 3 rows");
+        assert_eq!(ov_21, None, "21 is within the mandatory cap");
+        let (w_21, h_21) = student_grid_ref_size(cols_21, tiles_21.len(), true);
+        assert!(
+            bl_21.1 - h_21 > 496.0,
+            "3-row 21-student grid stays strictly below campaign banner: top={}",
+            bl_21.1 - h_21
+        );
+        assert!(
+            bl_21.1 < 826.3,
+            "bottom stays strictly above ☆ スター獲得状況 / 獲得済み / 一括掃討"
+        );
+        assert!(
+            bl_21.0 + w_21 < 806.0,
+            "21-student grid stays strictly left of Area 31 2-col equipment grid: right={}",
+            bl_21.0 + w_21
+        );
+
+        // More than 21 reserved (e.g. 24) keeps all 21 tiles visible and shows "ほか 3 名" in header.
+        let Mark::StudentGrid {
+            bottom_left: bl_24,
+            columns: cols_24,
+            tiles: tiles_24,
+            overflow: ov_24,
+            ..
+        } = mission_hard_grid(&make_n(24), true).expect("24 reserved with long arrow")
+        else {
+            panic!("expected StudentGrid");
+        };
+        assert_eq!(tiles_24.len(), 21, "all 21 mandatory slots stay displayed");
+        assert_eq!(cols_24, 7);
+        assert_eq!(ov_24.as_deref(), Some("ほか 3 名"));
+        assert_eq!(
+            bl_24.0, MISSION_HARD_GRID_LEFT_CLEAR_ARROW,
+            "multi-row grid shifts right to stay clear of wide unmet < arrow plate"
+        );
+        assert!(
+            bl_24.0 + w_21 < 806.0,
+            "even when arrow-shifted, 21-student grid clears Area 31 2-col equipment grid: right={}",
+            bl_24.0 + w_21
+        );
+    }
+
+    #[test]
+    fn for_mission_emits_equipment_and_hard_grids_on_both_normal_and_hard_tabs() {
         let slots = sample_nine_slots();
         let hard = vec![sample_hard_card(
             1,
@@ -4953,7 +5151,11 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Mark::CountGrid { .. }))
         );
-        assert!(normal_marks.iter().any(|m| matches!(m, Mark::List { .. })));
+        assert!(
+            normal_marks
+                .iter()
+                .any(|m| matches!(m, Mark::StudentGrid { .. }))
+        );
 
         let hard_marks = for_mission(&hard_seen, Some(&farm), &slots, true, &hard);
         assert!(
@@ -4963,8 +5165,57 @@ mod tests {
             )),
             "Hard tab never emits Normal stage frames, seeks, or arrows"
         );
-        assert_eq!(hard_marks.len(), 2, "Hard tab emits CountGrid + Hard list");
+        assert_eq!(
+            hard_marks.len(),
+            2,
+            "Hard tab emits CountGrid + StudentGrid"
+        );
         assert!(matches!(hard_marks[0], Mark::CountGrid { .. }));
-        assert!(matches!(hard_marks[1], Mark::List { .. }));
+        assert!(matches!(hard_marks[1], Mark::StudentGrid { .. }));
+    }
+
+    #[test]
+    fn for_mission_shifts_multi_row_hard_grid_only_when_left_arrow_plate_reaches_card() {
+        let slots = sample_nine_slots();
+        let hard_15: Vec<HardCard> = (0..15)
+            .map(|i| {
+                sample_hard_card(
+                    200 + i,
+                    &format!("生徒{i}の神名文字"),
+                    Some(6),
+                    Some(20),
+                    true,
+                )
+            })
+            .collect();
+        let seen = MissionSeen {
+            area: 29,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(29, &[1, 2, 3, 4]),
+        };
+        let grid_left = |farm: &Farm| -> f32 {
+            for_mission(&seen, Some(farm), &slots, true, &hard_15)
+                .into_iter()
+                .find_map(|m| match m {
+                    Mark::StudentGrid { bottom_left, .. } => Some(bottom_left.0),
+                    _ => None,
+                })
+                .expect("StudentGrid emitted")
+        };
+
+        // Single earlier Top-3 stage ("#2 28-3") stays left of x = 132 -> grid stays at 148.0.
+        let reached_single = sample_reached_farm(&["29-2", "28-3", "29-1"]);
+        assert_eq!(grid_left(&reached_single), MISSION_HARD_GRID_LEFT);
+
+        // Two earlier Top-3 stages ("#2 28-3 など") extend past x = 148 -> grid shifts to 204.0.
+        let reached_multi = sample_reached_farm(&["29-2", "28-3", "27-1"]);
+        assert_eq!(
+            grid_left(&reached_multi),
+            MISSION_HARD_GRID_LEFT_CLEAR_ARROW
+        );
+
+        // Unmet earlier area ("Area 24 (24-1 など)") extends to x ≈ 198 -> grid shifts to 204.0.
+        let unmet_multi = sample_unmet_farm(&["24-1", "24-2"]);
+        assert_eq!(grid_left(&unmet_multi), MISSION_HARD_GRID_LEFT_CLEAR_ARROW);
     }
 }
