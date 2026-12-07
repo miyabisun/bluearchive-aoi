@@ -35,7 +35,7 @@ use crate::{
     supply::ProcureLine,
     tally::Tally,
     update,
-    watch::{self, Place, Status, StudentRow, Update},
+    watch::{self, ListProgress, Place, Status, StudentRow, Update},
     work::{HardCard, WorkRows},
 };
 
@@ -287,7 +287,8 @@ impl Snapshot {
             Update::Phone(link) => return self.phone = link,
             Update::Cast(cast) => return self.cast = cast,
             Update::Place(place) => return self.place = place,
-            Update::ShopView(_)
+            Update::ListProgress(_)
+            | Update::ShopView(_)
             | Update::Scrimmage(_)
             | Update::Commission(_)
             | Update::Mission(_)
@@ -374,6 +375,7 @@ pub fn restart() -> ! {
 pub struct Live {
     pub status: Status,
     pub place: Option<Place>,
+    pub list_progress: Option<ListProgress>,
     pub shop_view: Option<ShopView>,
     pub scrimmage: Option<ScrimmageSeen>,
     pub commission: Option<CommissionSeen>,
@@ -391,6 +393,7 @@ impl Live {
         Self {
             status: snapshot.status.clone(),
             place: snapshot.place,
+            list_progress: None,
             shop_view: None,
             scrimmage: None,
             commission: None,
@@ -412,6 +415,7 @@ impl Live {
     }
 
     fn clear_overlays(&mut self) {
+        self.list_progress = None;
         self.shop_view = None;
         self.scrimmage = None;
         self.commission = None;
@@ -423,6 +427,9 @@ impl Live {
     }
 
     fn retain_overlays_for(&mut self, place: Option<Place>) {
+        if place.is_some() {
+            self.list_progress = None;
+        }
         if self
             .shop_view
             .as_ref()
@@ -591,6 +598,9 @@ impl Core {
                     live.retain_overlays_for(place);
                 });
                 let _ = self.changed.unbounded_send(());
+            }
+            Some(Update::ListProgress(progress)) => {
+                self.update_live_overlay(status, |live| live.list_progress = progress);
             }
             Some(Update::ShopView(view)) => {
                 self.update_live_overlay(status, |live| live.shop_view = Some(view));
@@ -887,6 +897,7 @@ impl Core {
             &snapshot,
             live.place,
             ScreenViews {
+                list_progress: live.list_progress.as_ref(),
                 shop: live.shop_view.as_ref(),
                 scrimmage: live.scrimmage.as_ref(),
                 commission: live.commission.as_ref(),
@@ -907,6 +918,17 @@ impl Core {
     /// Replaces the currently displayed Tactical HUD overlay marks.
     pub fn set_overlay_marks(&self, marks: Vec<Mark>) {
         self.overlay_state.set_marks(marks);
+    }
+
+    /// Updates the currently observed item/equipment list visit progress and refreshes the overlay.
+    pub fn set_list_progress(&self, progress: Option<ListProgress>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.list_progress == progress {
+            return;
+        }
+        live.list_progress = progress;
+        drop(live);
+        self.refresh_overlay();
     }
 
     /// Updates the currently observed 学園交流会 (Scrimmage) screen and refreshes the overlay.
@@ -2211,6 +2233,151 @@ mod tests {
         core.set_paused(false);
         assert_eq!(core.overlay_marks(), Vec::new());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_list_progress_overlay_updates_without_gpui_repaint_survives_place_none_and_clears_cleanly()
+     {
+        use crate::watch::{ListProgress, Screen};
+
+        let (core, dir, mut rx) = shop_overlay_test_core("list-progress", &Kept::default());
+        while rx.try_recv().is_ok() {}
+
+        let reading_items = Status::Reading {
+            list: Screen::Items,
+            fps: 29.9,
+            dropped: 0,
+        };
+        let progress = ListProgress {
+            list: List::Items,
+            read: 25,
+            updated: 3,
+        };
+        core.apply_watch_update(&reading_items, Some(Update::ListProgress(Some(progress))));
+        assert!(
+            rx.try_recv().is_err(),
+            "ListProgress overlay update must NOT trigger GPUI window repaints"
+        );
+        assert_eq!(core.live().list_progress, Some(progress));
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1);
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Settling Steady<Place> to Place(None) on frame 3 must NOT wipe active list_progress.
+        core.apply_watch_update(&reading_items, Some(Update::Place(None)));
+        assert_eq!(core.live().list_progress, Some(progress));
+
+        // Data updates (List / Credits) preserve live.list_progress.
+        core.apply_watch_update(&reading_items, Some(Update::Credits(500_000)));
+        assert_eq!(core.live().list_progress, Some(progress));
+
+        // Entering a named Place screen clears live.list_progress via retain_overlays_for.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(
+                crate::guide::NORMAL_SHOP_SCREEN,
+            )))),
+        );
+        assert_eq!(core.live().list_progress, None);
+
+        // Pausing clears live.list_progress immediately.
+        core.set_list_progress(Some(progress));
+        core.set_paused(true);
+        assert_eq!(core.live().list_progress, None);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_progress_overlay_paints_above_hoyusu_without_overlapping_hoyusu_or_list_panel() {
+        use crate::watch::{ListProgress, Screen};
+
+        if !cfg!(windows) {
+            return;
+        }
+        let (core, dir, _) = shop_overlay_test_core("list-progress-d2d", &Kept::default());
+        let reading_items = Status::Reading {
+            list: Screen::Items,
+            fps: 29.9,
+            dropped: 0,
+        };
+        let live = core.live_state();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cases = [
+            (
+                "items-16x9-list-top.png",
+                ListProgress {
+                    list: List::Items,
+                    read: 185,
+                    updated: 12,
+                },
+                (560.0, 640.0, 900.0, 704.0),
+                (729.0, 718.0, 864.0, 819.0),
+                1035.0,
+            ),
+            (
+                "items-4x3-ooparts.png",
+                ListProgress {
+                    list: List::Items,
+                    read: 20,
+                    updated: 0,
+                },
+                (560.0, 640.0, 900.0, 704.0),
+                (728.0, 719.0, 864.0, 819.0),
+                1035.0,
+            ),
+            (
+                "equipment-16x9-top.png",
+                ListProgress {
+                    list: List::Equipment,
+                    read: 248,
+                    updated: 7,
+                },
+                (620.0, 760.0, 968.0, 825.0),
+                (799.0, 846.0, 934.0, 945.0),
+                999.0,
+            ),
+        ];
+        for (fixture, prog, above_box, hoyusu_box, panel_left_ref) in cases {
+            let base = image::open(root.join(fixture))
+                .expect("fixture opens")
+                .to_rgb8();
+            live.note_source_found(
+                crate::live::CaptureSource::Window,
+                Some((0, 0)),
+                Some(base.dimensions()),
+                true,
+            );
+            core.apply_watch_update(&reading_items, Some(Update::ListProgress(Some(prog))));
+            let composed = live.composite_overlay(base.clone(), &live.snapshot());
+            assert!(composed.overlay_active);
+            let vp = crate::guide::Viewport::new(base.width(), base.height()).expect("viewport");
+            let anc = crate::screen::Anchor::Bottom;
+            let (ax0, ay0, ax1, ay1) = vp.area(above_box, anc);
+            let (hx0, hy0, hx1, hy1) = vp.area(hoyusu_box, anc);
+            let (panel_px, _) = vp.point((panel_left_ref, 540.0), crate::screen::Anchor::Top);
+
+            let changed_above = ((ay0 as u32)..(ay1 as u32).min(base.height()))
+                .flat_map(|y| ((ax0 as u32)..(ax1 as u32).min(base.width())).map(move |x| (x, y)))
+                .filter(|&(x, y)| composed.image.get_pixel(x, y) != base.get_pixel(x, y))
+                .count();
+            assert!(changed_above > 500, "{fixture}: got {changed_above}");
+
+            for y in (hy0 as u32 + 2)..(hy1 as u32).min(base.height()) {
+                for x in (hx0 as u32)..(hx1 as u32).min(base.width()) {
+                    assert_eq!(composed.image.get_pixel(x, y), base.get_pixel(x, y));
+                }
+            }
+            for y in 0..base.height() {
+                for x in (panel_px.ceil() as u32)..base.width() {
+                    assert_eq!(composed.image.get_pixel(x, y), base.get_pixel(x, y));
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

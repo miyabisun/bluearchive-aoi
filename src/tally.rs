@@ -43,6 +43,18 @@ impl Tally {
     /// dropped until then, a coin used up read 「?」 in its shop). An item never
     /// counted stays so: all the entries between two cards lack, held once or not.
     pub fn observe(&mut self, cells: &[Cell], gone: &[i64]) -> bool {
+        self.observe_with(cells, gone, |_, _| {})
+    }
+
+    /// Takes one frame's cells and `gone` entries, invoking `on_confirmed(id, updated)` for
+    /// every tracked entry confirmed (`CONFIRM` agreeing frames in a row) on this frame;
+    /// returns whether any stored count changed.
+    pub fn observe_with(
+        &mut self,
+        cells: &[Cell],
+        gone: &[i64],
+        mut on_confirmed: impl FnMut(i64, bool),
+    ) -> bool {
         let shown = cells
             .iter()
             .filter(|c| !c.ignored)
@@ -65,10 +77,18 @@ impl Tally {
             }
             let taken = read.or_else(|| self.held(id).then_some(Count::Exact(0)));
             if let Some(count) = taken {
-                changed |= self.take(id, count);
+                let item_changed = self.take(id, count);
+                changed |= item_changed;
+                on_confirmed(id, item_changed);
             }
         }
         changed
+    }
+
+    /// Clears in-progress frame streaks and releases their temporary storage when leaving a
+    /// list screen so re-entry starts a fresh `CONFIRM` run.
+    pub fn clear_streaks(&mut self) {
+        self.streaks = HashMap::new();
     }
 
     /// Whether some of the item are held, as counted: not one counted none, nor one never
@@ -351,5 +371,59 @@ mod tests {
         ];
         frames(&mut tally, &cells, CONFIRM);
         assert!(tally.counts().is_empty());
+    }
+
+    #[test]
+    fn observe_with_reports_confirmed_and_updated_entries_and_clear_streaks_resets_runs() {
+        let mut tally = Tally::seeded(HashMap::from([
+            (110, Count::Exact(13)),
+            (120, Count::Exact(5)),
+            (130, Count::Exact(2)),
+        ]));
+        let visible = [
+            cell(110, 13), // unchanged
+            cell(120, 8),  // updated (5 -> 8)
+            Cell {
+                id: Some(80660),
+                quantity: Some(Count::Exact(999)),
+                ignored: true,
+            },
+        ];
+        let gone = [130, 999]; // 130 was held -> drops to 0 (updated); 999 never held -> ignored
+
+        for _ in 0..CONFIRM - 1 {
+            let mut confirmed = Vec::new();
+            assert!(!tally.observe_with(&visible, &gone, |id, updated| {
+                confirmed.push((id, updated));
+            }));
+            assert!(
+                confirmed.is_empty(),
+                "nothing is confirmed before CONFIRM frames"
+            );
+        }
+
+        let mut confirmed = Vec::new();
+        assert!(tally.observe_with(&visible, &gone, |id, updated| {
+            confirmed.push((id, updated));
+        }));
+        assert_eq!(confirmed, vec![(110, false), (120, true), (130, true)]);
+
+        // Stationary next frame: still confirmed, but none changed any more.
+        let mut next_confirmed = Vec::new();
+        assert!(!tally.observe_with(&visible, &gone, |id, updated| {
+            next_confirmed.push((id, updated));
+        }));
+        assert_eq!(next_confirmed, vec![(110, false), (120, false)]);
+
+        // Leaving the screen clears streaks, requiring CONFIRM fresh frames on the next visit.
+        tally.clear_streaks();
+        let mut reentered = Vec::new();
+        assert!(!tally.observe_with(&visible, &[], |id, updated| {
+            reentered.push((id, updated));
+        }));
+        assert!(
+            reentered.is_empty(),
+            "after clear_streaks, frame 1 of re-entry must wait for CONFIRM frames again"
+        );
     }
 }

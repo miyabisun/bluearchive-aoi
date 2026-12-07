@@ -15,7 +15,7 @@ It is the sister app to [Rio](https://github.com/miyabisun/bluearchive-rio), a T
 | Automatic screen reading | Scroll the item/equipment lists, step through student details, or open shops to record counts and progress. Subsequent upgrades and shop purchases update counts in place |
 | Multi-student training planner | Mark target students and goals (Lv, stars, skills, equipment tiers) to aggregate missing materials and simulate covering shortages with choice boxes, eligma, shop stock, and universal blueprints |
 | Daily, 2x campaign & month-end priorities | Converts stock into "students worth" of materials and highlights priorities across Bounties, Scrimmages, Schedule, Commissions, Normal/Hard Missions (minimum-AP golden-ratio solver), and month-end shops |
-| Transparent game-screen overlay | On Windows (PC client), draws click-through HUD guides over Missions, Bounties, Scrimmages, Commissions, Schedule, and Shops, including T10 blueprint craftable equivalents (`T10 個分`) and up to 21 reserved Hard students |
+| Transparent game-screen overlay | On Windows (PC client), draws click-through HUD guides over Items, Equipment, Missions, Bounties, Scrimmages, Commissions, Schedule, and Shops—including live read/update counters (`読取 N / 更新 M`), T10 blueprint craftable equivalents (`T10 個分`), and up to 21 reserved Hard students |
 | Phone capture & macOS build | Captures the Windows PC client directly, or receives Android (USB / wireless debugging, no `adb` install required) and iPhone (RTMP streaming app) screens on Windows 11 or macOS |
 | Automatic YAML export & local MCP | Writes `Documents\Aoi\aoi.yaml` continuously and serves a loopback-only Streamable HTTP MCP endpoint (`http://127.0.0.1:4731/mcp`) |
 
@@ -36,10 +36,10 @@ To update later, click "≡" at the top right of Aoi and choose `アップデー
 ## Quick start
 
 1. Start Aoi and Blue Archive in either order.
-2. Open the in-game Item and Equipment lists sorted by `デフォルト` ascending (`≡↑`), pausing briefly after each scroll step down to the bottom.
+2. Open the in-game Item and Equipment lists sorted by `デフォルト` ascending (`≡↑`), pausing briefly after each scroll step down to the bottom. On the Windows PC client, a `読取 N / 更新 M` plate above `保有数` shows confirmed reads and updates for that visit and resets when you leave the screen.
 3. Open any student's `基本情報` tab and step through your roster with `<` / `>`, pausing ~1 second per student. Scroll through the shops you want tracked as well.
 4. Check `育成` on the students you want to raise in the `生徒` tab, then open the `育成` tab to inspect total required materials, shortages, and box/shop procurement options.
-5. Open the `お仕事` tab—or visit Missions, Bounties, Scrimmages, Commissions, Schedule, or Shops in the Windows PC client—to see color-coded stock and live screen overlays.
+5. Open the `お仕事` tab—or visit Items, Equipment, Missions, Bounties, Scrimmages, Commissions, Schedule, or Shops in the Windows PC client—to see color-coded stock and live screen overlays.
 
 <p align="center"><img src="docs/shots/items.png" width="560" alt="Aoi's Items tab showing read items with icons and counts"></p>
 

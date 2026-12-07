@@ -118,11 +118,23 @@ pub struct StudentRow {
     pub training: Training,
 }
 
+/// Cumulative confirmed-read and updated entry counts during the current visit to an item or
+/// equipment list screen, reset upon leaving the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ListProgress {
+    pub list: List,
+    pub read: u32,
+    pub updated: u32,
+}
+
 /// What changed in a tally, in the link to a phone, or in waiting for a
 /// streaming app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     List(List, Vec<Row>),
+    /// Live confirmed-read and updated entry counts during the current list screen visit for the
+    /// Windows game overlay, or `None` once the game leaves the list screen.
+    ListProgress(Option<ListProgress>),
     Students(Vec<StudentRow>),
     Credits(u64),
     Shops(Vec<ShopRow>),
@@ -1013,17 +1025,13 @@ pub fn start_observing(
             },
             move |link| {
                 let streaming = matches!(link, Link::Streaming { .. });
-                windowed.phone.store(streaming, Ordering::Relaxed);
-                if streaming {
-                    live_link.note_source_found(CaptureSource::Phone, None, None, false);
-                } else {
-                    *windowed
-                        .last_cpu
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = None;
-                    windowed.mark_resync();
-                    live_link.note_source_gone(CaptureSource::Phone);
-                }
+                on_external_stream(
+                    &windowed,
+                    &live_link,
+                    CaptureSource::Phone,
+                    &windowed.phone,
+                    streaming,
+                );
                 board.update(|seen| seen.phone = streaming);
                 board.changed(Update::Phone(link.clone()));
             },
@@ -1047,13 +1055,7 @@ pub fn start_observing(
                 // reloads the live screen instead of replaying stale state.
                 if latest.is_paused() {
                     read.clear_last_reading();
-                    read.observe_scrimmage(&board, None);
-                    read.observe_commission(&board, None);
-                    read.observe_mission(&board, None);
-                    read.observe_bounty(&board, None);
-                    read.observe_schedule(&board, None);
-                    read.observe_schedule_chosen(&board, None);
-                    read.observe_schedule_rooms(&board, None);
+                    read.clear_active_overlays(&board);
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
@@ -1061,6 +1063,7 @@ pub fn start_observing(
                     continue;
                 }
                 if overlay_resync {
+                    read.leave_list(&board);
                     read.clear_overlay_dedup();
                 }
                 let activity = match item {
@@ -1090,6 +1093,29 @@ pub fn start_observing(
     watcher
 }
 
+/// Updates external stream ownership (`Phone` or `Cast`) and triggers resync/teardown only on
+/// an actual active-to-inactive disconnect so idle `Searching` / `Waiting` ticks never disturb
+/// PC capture or active `ListVisit` overlay counters.
+fn on_external_stream(
+    latest: &Latest,
+    live: &LiveState,
+    source: CaptureSource,
+    flag: &AtomicBool,
+    active: bool,
+) {
+    let was_active = flag.swap(active, Ordering::Relaxed);
+    if active {
+        live.note_source_found(source, None, None, false);
+    } else if was_active {
+        *latest
+            .last_cpu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        latest.mark_resync();
+        live.note_source_gone(source);
+    }
+}
+
 /// Waits for a streaming app, its frames read as a phone's.
 fn receiver(latest: &Arc<Latest>, board: &Arc<Board>, live: &LiveState) -> Receiver {
     let (latest, windowed, board) = (latest.clone(), latest.clone(), board.clone());
@@ -1111,17 +1137,13 @@ fn receiver(latest: &Arc<Latest>, board: &Arc<Board>, live: &LiveState) -> Recei
         },
         move |cast| {
             let receiving = matches!(cast, Cast::Receiving { .. });
-            windowed.cast.store(receiving, Ordering::Relaxed);
-            if receiving {
-                live_cast.note_source_found(CaptureSource::Cast, None, None, false);
-            } else {
-                *windowed
-                    .last_cpu
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                windowed.mark_resync();
-                live_cast.note_source_gone(CaptureSource::Cast);
-            }
+            on_external_stream(
+                &windowed,
+                &live_cast,
+                CaptureSource::Cast,
+                &windowed.cast,
+                receiving,
+            );
             board.update(|seen| seen.cast = receiving);
             board.changed(Update::Cast(cast.clone()));
         },
@@ -1189,9 +1211,50 @@ struct NonTargetReading {
     schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
+/// Per-visit accumulator of distinct confirmed-read and updated entry IDs while on a single
+/// item or equipment list screen. Kept in sorted `Vec<i64>` slices (~8 KB max for 1,000 items,
+/// freed to 0 B immediately upon leaving the screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListVisit {
+    list: List,
+    read_ids: Vec<i64>,
+    updated_ids: Vec<i64>,
+}
+
+impl ListVisit {
+    const fn new(list: List) -> Self {
+        Self {
+            list,
+            read_ids: Vec::new(),
+            updated_ids: Vec::new(),
+        }
+    }
+
+    fn record_confirmed(&mut self, id: i64, updated: bool) {
+        if let Err(pos) = self.read_ids.binary_search(&id) {
+            self.read_ids.insert(pos, id);
+        }
+        if updated && let Err(pos) = self.updated_ids.binary_search(&id) {
+            self.updated_ids.insert(pos, id);
+        }
+    }
+
+    fn progress(&self) -> ListProgress {
+        ListProgress {
+            list: self.list,
+            read: u32::try_from(self.read_ids.len()).unwrap_or(u32::MAX),
+            updated: u32::try_from(self.updated_ids.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
 /// What the reader has read so far.
 struct Read {
     tallies: HashMap<List, Tally>,
+    /// Active item/equipment list visit accumulator, reset to `None` on leaving the screen.
+    list_visit: Option<ListVisit>,
+    /// Last emitted item/equipment list progress overlay state (for static-frame deduplication).
+    list_progress: Option<ListProgress>,
     roster: Roster,
     credits: Credits,
     /// When the credits were last read.
@@ -1253,6 +1316,8 @@ impl Read {
                     Tally::seeded(kept.equipment.into_iter().collect()),
                 ),
             ]),
+            list_visit: None,
+            list_progress: None,
             roster: Roster::seeded(kept.students),
             credits: Credits(Steady::new(kept.credits)),
             credits_at: None,
@@ -1372,13 +1437,7 @@ impl Read {
     ) -> (bool, Option<Place>) {
         if screen::too_small(shot) {
             self.last_reading = None;
-            self.observe_scrimmage(board, None);
-            self.observe_commission(board, None);
-            self.observe_mission(board, None);
-            self.observe_bounty(board, None);
-            self.observe_schedule(board, None);
-            self.observe_schedule_chosen(board, None);
-            self.observe_schedule_rooms(board, None);
+            self.clear_active_overlays(board);
             board.live.record_reading(
                 None,
                 None,
@@ -1518,6 +1577,7 @@ impl Read {
     /// (for example, after pause/resume or window reacquisition when `Core` cleared its live
     /// marks while the reader stayed parked in `Latest::take`).
     fn clear_overlay_dedup(&mut self) {
+        self.list_progress = None;
         self.last_shop_view = None;
         self.scrimmage = None;
         self.commission = None;
@@ -1683,13 +1743,7 @@ impl Read {
                 self.frame_buf = frame_buf;
                 self.strip_buf = strip_buf;
                 self.clear_last_reading();
-                self.observe_scrimmage(board, None);
-                self.observe_commission(board, None);
-                self.observe_mission(board, None);
-                self.observe_bounty(board, None);
-                self.observe_schedule(board, None);
-                self.observe_schedule_chosen(board, None);
-                self.observe_schedule_rooms(board, None);
+                self.clear_active_overlays(board);
                 board.live.record_reading(
                     None,
                     None,
@@ -2137,6 +2191,39 @@ impl Read {
         }
     }
 
+    /// Emits `Update::ListProgress` only when the active item/equipment list visit progress
+    /// changes, avoiding redundant overlay refreshes on static frames.
+    fn observe_list_progress(&mut self, board: &Board, progress: Option<ListProgress>) {
+        if self.list_progress != progress {
+            self.list_progress = progress;
+            board.changed(Update::ListProgress(progress));
+        }
+    }
+
+    /// Resets the current item/equipment list visit accumulator, releases temporary streak
+    /// tables, and hides the list progress overlay upon leaving a list screen.
+    fn leave_list(&mut self, board: &Board) {
+        if let Some(prev) = self.list_visit.take()
+            && let Some(tally) = self.tallies.get_mut(&prev.list)
+        {
+            tally.clear_streaks();
+        }
+        self.observe_list_progress(board, None);
+    }
+
+    /// Clears all live overlay observations and resets any active list visit (used on pause or
+    /// `TooSmall`).
+    fn clear_active_overlays(&mut self, board: &Board) {
+        self.leave_list(board);
+        self.observe_scrimmage(board, None);
+        self.observe_commission(board, None);
+        self.observe_mission(board, None);
+        self.observe_bounty(board, None);
+        self.observe_schedule(board, None);
+        self.observe_schedule_chosen(board, None);
+        self.observe_schedule_rooms(board, None);
+    }
+
     /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
     /// GPU readback or recognition work.
     #[cfg(windows)]
@@ -2194,16 +2281,26 @@ impl Read {
         self.ledger.frame();
         match read {
             Some(Shown::List(list, cells, start)) => {
+                if self.list_visit.as_ref().is_some_and(|v| v.list != list) {
+                    self.leave_list(board);
+                }
                 self.ledger.listed(list);
+                let visit = self.list_visit.get_or_insert_with(|| ListVisit::new(list));
                 let tally = self.tallies.entry(list).or_default();
                 let gone = recognizer
                     .catalog(list)
                     .gaps(&cells, start, |id| tally.held(id));
-                if tally.observe(&cells, &gone) {
+                let changed = tally.observe_with(&cells, &gone, |id, updated| {
+                    visit.record_confirmed(id, updated);
+                });
+                let progress = visit.progress();
+                self.observe_list_progress(board, Some(progress));
+                if changed {
                     self.tell_list(recognizer, board, list);
                 }
             }
             Some(Shown::Student(Some(id), training)) => {
+                self.leave_list(board);
                 let (changed, lists) = self.student(recognizer, id, training);
                 if changed {
                     let rows = student_rows(recognizer, self.roster.students());
@@ -2214,6 +2311,7 @@ impl Read {
                 }
             }
             Some(Shown::Shop(seen)) => {
+                self.leave_list(board);
                 let shop_view = ShopView {
                     shop: seen.shop,
                     cards: seen.cards.clone(),
@@ -2231,7 +2329,9 @@ impl Read {
                 let items = self.tallies.entry(List::Items).or_default();
                 shop_seen(recognizer, &self.shelves, items, board, (changed, bought));
             }
-            _ => {}
+            _ => {
+                self.leave_list(board);
+            }
         }
         (reads, place)
     }
@@ -3379,6 +3479,272 @@ mod tests {
             emitted.lock().unwrap().as_slice(),
             &[Some(chosen.clone()), Some(chosen)],
             "after overlay_resync, identical ScheduleChosenSeen re-emits cleanly"
+        );
+    }
+
+    fn make_list_reading(shown: Option<crate::Frame>) -> super::LastReading {
+        super::LastReading {
+            shown,
+            place: None,
+            scrimmage: None,
+            commission: None,
+            mission: None,
+            bounty: None,
+            schedule: None,
+            schedule_chosen: None,
+            schedule_rooms: None,
+        }
+    }
+
+    fn exact_cell(id: i64, qty: u32) -> crate::Cell {
+        crate::Cell {
+            id: Some(id),
+            quantity: Some(crate::quantity::Count::Exact(qty)),
+            ignored: false,
+        }
+    }
+
+    fn progress_sink_board() -> (
+        super::Board,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<super::ListProgress>>>>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        let emitted: Arc<Mutex<Vec<Option<super::ListProgress>>>> = Arc::default();
+        let sink = Arc::clone(&emitted);
+        let board = super::Board {
+            seen: Mutex::new((super::Seen::default(), None)),
+            live: crate::live::LiveState::new(),
+            report: Box::new(move |_status, update| {
+                if let Some(super::Update::ListProgress(progress)) = update {
+                    sink.lock().unwrap().push(progress);
+                }
+            }),
+        };
+        (board, emitted)
+    }
+
+    #[test]
+    fn list_visit_accumulates_distinct_reads_and_updates_without_inflating_on_scroll() {
+        use crate::{
+            Frame as Shown, List, Recognizer, keep::Kept, quantity::Count, tally::CONFIRM,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let ids: Vec<i64> = recognizer
+            .catalog(List::Items)
+            .entries()
+            .iter()
+            .filter(|e| e.category == "Consumable" || !(80_000..190_000).contains(&e.id))
+            .take(3)
+            .map(|e| e.id)
+            .collect();
+        let (id0, id1, id2) = (ids[0], ids[1], ids[2]);
+
+        let mut kept = Kept::default();
+        kept.items.insert(id0, Count::Exact(13));
+        kept.items.insert(id1, Count::Exact(5));
+        let (board, emitted) = progress_sink_board();
+        let frames = AtomicU32::new(0);
+        let mut read = super::Read::seeded(kept);
+
+        let top_cells = vec![exact_cell(id0, 13), exact_cell(id1, 8)];
+        for _ in 0..CONFIRM - 1 {
+            read.apply_reading(
+                &recognizer,
+                &board,
+                &frames,
+                make_list_reading(Some(Shown::List(List::Items, top_cells.clone(), false))),
+            );
+        }
+        assert_eq!(
+            emitted.lock().unwrap().as_slice(),
+            &[Some(super::ListProgress {
+                list: List::Items,
+                read: 0,
+                updated: 0,
+            })]
+        );
+
+        for _ in 0..2 {
+            read.apply_reading(
+                &recognizer,
+                &board,
+                &frames,
+                make_list_reading(Some(Shown::List(List::Items, top_cells.clone(), false))),
+            );
+        }
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+        assert_eq!(
+            emitted.lock().unwrap().last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Items,
+                read: 2,
+                updated: 1,
+            })
+        );
+
+        let scrolled = vec![exact_cell(id1, 8), exact_cell(id2, 4)];
+        for cells in [scrolled, top_cells] {
+            for _ in 0..CONFIRM {
+                read.apply_reading(
+                    &recognizer,
+                    &board,
+                    &frames,
+                    make_list_reading(Some(Shown::List(List::Items, cells.clone(), false))),
+                );
+            }
+        }
+        assert_eq!(
+            emitted.lock().unwrap().last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Items,
+                read: 3,
+                updated: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn list_visit_resets_when_switching_lists_or_leaving_screen() {
+        use crate::{Frame as Shown, List, Recognizer, keep::Kept, tally::CONFIRM};
+        use std::sync::atomic::AtomicU32;
+
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let item_id = recognizer.catalog(List::Items).entries()[0].id;
+        let equip_id = recognizer.catalog(List::Equipment).entries()[0].id;
+        let (board, emitted) = progress_sink_board();
+        let frames = AtomicU32::new(0);
+        let mut read = super::Read::seeded(Kept::default());
+
+        let item_cells = vec![exact_cell(item_id, 10)];
+        for _ in 0..CONFIRM {
+            read.apply_reading(
+                &recognizer,
+                &board,
+                &frames,
+                make_list_reading(Some(Shown::List(List::Items, item_cells.clone(), false))),
+            );
+        }
+        assert_eq!(
+            emitted.lock().unwrap().last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Items,
+                read: 1,
+                updated: 1,
+            })
+        );
+
+        // Switching directly to Equipment resets to Equipment 0/0.
+        read.apply_reading(
+            &recognizer,
+            &board,
+            &frames,
+            make_list_reading(Some(Shown::List(
+                List::Equipment,
+                vec![exact_cell(equip_id, 100)],
+                false,
+            ))),
+        );
+        assert_eq!(
+            emitted.lock().unwrap().last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Equipment,
+                read: 0,
+                updated: 0,
+            })
+        );
+
+        // Leaving to Lobby (shown: None) emits None and clears streaks so re-entry starts at 0/0.
+        read.apply_reading(&recognizer, &board, &frames, make_list_reading(None));
+        assert_eq!(emitted.lock().unwrap().last().copied(), Some(None));
+
+        read.apply_reading(
+            &recognizer,
+            &board,
+            &frames,
+            make_list_reading(Some(Shown::List(List::Items, item_cells, false))),
+        );
+        assert_eq!(
+            emitted.lock().unwrap().last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Items,
+                read: 0,
+                updated: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn list_visit_handles_delayed_same_visit_update_too_small_reset_and_idle_external_ticks() {
+        use crate::{
+            Frame as Shown, List, Recognizer,
+            keep::Kept,
+            live::{CaptureSource, LiveState},
+            quantity::Count,
+            tally::CONFIRM,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let item_id = recognizer.catalog(List::Items).entries()[0].id;
+        let mut kept = Kept::default();
+        kept.items.insert(item_id, Count::Exact(10));
+        let (board, emitted) = progress_sink_board();
+        let frames = AtomicU32::new(0);
+        let mut read = super::Read::seeded(kept);
+
+        // First confirmed as unchanged (read: 1, updated: 0), then updated in the same visit (1, 1).
+        for qty in [10, 9] {
+            for _ in 0..CONFIRM {
+                read.apply_reading(
+                    &recognizer,
+                    &board,
+                    &frames,
+                    make_list_reading(Some(Shown::List(
+                        List::Items,
+                        vec![exact_cell(item_id, qty)],
+                        false,
+                    ))),
+                );
+            }
+        }
+        let history = emitted.lock().unwrap().clone();
+        assert!(history.contains(&Some(super::ListProgress {
+            list: List::Items,
+            read: 1,
+            updated: 0,
+        })));
+        assert_eq!(
+            history.last().copied().flatten(),
+            Some(super::ListProgress {
+                list: List::Items,
+                read: 1,
+                updated: 1,
+            })
+        );
+
+        // A frame below 1500 px (`too_small`) resets active ListVisit to None immediately.
+        let tiny = image::RgbImage::new(1280, 720);
+        read.frame(&recognizer, &board, &frames, &tiny);
+        assert_eq!(emitted.lock().unwrap().last().copied(), Some(None));
+
+        // Idle external Searching / Waiting ticks (`false -> false`) must NOT arm overlay_resync.
+        let latest = super::Latest::default();
+        let live = LiveState::new();
+        super::on_external_stream(&latest, &live, CaptureSource::Phone, &latest.phone, false);
+        latest.put(image::RgbImage::new(4, 3));
+        assert!(
+            !latest.take().2,
+            "non-streaming Phone tick must not arm overlay_resync"
+        );
+        // Actual disconnect (`true -> false`) DOES arm overlay_resync.
+        super::on_external_stream(&latest, &live, CaptureSource::Phone, &latest.phone, true);
+        super::on_external_stream(&latest, &live, CaptureSource::Phone, &latest.phone, false);
+        latest.put(image::RgbImage::new(4, 3));
+        assert!(
+            latest.take().2,
+            "disconnecting an active Phone stream must arm overlay_resync"
         );
     }
 }

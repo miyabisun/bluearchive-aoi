@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::{
+    List,
     app::Snapshot,
     bounty::{self, BountySeen},
     commission::{CommissionScreen, CommissionSeen},
@@ -19,7 +20,7 @@ use crate::{
     shop::{ShopRow, VisibleCard},
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
-    watch::Place,
+    watch::{ListProgress, Place},
     work::{BountyRow, CommissionRow, Farm, HardCard, HeldCell, SchoolRow, SlotRow},
 };
 
@@ -786,9 +787,27 @@ pub struct ShopView {
     pub cards: Vec<VisibleCard>,
 }
 
+/// Item and equipment list progress Tactical HUD plate placement in 1920x1080 reference
+/// coordinates (`Anchor::Bottom`, `Align::Right`), directly above the left detail banner's
+/// 「保有数」 box.
+///
+/// Measured across 16:9 (`2222x1250`), 4:3 (`1744x1308`), and wide (`2222x1154`) fixtures:
+/// - **Items (`List::Items`)**: dark-navy detail banner spans `y = 706.8..837.2` with right edge
+///   `x = 885.7` (`保有数` box `x = 729.3..863.2, y = 718.8..818.2`). Centering a 44 px plate at
+///   `y = 673.0` (`651.0..695.0`) leaves ~12 px above the banner top and aligns its 10-degree
+///   right edge flush with the banner right edge above `保有数`.
+/// - **Equipment (`List::Equipment`)**: dark-navy detail banner spans `y = 827.7..959.9` with
+///   right edge `x = 954.0` (`保有数` box `x = 799.3..933.2, y = 846.7..944.4`, `リスト` panel
+///   left edge `x ≈ 999.7`). Centering a 44 px plate at `y = 794.0` (`772.0..816.0`) leaves
+///   ~12 px above the banner top and ~46 px clear of the `リスト` panel.
+const LIST_PROGRESS_HEIGHT: f32 = 44.0;
+const ITEMS_PROGRESS_AT: (f32, f32) = (886.0, 673.0);
+const EQUIPMENT_PROGRESS_AT: (f32, f32) = (954.0, 794.0);
+
 /// Live per-screen observations currently active on the game window.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScreenViews<'a> {
+    pub list_progress: Option<&'a ListProgress>,
     pub shop: Option<&'a ShopView>,
     pub scrimmage: Option<&'a ScrimmageSeen>,
     pub commission: Option<&'a CommissionSeen>,
@@ -801,10 +820,13 @@ pub struct ScreenViews<'a> {
 
 /// Builds Tactical HUD overlay marks for the currently active game screen.
 ///
-/// Acts as the central screen-guide dispatcher so sibling overlay screens (scrimmages, bounties,
-/// schedules, normal missions, commissions) plug into their own arms without touching other
-/// screens.
+/// Acts as the central screen-guide dispatcher so sibling overlay screens (list progress,
+/// scrimmages, bounties, schedules, normal missions, commissions) plug into their own arms
+/// without touching other screens.
 pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<'_>) -> Vec<Mark> {
+    if let Some(progress) = views.list_progress {
+        return for_list_progress(progress);
+    }
     if let Some(seen) = views.scrimmage {
         return for_scrimmage(seen, &snapshot.work.schools);
     }
@@ -840,6 +862,30 @@ pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<
         Place::Screen(NORMAL_SHOP_SCREEN) | Place::Shop(_) => for_shop(snapshot, place, views.shop),
         Place::Screen(_) | Place::Schedule(_) => Vec::new(),
     }
+}
+
+/// Builds the live reading/update progress Tactical HUD plate shown directly above 「保有数」
+/// while on the アイテム (`List::Items`) or 装備 (`List::Equipment`) screen.
+pub fn for_list_progress(progress: &ListProgress) -> Vec<Mark> {
+    let at = match progress.list {
+        List::Items => ITEMS_PROGRESS_AT,
+        List::Equipment => EQUIPMENT_PROGRESS_AT,
+    };
+    let role = if progress.updated > 0 {
+        Role::Good
+    } else if progress.read > 0 {
+        Role::Recommend
+    } else {
+        Role::Neutral
+    };
+    let text = format!(
+        "読取 {} / 更新 {}",
+        view::format_count(crate::quantity::Count::Exact(progress.read)),
+        view::format_count(crate::quantity::Count::Exact(progress.updated)),
+    );
+    vec![
+        Mark::plate(at, LIST_PROGRESS_HEIGHT, Align::Right, role, text).with_anchor(Anchor::Bottom),
+    ]
 }
 
 /// Builds Tactical HUD overlay marks for shop screens:
@@ -5217,5 +5263,100 @@ mod tests {
         // Unmet earlier area ("Area 24 (24-1 など)") extends to x ≈ 198 -> grid shifts to 204.0.
         let unmet_multi = sample_unmet_farm(&["24-1", "24-2"]);
         assert_eq!(grid_left(&unmet_multi), MISSION_HARD_GRID_LEFT_CLEAR_ARROW);
+    }
+
+    #[test]
+    fn for_list_progress_places_slanted_plate_above_hoyusu_with_bottom_anchor() {
+        use crate::{List, watch::ListProgress};
+
+        let items_initial = ListProgress {
+            list: List::Items,
+            read: 0,
+            updated: 0,
+        };
+        let marks = for_list_progress(&items_initial);
+        assert_eq!(marks.len(), 1);
+        let Mark::Plate {
+            at,
+            height,
+            align,
+            role,
+            icon,
+            text,
+            anchor,
+        } = &marks[0]
+        else {
+            panic!("expected Mark::Plate");
+        };
+        assert_eq!(*align, Align::Right);
+        assert_eq!(*anchor, Anchor::Bottom);
+        assert_eq!(*role, Role::Neutral);
+        assert_eq!(*icon, None);
+        assert_eq!(text, "読取 0 / 更新 0");
+        assert!(
+            at.0 <= 886.5 && at.0 >= 860.0,
+            "Items plate aligns with right edge above 保有数: x={}",
+            at.0
+        );
+        assert!(
+            at.1 + height * 0.5 < 706.8,
+            "Items plate bottom stays strictly above dark-navy detail banner top (706.8)"
+        );
+
+        let items_reading = ListProgress {
+            list: List::Items,
+            read: 20,
+            updated: 0,
+        };
+        let Mark::Plate { role, text, .. } = &for_list_progress(&items_reading)[0] else {
+            panic!("expected Mark::Plate");
+        };
+        assert_eq!(*role, Role::Recommend);
+        assert_eq!(text, "読取 20 / 更新 0");
+
+        let equip_updated = ListProgress {
+            list: List::Equipment,
+            read: 1_024,
+            updated: 12,
+        };
+        let equip_marks = for_list_progress(&equip_updated);
+        let Mark::Plate {
+            at: eq_at,
+            height: eq_h,
+            align: eq_align,
+            role: eq_role,
+            text: eq_text,
+            anchor: eq_anchor,
+            ..
+        } = &equip_marks[0]
+        else {
+            panic!("expected Mark::Plate");
+        };
+        assert_eq!(*eq_align, Align::Right);
+        assert_eq!(*eq_anchor, Anchor::Bottom);
+        assert_eq!(*eq_role, Role::Good);
+        assert_eq!(eq_text, "読取 1,024 / 更新 12");
+        assert!(
+            eq_at.0 <= 955.0 && eq_at.0 >= 930.0 && eq_at.0 < 999.0,
+            "Equipment plate aligns above 保有数 and stays clear of リスト panel: x={}",
+            eq_at.0
+        );
+        assert!(
+            eq_at.1 + eq_h * 0.5 < 827.7,
+            "Equipment plate bottom stays strictly above dark-navy detail banner top (827.7)"
+        );
+
+        // for_screen gives list_progress precedence even while stale Place::Shop lingers for <3 frames.
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        let snap = Snapshot::starting(&rec, &crate::keep::Kept::default(), None);
+        let routed = for_screen(
+            &snap,
+            Some(Place::Screen(NORMAL_SHOP_SCREEN)),
+            ScreenViews {
+                list_progress: Some(&equip_updated),
+                ..ScreenViews::default()
+            },
+        );
+        assert_eq!(routed, equip_marks);
     }
 }
