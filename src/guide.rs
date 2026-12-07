@@ -13,7 +13,7 @@ use crate::{
     commission::{CommissionScreen, CommissionSeen},
     kinds::{Enhancement, SchoolMaterials, SkillBoxes},
     mission::{self, MissionSeen, MissionTab},
-    schedule::{self, ScheduleRoomsSeen, ScheduleSeen},
+    schedule::{self, ScheduleChosenSeen, ScheduleRoomsSeen, ScheduleSeen},
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
     shop::{ShopRow, VisibleCard},
@@ -570,6 +570,7 @@ pub struct ScreenViews<'a> {
     pub mission: Option<&'a MissionSeen>,
     pub bounty: Option<&'a BountySeen>,
     pub schedule: Option<&'a ScheduleSeen>,
+    pub schedule_chosen: Option<&'a ScheduleChosenSeen>,
     pub schedule_rooms: Option<&'a ScheduleRoomsSeen>,
 }
 
@@ -596,6 +597,9 @@ pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<
     }
     if let Some(seen) = views.schedule_rooms {
         return for_schedule_rooms(seen, &snapshot.kinds.schools, &snapshot.kinds.skill_boxes);
+    }
+    if let Some(seen) = views.schedule_chosen {
+        return for_schedule_chosen(seen, &snapshot.kinds.schools, &snapshot.kinds.skill_boxes);
     }
     let Some(place) = place else {
         return Vec::new();
@@ -1491,6 +1495,82 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
         );
     }
     marks
+}
+
+/// Horizontal gap and width of the 4-tier (`初級..最上級`) BD / tech note `Mark::StockTable`
+/// placed immediately to the left of the bottom-right 「すべてのスケジュール」 button on the
+/// スケジュールを選択 screen (`Anchor::Bottom`, 1920x1080 reference coordinates).
+const SCHEDULE_CHOSEN_TABLE_WIDTH: f32 = 368.0;
+const SCHEDULE_CHOSEN_BUTTON_GAP_X: f32 = 16.0;
+
+/// Builds a 4-tier (`初級..最上級`) `StockRow` from four optional `HeldCell`s, using the
+/// highest-tier non-empty icon as the leading row icon.
+fn four_tier_material_row(tiers: [Option<&HeldCell>; 4]) -> StockRow {
+    let icon = tiers
+        .iter()
+        .rev()
+        .flatten()
+        .find(|cell| !cell.icon.is_empty())
+        .map(|cell| cell.icon.clone());
+    let cells = tiers
+        .into_iter()
+        .map(|slot| {
+            slot.map_or(StockCell::Empty, |cell| {
+                StockCell::Single(stock_value(cell))
+            })
+        })
+        .collect();
+    StockRow { icon, tiers: cells }
+}
+
+/// Generates the Tactical HUD `Mark::StockTable` overlay immediately to the left of the
+/// bottom-right 「すべてのスケジュール」 button on the スケジュールを選択 screen:
+/// - Row 1: BD counts across all 4 tiers (`初級`, `中級`, `上級`, `最上級`)
+/// - Row 2: Tech note counts across all 4 tiers (`初級`, `中級`, `上級`, `最上級`)
+///
+/// School locations show that school's BDs and tech notes; shared locations (`school == None`,
+/// such as シャーレオフィス and D.U.シラトリ区) show aggregated choice-box totals
+/// (`view::box_totals`). Returns an empty vector when the school or choice-box data is missing.
+pub fn for_schedule_chosen(
+    seen: &ScheduleChosenSeen,
+    schools: &[SchoolMaterials],
+    skill_boxes: &[SkillBoxes],
+) -> Vec<Mark> {
+    let rows = if let Some(school_name) = seen.school {
+        let Some(school) = schools.iter().find(|s| s.name == school_name) else {
+            return Vec::new();
+        };
+        vec![
+            four_tier_material_row(std::array::from_fn(|t| school.bd[t].as_ref())),
+            four_tier_material_row(std::array::from_fn(|t| school.notes[t].as_ref())),
+        ]
+    } else {
+        let Some(totals) = view::box_totals(skill_boxes) else {
+            return Vec::new();
+        };
+        vec![
+            four_tier_material_row(std::array::from_fn(|t| {
+                totals.bd[t].as_ref().map(|b| &b.cell)
+            })),
+            four_tier_material_row(std::array::from_fn(|t| {
+                totals.notes[t].as_ref().map(|b| &b.cell)
+            })),
+        ]
+    };
+
+    let panel_h = stock_table_ref_height(rows.len());
+    let button = schedule::ALL_SCHEDULES_BUTTON;
+    let left = button.0 - SCHEDULE_CHOSEN_BUTTON_GAP_X - SCHEDULE_CHOSEN_TABLE_WIDTH;
+    let bottom = f32::midpoint(button.1, button.3) + panel_h * 0.5;
+    vec![
+        Mark::stock_table(
+            (left, bottom),
+            SCHEDULE_CHOSEN_TABLE_WIDTH,
+            Role::Recommend,
+            rows,
+        )
+        .with_anchor(Anchor::Bottom),
+    ]
 }
 
 /// Outward expansion of each rarity-tier grouping border around room cards in the
@@ -4018,5 +4098,195 @@ mod tests {
         };
         let partial_marks = for_schedule_rooms(&partial, &[], &[]);
         assert_eq!(partial_marks.len(), 2, "only present groups emit frames");
+    }
+
+    #[test]
+    fn for_schedule_chosen_places_four_tier_table_left_of_all_schedules_button() {
+        let schools = vec![sample_schedule_school("ゲヘナ", "gehenna")];
+        let boxes = sample_skill_boxes();
+        let chosen = ScheduleChosenSeen {
+            location_index: 2,
+            location: "ゲヘナ学園・中央区",
+            school: Some("ゲヘナ"),
+        };
+
+        let marks = for_schedule_chosen(&chosen, &schools, &boxes);
+        assert_eq!(marks.len(), 1, "emits one StockTable beside the button");
+        let Mark::StockTable {
+            bottom_left,
+            width,
+            role,
+            tier_start,
+            rows,
+            anchor,
+        } = &marks[0]
+        else {
+            panic!("expected StockTable mark");
+        };
+        assert_eq!(*anchor, Anchor::Bottom);
+        assert_eq!(*role, Role::Recommend);
+        assert_eq!(*tier_start, 0, "all 4 tiers 初級..最上級");
+        assert!(approx(*width, SCHEDULE_CHOSEN_TABLE_WIDTH));
+        assert!(
+            bottom_left.0 + width + 10.0 < schedule::ALL_SCHEDULES_BUTTON.0,
+            "table right edge must stay cleanly left of the 「すべてのスケジュール」 button"
+        );
+        let top = bottom_left.1 - stock_table_ref_height(rows.len());
+        assert!(
+            top >= schedule::ALL_SCHEDULES_BUTTON.1
+                && bottom_left.1 <= schedule::ALL_SCHEDULES_BUTTON.3,
+            "table must sit vertically aligned with the 「すべてのスケジュール」 button"
+        );
+        assert_eq!(rows.len(), 2, "Row 1 = BD, Row 2 = tech notes");
+        assert_eq!(
+            rows[0].icon.as_deref(),
+            Some("item_icon_material_exskill_gehenna_3")
+        );
+        assert_eq!(
+            rows[1].icon.as_deref(),
+            Some("item_icon_skillbook_gehenna_3")
+        );
+        assert_eq!(
+            rows[0].tiers,
+            vec![
+                StockCell::Single(StockValue {
+                    text: "999".to_owned(),
+                    role: Role::Good,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "—".to_owned(),
+                    role: Role::Neutral,
+                    unread: true,
+                }),
+                StockCell::Single(StockValue {
+                    text: "0".to_owned(),
+                    role: Role::Urgent,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "14".to_owned(),
+                    role: Role::Recommend,
+                    unread: false,
+                }),
+            ]
+        );
+        assert_eq!(
+            rows[1].tiers,
+            vec![
+                StockCell::Single(StockValue {
+                    text: "888".to_owned(),
+                    role: Role::Good,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "9,999".to_owned(),
+                    role: Role::Good,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "12K".to_owned(),
+                    role: Role::Good,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "24".to_owned(),
+                    role: Role::Urgent,
+                    unread: false,
+                }),
+            ]
+        );
+
+        // End of school chosen test; shared choice-box coverage lives in its own test below.
+    }
+
+    #[test]
+    fn for_schedule_chosen_handles_shared_choice_boxes_and_missing_data() {
+        let schools = vec![sample_schedule_school("ゲヘナ", "gehenna")];
+        let boxes = sample_skill_boxes();
+        let chosen = ScheduleChosenSeen {
+            location_index: 2,
+            location: "ゲヘナ学園・中央区",
+            school: Some("ゲヘナ"),
+        };
+        let schale = ScheduleChosenSeen {
+            location_index: 0,
+            location: "シャーレオフィス",
+            school: None,
+        };
+        let shared_marks = for_schedule_chosen(&schale, &schools, &boxes);
+        assert_eq!(shared_marks.len(), 1);
+        let Mark::StockTable {
+            rows: box_rows,
+            tier_start: box_tier_start,
+            anchor: box_anchor,
+            ..
+        } = &shared_marks[0]
+        else {
+            panic!("expected shared choice-box StockTable");
+        };
+        assert_eq!(*box_tier_start, 0);
+        assert_eq!(*box_anchor, Anchor::Bottom);
+        assert_eq!(
+            box_rows[0].icon.as_deref(),
+            Some("item_icon_exskillcd_selection_3")
+        );
+        assert_eq!(
+            box_rows[1].icon.as_deref(),
+            Some("item_icon_skillbook_selection_3")
+        );
+        assert_eq!(
+            box_rows[0].tiers[3],
+            StockCell::Single(StockValue {
+                text: "4".to_owned(),
+                role: Role::Neutral,
+                unread: false,
+            })
+        );
+
+        // Missing school or empty skill_boxes emits nothing cleanly.
+        assert_eq!(for_schedule_chosen(&schale, &schools, &[]), Vec::new());
+        assert_eq!(for_schedule_chosen(&chosen, &[], &boxes), Vec::new());
+    }
+
+    #[test]
+    fn for_screen_dispatches_schedule_chosen_and_prefers_schedule_rooms_when_both_set() {
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        let mut snap = Snapshot::starting(&rec, &crate::keep::Kept::default(), None);
+        snap.kinds.schools = vec![sample_schedule_school("アビドス", "abydos")];
+        let chosen = ScheduleChosenSeen {
+            location_index: 3,
+            location: "アビドス高等学校",
+            school: Some("アビドス"),
+        };
+        let rooms = ScheduleRoomsSeen {
+            location_index: 3,
+            location: "アビドス高等学校",
+            school: Some("アビドス"),
+            slots: [true; 8],
+        };
+
+        let chosen_marks = for_screen(
+            &snap,
+            Some(Place::Schedule(Some("アビドス"))),
+            ScreenViews {
+                schedule_chosen: Some(&chosen),
+                ..ScreenViews::default()
+            },
+        );
+        assert_eq!(chosen_marks.len(), 1);
+        assert!(matches!(chosen_marks[0], Mark::StockTable { .. }));
+
+        // If the All Schedules rooms modal is active, rooms overlay takes precedence.
+        let both_marks = for_screen(
+            &snap,
+            Some(Place::Schedule(Some("アビドス"))),
+            ScreenViews {
+                schedule_chosen: Some(&chosen),
+                schedule_rooms: Some(&rooms),
+                ..ScreenViews::default()
+            },
+        );
+        assert_eq!(both_marks.len(), 10);
     }
 }

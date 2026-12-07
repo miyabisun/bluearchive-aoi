@@ -1286,6 +1286,23 @@ impl Recognizer {
         schedule::named(image, &self.texts(image).glyphs)
     }
 
+    /// Reads the スケジュールを選択 chosen-location overlay state from a normalized frame;
+    /// returns `None` when the title, location name, or un-dimmed 「すべてのスケジュール」 button
+    /// is missing.
+    pub fn read_schedule_chosen(&self, image: &RgbImage) -> Option<schedule::ScheduleChosenSeen> {
+        schedule::read_chosen(image, &self.texts(image).glyphs)
+    }
+
+    /// Reads the スケジュールを選択 chosen-location overlay state when `location` has already
+    /// been identified from `read_location`.
+    pub fn read_schedule_chosen_for_location(
+        &self,
+        image: &RgbImage,
+        location: &'static schedule::Location,
+    ) -> Option<schedule::ScheduleChosenSeen> {
+        schedule::read_chosen_for_location(image, location)
+    }
+
     /// The schedule's location whose first room the dialog's top left card
     /// names (see `schedule::first_room`).
     pub fn read_first_room(&self, image: &RgbImage) -> Option<&'static schedule::Location> {

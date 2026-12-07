@@ -66,12 +66,15 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("mission") => mission::areas(),
         Some("bounty") => bounty::areas(),
         Some("schedule") => schedule::list_areas(),
+        Some("schedule-chosen") => schedule::chosen_areas(),
         Some("schedule-rooms") => schedule::rooms_dialog_areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
     let room = match only {
-        Some("place" | "location" | "room" | "schedule-rooms") => SCHEDULE_ROOM * u,
+        Some("place" | "location" | "room" | "schedule-chosen" | "schedule-rooms") => {
+            SCHEDULE_ROOM * u
+        }
         _ => ROOM * u,
     };
     let mut kept: Vec<(f32, f32, f32, f32)> = areas
@@ -152,6 +155,7 @@ fn main() {
                 "mission",
                 "bounty",
                 "schedule",
+                "schedule-chosen",
                 "schedule-rooms",
             ]
             .contains(&only.as_str()) =>
@@ -159,7 +163,7 @@ fn main() {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule|schedule-rooms]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule|schedule-chosen|schedule-rooms]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -297,6 +301,7 @@ fn verify_with_recognizer(
         }
         Some("bounty") => verify_bounty(&recognizer, from, image, read),
         Some("schedule") => verify_schedule_list(&recognizer, from, image, read),
+        Some("schedule-chosen") => verify_schedule_chosen(&recognizer, from, image, read),
         Some("schedule-rooms") => verify_schedule_rooms(&recognizer, from, image, read),
         _ => {
             let (whole, part) = (
@@ -368,6 +373,32 @@ fn verify_schedule_list(
     assert!(
         whole.is_some(),
         "{from} is no schedule location select screen"
+    );
+    assert_eq!(whole, part, "{from} reads otherwise once masked");
+}
+
+fn verify_schedule_chosen(
+    recognizer: &Recognizer,
+    from: &str,
+    image: &image::RgbImage,
+    read: &image::RgbImage,
+) {
+    let (whole_title, part_title) = (title::ink(image), title::ink(read));
+    assert!(whole_title.is_some(), "{from} shows no title");
+    assert_eq!(whole_title, part_title, "{from}'s title reads otherwise");
+    let (whole_name, part_name) = (schedule::name_ink(image), schedule::name_ink(read));
+    assert!(whole_name.is_some(), "{from} names no schedule location");
+    assert_eq!(
+        whole_name, part_name,
+        "{from}'s location name reads otherwise once masked"
+    );
+    let (whole, part) = (
+        recognizer.read_schedule_chosen(image),
+        recognizer.read_schedule_chosen(read),
+    );
+    assert!(
+        whole.is_some(),
+        "{from} is no schedule chosen location screen"
     );
     assert_eq!(whole, part, "{from} reads otherwise once masked");
 }

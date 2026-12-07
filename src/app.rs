@@ -27,7 +27,7 @@ use crate::{
     mission::MissionSeen,
     overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
-    schedule::{ScheduleRoomsSeen, ScheduleSeen},
+    schedule::{ScheduleChosenSeen, ScheduleRoomsSeen, ScheduleSeen},
     scrimmage::ScrimmageSeen,
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
@@ -293,6 +293,7 @@ impl Snapshot {
             | Update::Mission(_)
             | Update::Bounty(_)
             | Update::Schedule(_)
+            | Update::ScheduleChosen(_)
             | Update::ScheduleRooms(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
@@ -379,6 +380,7 @@ pub struct Live {
     pub mission: Option<MissionSeen>,
     pub bounty: Option<BountySeen>,
     pub schedule: Option<ScheduleSeen>,
+    pub schedule_chosen: Option<ScheduleChosenSeen>,
     pub schedule_rooms: Option<ScheduleRoomsSeen>,
     pub phone: Link,
     pub cast: Cast,
@@ -395,6 +397,7 @@ impl Live {
             mission: None,
             bounty: None,
             schedule: None,
+            schedule_chosen: None,
             schedule_rooms: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
@@ -415,6 +418,7 @@ impl Live {
         self.mission = None;
         self.bounty = None;
         self.schedule = None;
+        self.schedule_chosen = None;
         self.schedule_rooms = None;
     }
 
@@ -437,6 +441,13 @@ impl Live {
         }
         if place != Some(Place::Screen(crate::schedule::TITLE)) {
             self.schedule = None;
+        }
+        if self
+            .schedule_chosen
+            .as_ref()
+            .is_some_and(|chosen| place != Some(Place::Schedule(chosen.school)))
+        {
+            self.schedule_chosen = None;
         }
         if self
             .schedule_rooms
@@ -541,99 +552,71 @@ impl Core {
         let _ = self.watcher.set(watcher);
     }
 
+    /// Updates lightweight live overlay state without triggering a GPUI window repaint.
+    fn update_live_overlay(&self, status: &Status, apply: impl FnOnce(&mut Live)) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.status = status.clone();
+        apply(&mut live);
+        drop(live);
+        self.refresh_overlay();
+    }
+
     /// Applies one watcher status or data notification to `Core` and refreshes the Windows
     /// transparent overlay immediately.
     pub fn apply_watch_update(&self, status: &Status, update: Option<Update>) {
         match update {
             None => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                if matches!(
-                    status,
-                    Status::NoGame
-                        | Status::NoSource
-                        | Status::Paused
-                        | Status::TooSmall
-                        | Status::Failed { .. }
-                ) {
-                    live.clear_overlays();
-                }
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| {
+                    if matches!(
+                        status,
+                        Status::NoGame
+                            | Status::NoSource
+                            | Status::Paused
+                            | Status::TooSmall
+                            | Status::Failed { .. }
+                    ) {
+                        live.clear_overlays();
+                    }
+                });
                 let _ = self.changed.unbounded_send(());
             }
             Some(Update::Place(place)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.place = place;
-                live.retain_overlays_for(place);
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| {
+                    live.place = place;
+                    live.retain_overlays_for(place);
+                });
                 let _ = self.changed.unbounded_send(());
             }
             Some(Update::ShopView(view)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.shop_view = Some(view);
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.shop_view = Some(view));
             }
             Some(Update::Scrimmage(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.scrimmage = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.scrimmage = seen);
             }
             Some(Update::Commission(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.commission = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.commission = seen);
             }
             Some(Update::Mission(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.mission = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.mission = seen);
             }
             Some(Update::Bounty(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.bounty = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.bounty = seen);
             }
             Some(Update::Schedule(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.schedule = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.schedule = seen);
+            }
+            Some(Update::ScheduleChosen(seen)) => {
+                self.update_live_overlay(status, |live| live.schedule_chosen = seen);
             }
             Some(Update::ScheduleRooms(seen)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.schedule_rooms = seen;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.schedule_rooms = seen);
             }
             Some(Update::Phone(link)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.phone = link;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.phone = link);
                 let _ = self.changed.unbounded_send(());
             }
             Some(Update::Cast(cast)) => {
-                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-                live.status = status.clone();
-                live.cast = cast;
-                drop(live);
-                self.refresh_overlay();
+                self.update_live_overlay(status, |live| live.cast = cast);
                 let _ = self.changed.unbounded_send(());
             }
             Some(data_update) => {
@@ -905,6 +888,7 @@ impl Core {
                 mission: live.mission.as_ref(),
                 bounty: live.bounty.as_ref(),
                 schedule: live.schedule.as_ref(),
+                schedule_chosen: live.schedule_chosen.as_ref(),
                 schedule_rooms: live.schedule_rooms.as_ref(),
             },
         )
@@ -971,6 +955,17 @@ impl Core {
             return;
         }
         live.schedule = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed スケジュールを選択 (chosen schedule location) screen and refreshes the overlay.
+    pub fn set_schedule_chosen_seen(&self, seen: Option<ScheduleChosenSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.schedule_chosen == seen {
+            return;
+        }
+        live.schedule_chosen = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -2079,6 +2074,87 @@ mod tests {
         core.set_schedule_rooms_seen(Some(seen));
         core.set_paused(true);
         assert_eq!(core.live().schedule_rooms, None);
+        core.set_paused(false);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_schedule_chosen_overlay_tracks_location_preserves_credits_and_clears_cleanly() {
+        use crate::schedule::{self, ScheduleChosenSeen};
+
+        let (core, dir, mut rx) = shop_overlay_test_core("schedule-chosen", &Kept::default());
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("アビドス"))))),
+        );
+        while rx.try_recv().is_ok() {}
+
+        let seen = ScheduleChosenSeen {
+            location_index: 3,
+            location: "アビドス高等学校",
+            school: Some("アビドス"),
+        };
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::ScheduleChosen(Some(seen.clone()))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "ScheduleChosen update must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                core.overlay_marks().len(),
+                1,
+                "chosen school screen emits one 4-tier StockTable left of the All Schedules button"
+            );
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Periodic credit snapshot update must preserve live.schedule_chosen.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Credits(123_456)));
+        assert!(core.live().schedule_chosen.is_some());
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1);
+        }
+
+        // Opening a modal or leaving clears marks via Update::ScheduleChosen(None).
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::ScheduleChosen(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Switching to another school's Place::Schedule clears stale chosen state immediately.
+        core.set_schedule_chosen_seen(Some(seen.clone()));
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("ゲヘナ"))))),
+        );
+        assert_eq!(core.live().schedule_chosen, None);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Returning to Location Select clears live.schedule_chosen via retain_overlays_for.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("アビドス"))))),
+        );
+        core.set_schedule_chosen_seen(Some(seen.clone()));
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(schedule::TITLE)))),
+        );
+        assert_eq!(core.live().schedule_chosen, None);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Pausing clears live.schedule_chosen so resuming never flashes stale marks.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("アビドス"))))),
+        );
+        core.set_schedule_chosen_seen(Some(seen));
+        core.set_paused(true);
+        assert_eq!(core.live().schedule_chosen, None);
         core.set_paused(false);
         assert_eq!(core.overlay_marks(), Vec::new());
 

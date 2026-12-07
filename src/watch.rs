@@ -37,7 +37,7 @@ use crate::{
     },
     mission::{self, MissionSeen},
     quantity::Count,
-    schedule::{self, ScheduleRoomsSeen, ScheduleSeen},
+    schedule::{self, ScheduleChosenSeen, ScheduleRoomsSeen, ScheduleSeen},
     screen,
     scrimmage::{self, ScrimmageSeen},
     shop::{Seen as ShopSeen, Shelves, ShopRow},
@@ -142,6 +142,8 @@ pub enum Update {
     Bounty(Option<BountySeen>),
     /// Observed スケジュール (Schedule) Location Select cards for the Windows overlay.
     Schedule(Option<ScheduleSeen>),
+    /// Observed スケジュールを選択 (chosen schedule location) map screen for the Windows overlay.
+    ScheduleChosen(Option<ScheduleChosenSeen>),
     /// Observed 「すべてのスケジュール」 (All Schedules) room dialog for the Windows overlay.
     ScheduleRooms(Option<ScheduleRoomsSeen>),
     Phone(Link),
@@ -561,12 +563,15 @@ impl GpuSync {
     }
 }
 
-/// Reader queue slot paired with a resync flag under one mutex so capture, pause, source
+/// Reader queue slot paired with resync flags under one mutex so capture, pause, source
 /// switches, and reader wakeups cannot race on resync handoff.
 #[derive(Default)]
 struct Slot {
     item: Option<WorkItem>,
     resync: bool,
+    /// Set on pause/resume, GPU loss, or source disconnect so the reader drops cached overlay
+    /// deduplication state and re-emits active overlays once `Core` cleared its live marks.
+    overlay_resync: bool,
 }
 
 /// The newest frame, replaced by every new one until the reader takes it.
@@ -654,10 +659,12 @@ impl Latest {
             self.paused.store(true, Ordering::Release);
             slot.item = None;
             slot.resync = true;
+            slot.overlay_resync = true;
             *self.last_cpu.lock().unwrap_or_else(PoisonError::into_inner) = None;
         } else {
             if self.paused.load(Ordering::Acquire) {
                 slot.resync = true;
+                slot.overlay_resync = true;
             }
             self.paused.store(false, Ordering::Release);
         }
@@ -672,10 +679,11 @@ impl Latest {
         }
     }
 
-    /// Forces the next valid GPU frame to reload from GPU even if unchanged.
+    /// Forces the next valid GPU frame to reload from GPU even if unchanged and re-emit overlays.
     fn mark_resync(&self) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         slot.resync = true;
+        slot.overlay_resync = true;
     }
 
     /// Whether a frame come now is taken (see `Pace`): asked before the work of making it.
@@ -768,12 +776,13 @@ impl Latest {
         self.ready.notify_one();
     }
 
-    fn take(&self) -> (WorkItem, bool) {
+    fn take(&self) -> (WorkItem, bool, bool) {
         let mut slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(frame) = slot.item.take() {
                 let resync = std::mem::take(&mut slot.resync);
-                return (frame, resync);
+                let overlay_resync = std::mem::take(&mut slot.overlay_resync);
+                return (frame, resync, overlay_resync);
             }
             slot = self
                 .ready
@@ -1033,7 +1042,7 @@ pub fn start_observing(
         thread::spawn(move || {
             let mut read = Read::seeded(kept);
             loop {
-                let (item, resync) = latest.take();
+                let (item, resync, overlay_resync) = latest.take();
                 // Paused, frames are taken and dropped unread; clear cached reading so resume
                 // reloads the live screen instead of replaying stale state.
                 if latest.is_paused() {
@@ -1043,12 +1052,16 @@ pub fn start_observing(
                     read.observe_mission(&board, None);
                     read.observe_bounty(&board, None);
                     read.observe_schedule(&board, None);
+                    read.observe_schedule_chosen(&board, None);
                     read.observe_schedule_rooms(&board, None);
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
                     latest.force_rest();
                     continue;
+                }
+                if overlay_resync {
+                    read.clear_overlay_dedup();
                 }
                 let activity = match item {
                     WorkItem::Cpu(shot) => {
@@ -1158,6 +1171,7 @@ struct LastReading {
     mission: Option<MissionSeen>,
     bounty: Option<BountySeen>,
     schedule: Option<ScheduleSeen>,
+    schedule_chosen: Option<ScheduleChosenSeen>,
     schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
@@ -1171,6 +1185,7 @@ struct NonTargetReading {
     mission: Option<MissionSeen>,
     bounty: Option<BountySeen>,
     schedule: Option<ScheduleSeen>,
+    schedule_chosen: Option<ScheduleChosenSeen>,
     schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
@@ -1195,6 +1210,8 @@ struct Read {
     bounty: Option<BountySeen>,
     /// Last emitted スケジュール (Schedule) Location Select overlay observation.
     schedule: Option<ScheduleSeen>,
+    /// Last emitted スケジュールを選択 (chosen schedule location) overlay observation.
+    schedule_chosen: Option<ScheduleChosenSeen>,
     /// Last emitted 「すべてのスケジュール」 (All Schedules) room dialog overlay observation.
     schedule_rooms: Option<ScheduleRoomsSeen>,
     /// What tells a training or a purchase from one the lists may show already.
@@ -1246,6 +1263,7 @@ impl Read {
             mission: None,
             bounty: None,
             schedule: None,
+            schedule_chosen: None,
             schedule_rooms: None,
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
@@ -1359,6 +1377,7 @@ impl Read {
             self.observe_mission(board, None);
             self.observe_bounty(board, None);
             self.observe_schedule(board, None);
+            self.observe_schedule_chosen(board, None);
             self.observe_schedule_rooms(board, None);
             board.live.record_reading(
                 None,
@@ -1390,8 +1409,16 @@ impl Read {
         {
             board.changed(Update::Credits(changed));
         }
-        let (place, scrimmage, commission, mission, bounty, schedule, schedule_rooms) = match &read
-        {
+        let (
+            place,
+            scrimmage,
+            commission,
+            mission,
+            bounty,
+            schedule,
+            schedule_chosen,
+            schedule_rooms,
+        ) = match &read {
             Some(Shown::Shop(seen)) => (
                 Some(Place::Shop(seen.shop)),
                 None,
@@ -1400,11 +1427,20 @@ impl Read {
                 None,
                 None,
                 None,
+                None,
             ),
-            Some(_) => (None, None, None, None, None, None, None),
+            Some(_) => (None, None, None, None, None, None, None, None),
             None => {
                 let raw_title = recognizer.read_title_raw(shot);
-                let place = place_of(recognizer, shot);
+                let (place, schedule_chosen) = if raw_title == Some(schedule::CHOSEN) {
+                    let loc = recognizer.read_location(shot);
+                    (
+                        Some(Place::Schedule(loc.and_then(|l| l.school))),
+                        loc.and_then(|l| recognizer.read_schedule_chosen_for_location(shot, l)),
+                    )
+                } else {
+                    (place_of(recognizer, shot), None)
+                };
                 let scrimmage = if raw_title == Some(scrimmage::TITLE) {
                     recognizer.read_scrimmage_after_title(shot)
                 } else {
@@ -1442,6 +1478,7 @@ impl Read {
                     mission,
                     bounty,
                     schedule,
+                    schedule_chosen,
                     schedule_rooms,
                 )
             }
@@ -1458,6 +1495,7 @@ impl Read {
                 mission,
                 bounty,
                 schedule,
+                schedule_chosen,
                 schedule_rooms,
             },
         )
@@ -1472,7 +1510,22 @@ impl Read {
             || self.mission.is_some()
             || self.bounty.is_some()
             || self.schedule.is_some()
+            || self.schedule_chosen.is_some()
             || self.schedule_rooms.is_some()
+    }
+
+    /// Clears cached overlay deduplication state so the next frame re-emits active overlays
+    /// (for example, after pause/resume or window reacquisition when `Core` cleared its live
+    /// marks while the reader stayed parked in `Latest::take`).
+    fn clear_overlay_dedup(&mut self) {
+        self.last_shop_view = None;
+        self.scrimmage = None;
+        self.commission = None;
+        self.mission = None;
+        self.bounty = None;
+        self.schedule = None;
+        self.schedule_chosen = None;
+        self.schedule_rooms = None;
     }
 
     /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
@@ -1635,6 +1688,7 @@ impl Read {
                 self.observe_mission(board, None);
                 self.observe_bounty(board, None);
                 self.observe_schedule(board, None);
+                self.observe_schedule_chosen(board, None);
                 self.observe_schedule_rooms(board, None);
                 board.live.record_reading(
                     None,
@@ -1760,6 +1814,7 @@ impl Read {
                 mission: non_target.mission,
                 bounty: non_target.bounty,
                 schedule: non_target.schedule,
+                schedule_chosen: non_target.schedule_chosen,
                 schedule_rooms: non_target.schedule_rooms,
             },
         );
@@ -1771,8 +1826,60 @@ impl Read {
         active
     }
 
-    /// Resolves `Place` (plus scrimmage/commission/mission overlay state when on 学園交流会,
-    /// 特別依頼, or 任務) on a non-target GPU frame without full-frame readback whenever possible.
+    /// Reads non-target overlay and `Place` state from a normalized full frame for screens whose
+    /// details sit below the top bar.
+    #[cfg(windows)]
+    fn read_non_target_full(
+        recognizer: &Recognizer,
+        raw_title: &'static str,
+        shot: &RgbImage,
+    ) -> NonTargetReading {
+        match raw_title {
+            scrimmage::TITLE => NonTargetReading {
+                place: Some(Place::Screen(scrimmage::TITLE)),
+                scrimmage: recognizer.read_scrimmage_after_title(shot),
+                ..Default::default()
+            },
+            commission::TITLE => NonTargetReading {
+                place: Some(Place::Screen(commission::TITLE)),
+                commission: recognizer.read_commission_after_title(shot),
+                ..Default::default()
+            },
+            mission::TITLE => NonTargetReading {
+                place: place_of(recognizer, shot),
+                mission: recognizer.read_mission_after_title(shot),
+                ..Default::default()
+            },
+            bounty::TITLE => NonTargetReading {
+                place: Some(Place::Screen(bounty::TITLE)),
+                bounty: recognizer.read_bounty_after_title(shot),
+                ..Default::default()
+            },
+            schedule::TITLE => NonTargetReading {
+                place: Some(Place::Screen(schedule::TITLE)),
+                schedule: recognizer.read_schedule_list_after_title(shot),
+                ..Default::default()
+            },
+            schedule::CHOSEN => {
+                let loc = recognizer.read_location(shot);
+                let place = Some(Place::Schedule(loc.and_then(|l| l.school)));
+                let schedule_chosen =
+                    loc.and_then(|l| recognizer.read_schedule_chosen_for_location(shot, l));
+                NonTargetReading {
+                    place,
+                    schedule_chosen,
+                    ..Default::default()
+                }
+            }
+            _ => NonTargetReading {
+                place: place_of(recognizer, shot),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Resolves `Place` (plus scrimmage/commission/mission/bounty/schedule overlay state) on a
+    /// non-target GPU frame without full-frame readback whenever possible.
     #[cfg(windows)]
     fn gpu_non_target_place(
         &mut self,
@@ -1784,13 +1891,13 @@ impl Read {
     ) -> NonTargetReading {
         match raw_title {
             Some(
-                mission::TITLE
+                title @ (mission::TITLE
                 | "ショップ"
                 | schedule::CHOSEN
                 | schedule::TITLE
                 | scrimmage::TITLE
                 | commission::TITLE
-                | bounty::TITLE,
+                | bounty::TITLE),
             ) => {
                 // Transition or overlay screens whose details lie below the top bar.
                 let mut frame_buf = std::mem::take(&mut self.frame_buf);
@@ -1815,42 +1922,7 @@ impl Read {
                 let Some(shot) = RgbImage::from_raw(norm_w, norm_h, frame_buf) else {
                     return NonTargetReading::default();
                 };
-                let reading = if raw_title == Some(scrimmage::TITLE) {
-                    NonTargetReading {
-                        place: Some(Place::Screen(scrimmage::TITLE)),
-                        scrimmage: recognizer.read_scrimmage_after_title(&shot),
-                        ..Default::default()
-                    }
-                } else if raw_title == Some(commission::TITLE) {
-                    NonTargetReading {
-                        place: Some(Place::Screen(commission::TITLE)),
-                        commission: recognizer.read_commission_after_title(&shot),
-                        ..Default::default()
-                    }
-                } else if raw_title == Some(mission::TITLE) {
-                    NonTargetReading {
-                        place: place_of(recognizer, &shot),
-                        mission: recognizer.read_mission_after_title(&shot),
-                        ..Default::default()
-                    }
-                } else if raw_title == Some(bounty::TITLE) {
-                    NonTargetReading {
-                        place: Some(Place::Screen(bounty::TITLE)),
-                        bounty: recognizer.read_bounty_after_title(&shot),
-                        ..Default::default()
-                    }
-                } else if raw_title == Some(schedule::TITLE) {
-                    NonTargetReading {
-                        place: Some(Place::Screen(schedule::TITLE)),
-                        schedule: recognizer.read_schedule_list_after_title(&shot),
-                        ..Default::default()
-                    }
-                } else {
-                    NonTargetReading {
-                        place: place_of(recognizer, &shot),
-                        ..Default::default()
-                    }
-                };
+                let reading = Self::read_non_target_full(recognizer, title, &shot);
                 self.frame_buf = shot.into_raw();
                 reading
             }
@@ -2047,6 +2119,15 @@ impl Read {
         }
     }
 
+    /// Emits `Update::ScheduleChosen` only when the observed スケジュールを選択 screen state
+    /// changes, avoiding redundant overlay refreshes on static frames.
+    fn observe_schedule_chosen(&mut self, board: &Board, seen: Option<ScheduleChosenSeen>) {
+        if self.schedule_chosen != seen {
+            self.schedule_chosen.clone_from(&seen);
+            board.changed(Update::ScheduleChosen(seen));
+        }
+    }
+
     /// Emits `Update::ScheduleRooms` only when the observed 「すべてのスケジュール」 dialog state
     /// changes, avoiding redundant overlay refreshes on static frames.
     fn observe_schedule_rooms(&mut self, board: &Board, seen: Option<ScheduleRoomsSeen>) {
@@ -2087,6 +2168,7 @@ impl Read {
             mission,
             bounty,
             schedule,
+            schedule_chosen,
             schedule_rooms,
         } = reading;
         let reads = read.is_some();
@@ -2102,6 +2184,7 @@ impl Read {
         self.observe_mission(board, mission);
         self.observe_bounty(board, bounty);
         self.observe_schedule(board, schedule);
+        self.observe_schedule_chosen(board, schedule_chosen);
         self.observe_schedule_rooms(board, schedule_rooms);
         let (screen, diagnostics) = diagnostics_of(read.as_ref());
         board.live.record_reading(screen, place, diagnostics);
@@ -3007,7 +3090,10 @@ mod tests {
             1,
             "overwriting unconsumed GpuIncoming increments dropped"
         );
-        assert!(matches!(latest.take(), (WorkItem::GpuIncoming, false)));
+        assert!(matches!(
+            latest.take(),
+            (WorkItem::GpuIncoming, false, false)
+        ));
 
         // Pause drops intake lock-free; resume wakes immediately and flags resync.
         let wake_pre_pause = latest.pace_wake_gen();
@@ -3044,8 +3130,8 @@ mod tests {
             "incoming frame accepted after resume"
         );
         assert!(
-            matches!(latest.take(), (WorkItem::GpuIncoming, true)),
-            "first take after resume carries resync = true"
+            matches!(latest.take(), (WorkItem::GpuIncoming, true, true)),
+            "first take after resume carries resync = true and overlay_resync = true"
         );
     }
 
@@ -3223,5 +3309,76 @@ mod tests {
 
         latest.set_paused(true);
         assert!(!source.has_frame(), "pausing clears retained CPU frame");
+    }
+
+    /// Regression test: pausing and resuming (or recovering after window loss) on the exact same
+    /// `スケジュールを選択` screen sets `overlay_resync = true` on `Latest::take()` so `Read`
+    /// clears its overlay dedup cache and re-emits `Update::ScheduleChosen` instead of leaving
+    /// the overlay permanently hidden.
+    #[test]
+    fn overlay_resync_reemits_identical_schedule_chosen_after_pause_or_window_loss() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::{keep::Kept, live::LiveState, schedule::ScheduleChosenSeen};
+
+        let latest = super::Latest::default();
+        let frame = image::RgbImage::from_pixel(4, 3, image::Rgb([1, 2, 3]));
+
+        // Normal CPU frame delivery must NOT set overlay_resync.
+        latest.put(frame.clone());
+        let (_, resync, overlay_resync) = latest.take();
+        assert!(resync, "CPU frames carry GPU resync");
+        assert!(
+            !overlay_resync,
+            "normal CPU frames must not force overlay dedup reset"
+        );
+
+        // Pause -> resume sets overlay_resync on the first resumed frame.
+        latest.set_paused(true);
+        latest.set_paused(false);
+        latest.put(frame.clone());
+        let (_, _, overlay_resync) = latest.take();
+        assert!(overlay_resync, "pause/resume sets overlay_resync");
+
+        // mark_resync (called by clear_gpu / source disconnect) also sets overlay_resync.
+        latest.mark_resync();
+        latest.put(frame);
+        let (_, _, overlay_resync) = latest.take();
+        assert!(overlay_resync, "mark_resync sets overlay_resync");
+
+        // Verify Read::clear_overlay_dedup causes observe_schedule_chosen to re-emit the same value.
+        let emitted: Arc<Mutex<Vec<Option<ScheduleChosenSeen>>>> = Arc::default();
+        let sink = Arc::clone(&emitted);
+        let board = super::Board {
+            seen: Mutex::new((super::Seen::default(), None)),
+            live: LiveState::new(),
+            report: Box::new(move |_status, update| {
+                if let Some(super::Update::ScheduleChosen(seen)) = update {
+                    sink.lock().unwrap().push(seen);
+                }
+            }),
+        };
+        let mut read = super::Read::seeded(Kept::default());
+        let chosen = ScheduleChosenSeen {
+            location_index: 3,
+            location: "アビドス高等学校",
+            school: Some("アビドス"),
+        };
+
+        read.observe_schedule_chosen(&board, Some(chosen.clone()));
+        read.observe_schedule_chosen(&board, Some(chosen.clone()));
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            1,
+            "static frames deduplicate normally"
+        );
+
+        read.clear_overlay_dedup();
+        read.observe_schedule_chosen(&board, Some(chosen.clone()));
+        assert_eq!(
+            emitted.lock().unwrap().as_slice(),
+            &[Some(chosen.clone()), Some(chosen)],
+            "after overlay_resync, identical ScheduleChosenSeen re-emits cleanly"
+        );
     }
 }

@@ -287,6 +287,29 @@ pub struct ScheduleCard {
     pub area: RefArea,
 }
 
+/// Observed state of a スケジュールを選択 (chosen schedule location) map screen where the
+/// bottom-right 「すべてのスケジュール」 button is visible and un-dimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleChosenSeen {
+    /// Index into `LOCATIONS` (`0..12`).
+    pub location_index: usize,
+    /// Exact location name (e.g. `"アビドス高等学校"`).
+    pub location: &'static str,
+    /// School whose BDs and tech notes this location drops, or `None` for shared areas.
+    pub school: Option<&'static str>,
+}
+
+/// Bounding rectangle of the bottom-right 「すべてのスケジュール」 slanted cyan button on the
+/// スケジュールを選択 screen in 1920x1080 reference coordinates (`Anchor::Bottom`). Measured on
+/// 2026-12-07 live capture (`2354x1324`).
+pub const ALL_SCHEDULES_BUTTON: RefArea = (1602.0, 951.0, 1894.0, 1043.0);
+
+/// Pure cyan left and right margins inside the 「すべてのスケジュール」 button (`Anchor::Bottom`),
+/// clear of both the centered Japanese label and the optional `[Enter]` PC keycap hint.
+const ALL_SCHEDULES_BUTTON_LEFT: RefArea = (1615.0, 960.0, 1655.0, 1032.0);
+const ALL_SCHEDULES_BUTTON_RIGHT: RefArea = (1845.0, 960.0, 1884.0, 1032.0);
+const ALL_SCHEDULES_BUTTON_CYAN_MIN: f32 = 0.70;
+
 /// Observed state of the 「すべてのスケジュール」 (All Schedules) room selection dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRoomsSeen {
@@ -397,13 +420,82 @@ pub fn list_areas() -> Vec<Area> {
     vec![title::AREA, RIGHT_PANEL]
 }
 
-const fn ref_area_to_middle(area: RefArea) -> Area {
+const fn ref_area_to_anchor(area: RefArea, anchor: Anchor) -> Area {
     Area {
         from_right: false,
         x: (area.0 / 1080.0, area.2 / 1080.0),
         y: (area.1 / 1080.0, area.3 / 1080.0),
-        anchor: Anchor::Middle,
+        anchor,
     }
+}
+
+const fn ref_area_to_middle(area: RefArea) -> Area {
+    ref_area_to_anchor(area, Anchor::Middle)
+}
+
+/// Screen areas inspected by スケジュールを選択 chosen-location recognition (used by fixture
+/// masking tools; excludes player credits, AP, pyroxenes, ticket count, and student portraits).
+pub fn chosen_areas() -> Vec<Area> {
+    vec![
+        title::AREA,
+        NAME_AREA,
+        ref_area_to_anchor(ALL_SCHEDULES_BUTTON_LEFT, Anchor::Bottom),
+        ref_area_to_anchor(ALL_SCHEDULES_BUTTON_RIGHT, Anchor::Bottom),
+    ]
+}
+
+#[inline]
+fn is_all_schedules_cyan([r, g, b]: [u8; 3]) -> bool {
+    b >= 200 && g >= 180 && r <= 155 && b > r + 60
+}
+
+fn has_all_schedules_button(image: &RgbImage, vp: &Viewport) -> bool {
+    let Some(left_px) = ref_to_px(vp, ALL_SCHEDULES_BUTTON_LEFT, Anchor::Bottom) else {
+        return false;
+    };
+    let Some(right_px) = ref_to_px(vp, ALL_SCHEDULES_BUTTON_RIGHT, Anchor::Bottom) else {
+        return false;
+    };
+    area_share(image, left_px, is_all_schedules_cyan) >= ALL_SCHEDULES_BUTTON_CYAN_MIN
+        && area_share(image, right_px, is_all_schedules_cyan) >= ALL_SCHEDULES_BUTTON_CYAN_MIN
+}
+
+/// Reads the スケジュールを選択 chosen-location overlay state when `location` has already been
+/// identified from the top-right location name (`named`).
+///
+/// Returns `None` when the bottom-right 「すべてのスケジュール」 button is absent or dimmed
+/// (for example, when a room confirmation modal or 「すべてのスケジュール」 dialog is open).
+pub fn read_chosen_for_location(
+    image: &RgbImage,
+    location: &'static Location,
+) -> Option<ScheduleChosenSeen> {
+    let location_index = LOCATIONS.iter().position(|loc| loc.name == location.name)?;
+    let vp = Viewport::new(image.width(), image.height())?;
+    if !has_all_schedules_button(image, &vp) {
+        return None;
+    }
+    Some(ScheduleChosenSeen {
+        location_index,
+        location: location.name,
+        school: location.school,
+    })
+}
+
+/// Reads the スケジュールを選択 chosen-location overlay state from a normalized frame whose
+/// top-left title has already been verified as `"スケジュールを選択"`.
+pub fn read_chosen_after_title(image: &RgbImage, glyphs: &Bank) -> Option<ScheduleChosenSeen> {
+    let location = named(image, glyphs)?;
+    read_chosen_for_location(image, location)
+}
+
+/// Reads the スケジュールを選択 chosen-location overlay state from a normalized frame, verifying
+/// the `"スケジュールを選択"` title, top-right location name, and un-dimmed 「すべてのスケジュール」
+/// button.
+pub fn read_chosen(image: &RgbImage, glyphs: &Bank) -> Option<ScheduleChosenSeen> {
+    if title::read_raw(image, glyphs) != Some(CHOSEN) {
+        return None;
+    }
+    read_chosen_after_title(image, glyphs)
 }
 
 /// Header probe rectangle inside room card `slot` (`dy = 85..98`, `dx = 130..492`): lies below
@@ -1365,9 +1457,14 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn count_changed_ref(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
+    fn count_changed_ref_anchor(
+        base: &RgbImage,
+        comp: &RgbImage,
+        area: RefArea,
+        anchor: Anchor,
+    ) -> usize {
         let vp = Viewport::new(base.width(), base.height()).expect("valid viewport");
-        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Middle).expect("valid area");
+        let (x0, y0, x1, y1) = ref_to_px(&vp, area, anchor).expect("valid area");
         let mut changed = 0usize;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -1377,6 +1474,11 @@ mod tests {
             }
         }
         changed
+    }
+
+    #[cfg(windows)]
+    fn count_changed_ref(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
+        count_changed_ref_anchor(base, comp, area, Anchor::Middle)
     }
 
     #[cfg(windows)]
@@ -1677,6 +1779,186 @@ mod tests {
         assert!(hd_comp.overlay_active);
         assert_room_titles_untouched(&small_720, &hd_comp.image, seen.slots, "720p");
         maybe_dump_png(&hd_comp.image, "rooms_small_1280x720.png");
+    }
+
+    #[test]
+    fn read_chosen_recognizes_abydos_fixture_and_rejects_dimmed_or_other_screens() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("schedule/chosen-abydos-overlay.png"))
+            .expect("chosen abydos overlay fixture opens")
+            .to_rgb8();
+        let norm = screen::normalize(&raw);
+
+        let seen = rec
+            .read_schedule_chosen(&norm)
+            .expect("chosen Abydos screen reads");
+        assert_eq!(seen.location_index, 3);
+        assert_eq!(seen.location, "アビドス高等学校");
+        assert_eq!(seen.school, Some("アビドス"));
+
+        // Dimming the screen (e.g. room confirmation or ticket modal) rejects immediately.
+        let dimmed = RgbImage::from_fn(norm.width(), norm.height(), |x, y| {
+            let [r, g, b] = norm.get_pixel(x, y).0;
+            Rgb([
+                (f32::from(r) * 0.55) as u8,
+                (f32::from(g) * 0.55) as u8,
+                (f32::from(b) * 0.55) as u8,
+            ])
+        });
+        assert_eq!(
+            rec.read_schedule_chosen_for_location(&dimmed, &LOCATIONS[3]),
+            None,
+            "dimmed modal over chosen screen must reject"
+        );
+
+        // Shared location passes through `school: None` cleanly when the button is un-dimmed.
+        let shared = rec
+            .read_schedule_chosen_for_location(&norm, &LOCATIONS[0])
+            .expect("shared location reads when button present");
+        assert_eq!(shared.location_index, 0);
+        assert_eq!(shared.location, "シャーレオフィス");
+        assert_eq!(shared.school, None);
+
+        // Existing title-only chosen fixture (blacked-out bottom-right button) rejects cleanly.
+        let no_btn = image::open(fixtures_dir().join("titles/schedule-chosen.png"))
+            .expect("title-only chosen fixture opens")
+            .to_rgb8();
+        assert_eq!(
+            rec.read_schedule_chosen(&screen::normalize(&no_btn)),
+            None,
+            "missing All Schedules button must reject"
+        );
+
+        // Location Select and All Schedules rooms dialog must not match chosen screen.
+        let list_raw = image::open(fixtures_dir().join("titles/schedule.png"))
+            .expect("schedule list opens")
+            .to_rgb8();
+        assert_eq!(
+            rec.read_schedule_chosen(&screen::normalize(&list_raw)),
+            None
+        );
+
+        let rooms_raw = image::open(fixtures_dir().join("schedule/rooms-dialog-gehenna.png"))
+            .expect("rooms dialog opens")
+            .to_rgb8();
+        assert_eq!(
+            rec.read_schedule_chosen(&screen::normalize(&rooms_raw)),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_schedule_chosen_overlay_renders_cleanly_beside_all_schedules_button() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let base_path = std::env::var_os("AOI_SCHEDULE_CHOSEN_LIVE_PNG")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| fixtures_dir().join("schedule/chosen-abydos-overlay.png"));
+        let raw = image::open(&base_path)
+            .expect("chosen schedule image opens")
+            .to_rgb8();
+        let schools = realistic_schools(&rec);
+        let edge_schools = edge_case_schools(&rec);
+        let skill_boxes = realistic_skill_boxes(&rec);
+
+        let seen = rec
+            .read_schedule_chosen(&screen::normalize(&raw))
+            .expect("chosen Abydos screen reads");
+        let marks = crate::guide::for_schedule_chosen(&seen, &schools, &skill_boxes);
+        assert_eq!(marks.len(), 1);
+        let comp = composite_windows(&raw, marks);
+        assert!(comp.overlay_active);
+        // The 「すべてのスケジュール」 button itself must NEVER be overlapped.
+        assert_eq!(
+            count_changed_ref_anchor(&raw, &comp.image, ALL_SCHEDULES_BUTTON, Anchor::Bottom),
+            0,
+            "All Schedules button must remain 100% untouched"
+        );
+        // The StockTable region directly left of the button must have rendered pixels.
+        let table_band = (1214.0, 960.0, 1592.0, 1034.0);
+        assert!(
+            count_changed_ref_anchor(&raw, &comp.image, table_band, Anchor::Bottom) > 8_000,
+            "4-tier StockTable must render clearly left of the All Schedules button"
+        );
+        maybe_dump_png(&comp.image, "chosen_abydos_2354x1324.png");
+
+        // Shared location (シャーレオフィス) choice-box totals at 1920x1080.
+        let full_1080 = imageops::resize(&raw, 1920, 1080, imageops::FilterType::Triangle);
+        let schale_seen = ScheduleChosenSeen {
+            location_index: 0,
+            location: "シャーレオフィス",
+            school: None,
+        };
+        let comp_schale = composite_windows(
+            &full_1080,
+            crate::guide::for_schedule_chosen(&schale_seen, &schools, &skill_boxes),
+        );
+        assert!(comp_schale.overlay_active);
+        assert_eq!(
+            count_changed_ref_anchor(
+                &full_1080,
+                &comp_schale.image,
+                ALL_SCHEDULES_BUTTON,
+                Anchor::Bottom
+            ),
+            0
+        );
+        maybe_dump_png(&comp_schale.image, "chosen_schale_boxes_1920x1080.png");
+
+        // Edge counts (—, 0, 9,999, 125K) at 1920x1080.
+        let comp_edge = composite_windows(
+            &full_1080,
+            crate::guide::for_schedule_chosen(&seen, &edge_schools, &skill_boxes),
+        );
+        assert!(comp_edge.overlay_active);
+        assert_eq!(
+            count_changed_ref_anchor(
+                &full_1080,
+                &comp_edge.image,
+                ALL_SCHEDULES_BUTTON,
+                Anchor::Bottom
+            ),
+            0
+        );
+        maybe_dump_png(&comp_edge.image, "chosen_edge_counts_1920x1080.png");
+
+        // 4:3 (1600x1200) bottom-anchored layout and small 1280x720.
+        let mut canvas_4x3 = RgbImage::from_pixel(1600, 1200, Rgb([28, 34, 44]));
+        let scaled = imageops::resize(&raw, 1600, 900, imageops::FilterType::Triangle);
+        imageops::overlay(&mut canvas_4x3, &scaled, 0, 300);
+        let aspect_comp = composite_windows(
+            &canvas_4x3,
+            crate::guide::for_schedule_chosen(&seen, &schools, &skill_boxes),
+        );
+        assert!(aspect_comp.overlay_active);
+        assert_eq!(
+            count_changed_ref_anchor(
+                &canvas_4x3,
+                &aspect_comp.image,
+                ALL_SCHEDULES_BUTTON,
+                Anchor::Bottom
+            ),
+            0
+        );
+        maybe_dump_png(&aspect_comp.image, "chosen_aspect_4x3_1600x1200.png");
+
+        let small_720 = imageops::resize(&raw, 1280, 720, imageops::FilterType::Triangle);
+        let hd_comp = composite_windows(
+            &small_720,
+            crate::guide::for_schedule_chosen(&seen, &schools, &skill_boxes),
+        );
+        assert!(hd_comp.overlay_active);
+        assert_eq!(
+            count_changed_ref_anchor(
+                &small_720,
+                &hd_comp.image,
+                ALL_SCHEDULES_BUTTON,
+                Anchor::Bottom
+            ),
+            0
+        );
+        maybe_dump_png(&hd_comp.image, "chosen_small_1280x720.png");
     }
 
     #[test]
