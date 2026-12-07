@@ -21,7 +21,12 @@ use image::RgbImage;
 use serde_json::json;
 
 #[cfg(any(windows, test))]
-use crate::guide::{Align, Direction, STOCK_TABLE_PAD_Y, STOCK_TABLE_ROW_GAP, STOCK_TABLE_ROW_H};
+use crate::guide::{
+    Align, COUNT_GRID_COL_GAP, COUNT_GRID_COL_W, COUNT_GRID_GROUP_GAP, COUNT_GRID_HEADER_GAP,
+    COUNT_GRID_HEADER_H, COUNT_GRID_LEFT_CHROME, COUNT_GRID_PAD_RIGHT, COUNT_GRID_PAD_Y,
+    COUNT_GRID_ROW_GAP, COUNT_GRID_ROW_H, Direction, STOCK_TABLE_PAD_Y, STOCK_TABLE_ROW_GAP,
+    STOCK_TABLE_ROW_H,
+};
 use crate::{
     guide::{Mark, Viewport},
     live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
@@ -973,6 +978,216 @@ fn compute_stock_table_layout(m: StockTableMetrics) -> Option<StockTableLayout> 
     })
 }
 
+/// Inputs describing a `Mark::CountGrid` for pure pixel-space layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct CountGridMetrics {
+    right: f32,
+    bottom: f32,
+    col_count: usize,
+    row_count: usize,
+    has_header: bool,
+    group_size: usize,
+    scale: f32,
+}
+
+/// Computed slot coordinates for one cell `(col, row)` inside a `Mark::CountGrid`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CountGridCellLayout {
+    icon_box: (f32, f32, f32, f32),
+    text_x: f32,
+    text_w: f32,
+    row_top: f32,
+    row_h: f32,
+}
+
+/// Computed panel, accent bar, dividers, column headers, and per-cell geometry for a
+/// bottom-right anchored `Mark::CountGrid`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq)]
+struct CountGridLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    accent_bar: (f32, f32, f32, f32),
+    header_y: Option<(f32, f32)>,
+    header_rule_y: Option<f32>,
+    col_headers: Vec<(f32, f32)>,
+    col_dividers_x: Vec<f32>,
+    group_dividers_y: Vec<f32>,
+    /// Indexed as `cells[col][row]`.
+    cells: Vec<Vec<CountGridCellLayout>>,
+}
+
+#[cfg(any(windows, test))]
+fn compute_count_grid_rows(
+    rows_top: f32,
+    row_count: usize,
+    row_h: f32,
+    row_gap: f32,
+    group_size: usize,
+    group_gap: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut row_tops = Vec::with_capacity(row_count);
+    let mut group_dividers_y = Vec::new();
+    let mut ry = rows_top;
+    for r in 0..row_count {
+        if r > 0 {
+            ry += row_gap;
+            if group_size > 0 && r.is_multiple_of(group_size) {
+                group_dividers_y.push(ry + group_gap * 0.5 - row_gap * 0.5);
+                ry += group_gap;
+            }
+        }
+        row_tops.push(ry);
+        ry += row_h;
+    }
+    (row_tops, group_dividers_y)
+}
+
+#[cfg(any(windows, test))]
+struct CountGridColumns {
+    headers: Vec<(f32, f32)>,
+    dividers_x: Vec<f32>,
+    cells: Vec<Vec<CountGridCellLayout>>,
+}
+
+#[cfg(any(windows, test))]
+fn compute_count_grid_columns(
+    grid_left: f32,
+    col_count: usize,
+    col_w: f32,
+    col_gap: f32,
+    row_tops: &[f32],
+    row_h: f32,
+    scale: f32,
+) -> CountGridColumns {
+    let icon_w = (26.0 * scale).min(col_w * 0.36).max(12.0);
+    let icon_gap = (4.0 * scale).max(2.0);
+    let icon_pad_y = (1.0 * scale).max(1.0);
+    let mut headers = Vec::with_capacity(col_count);
+    let mut dividers_x = Vec::with_capacity(col_count.saturating_sub(1));
+    let mut cells = Vec::with_capacity(col_count);
+    for c in 0..col_count {
+        let cx = grid_left + (c as f32) * (col_w + col_gap);
+        headers.push((cx, col_w));
+        if c + 1 < col_count {
+            dividers_x.push(cx + col_w + col_gap * 0.5);
+        }
+        let text_x = cx + icon_w + icon_gap;
+        let text_w = (cx + col_w - text_x).max(8.0);
+        let col_cells = row_tops
+            .iter()
+            .map(|&row_top| CountGridCellLayout {
+                icon_box: (
+                    cx,
+                    row_top + icon_pad_y,
+                    cx + icon_w,
+                    row_top + row_h - icon_pad_y,
+                ),
+                text_x,
+                text_w,
+                row_top,
+                row_h,
+            })
+            .collect();
+        cells.push(col_cells);
+    }
+    CountGridColumns {
+        headers,
+        dividers_x,
+        cells,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn compute_count_grid_layout(m: CountGridMetrics) -> Option<CountGridLayout> {
+    if m.col_count == 0 || m.row_count == 0 || !m.scale.is_finite() || m.scale <= 0.0 {
+        return None;
+    }
+    let scale = m.scale;
+    let left_chrome = (COUNT_GRID_LEFT_CHROME * scale).max(6.0);
+    let pad_right = (COUNT_GRID_PAD_RIGHT * scale).max(4.0);
+    let col_w = (COUNT_GRID_COL_W * scale).max(36.0);
+    let col_gap = (COUNT_GRID_COL_GAP * scale).max(4.0);
+    let pad_y = (COUNT_GRID_PAD_Y * scale).max(2.0);
+    let header_h = (COUNT_GRID_HEADER_H * scale).max(11.0);
+    let header_gap = (COUNT_GRID_HEADER_GAP * scale).max(1.5);
+    let row_h = (COUNT_GRID_ROW_H * scale).max(12.0);
+    let row_gap = (COUNT_GRID_ROW_GAP * scale).max(1.0);
+    let group_gap = (COUNT_GRID_GROUP_GAP * scale).max(2.0);
+
+    let width = left_chrome
+        + (m.col_count as f32) * col_w
+        + (m.col_count.saturating_sub(1) as f32) * col_gap
+        + pad_right;
+    let header_band = if m.has_header {
+        header_h + header_gap
+    } else {
+        0.0
+    };
+    let group_breaks = if m.group_size > 0 && m.row_count > m.group_size {
+        (m.row_count - 1) / m.group_size
+    } else {
+        0
+    };
+    let height = pad_y * 2.0
+        + header_band
+        + (m.row_count as f32) * row_h
+        + (m.row_count.saturating_sub(1) as f32) * row_gap
+        + (group_breaks as f32) * group_gap;
+
+    let left = m.right - width;
+    let top = m.bottom - height;
+    let bar_x = left + (4.0 * scale).max(2.0);
+    let bar_w = (3.0 * scale).max(2.0);
+    let bar_inset_y = (4.0 * scale).max(2.0);
+    let accent_bar = (
+        bar_x,
+        top + bar_inset_y,
+        bar_x + bar_w,
+        m.bottom - bar_inset_y,
+    );
+    let header_y = m.has_header.then_some((top + pad_y, header_h));
+    let header_rule_y = m
+        .has_header
+        .then_some(top + pad_y + header_h + header_gap * 0.5);
+
+    let (row_tops, group_dividers_y) = compute_count_grid_rows(
+        top + pad_y + header_band,
+        m.row_count,
+        row_h,
+        row_gap,
+        m.group_size,
+        group_gap,
+    );
+    let cols = compute_count_grid_columns(
+        left + left_chrome,
+        m.col_count,
+        col_w,
+        col_gap,
+        &row_tops,
+        row_h,
+        scale,
+    );
+
+    Some(CountGridLayout {
+        left,
+        top,
+        width,
+        height,
+        accent_bar,
+        header_y,
+        header_rule_y,
+        col_headers: cols.headers,
+        col_dividers_x: cols.dividers_x,
+        group_dividers_y,
+        cells: cols.cells,
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -1064,15 +1279,16 @@ mod win {
     };
 
     use super::{
-        BufferAction, BufferLifecycle, ListRowMetrics, OverlayPlacement, OverlayState,
-        PlateMetrics, SeekMetrics, StockTableMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput,
-        WindowPresence, compute_list_row_layout, compute_plate_layout, compute_seek_layout,
-        compute_stock_table_layout, fit_aspect_rect, host_poll_delay,
+        BufferAction, BufferLifecycle, CountGridMetrics, ListRowMetrics, OverlayPlacement,
+        OverlayState, PlateMetrics, SeekMetrics, StockTableMetrics, TAN_10_DEG, TargetPlatform,
+        VisibilityInput, WindowPresence, compute_count_grid_layout, compute_list_row_layout,
+        compute_plate_layout, compute_seek_layout, compute_stock_table_layout, fit_aspect_rect,
+        host_poll_delay,
     };
     use crate::{
         guide::{
-            Align, Direction, ListItem, Mark, Role, Shape, StockCell, StockRow, StockValue,
-            Viewport,
+            Align, CountColumn, Direction, LIST_HEADER_H, LIST_PAD_BOTTOM, LIST_ROW_H, ListItem,
+            Mark, Role, Shape, StockCell, StockRow, StockValue, Viewport,
         },
         live::{CaptureSource, LiveState},
         watch::window as game_window,
@@ -1584,8 +1800,14 @@ mod win {
                     tag,
                     anchor,
                 } => {
-                    let rect = vp.area(*area, *anchor);
-                    self.draw_frame(rect, *shape, *role, *rank, tag.as_deref(), vp.scale);
+                    self.draw_frame(
+                        vp.area(*area, *anchor),
+                        *shape,
+                        *role,
+                        *rank,
+                        tag.as_deref(),
+                        vp.scale,
+                    );
                 }
                 Mark::Plate {
                     at,
@@ -1605,17 +1827,6 @@ mod win {
                         text,
                     };
                     self.draw_plate(spec, vp.scale);
-                }
-                Mark::List {
-                    at,
-                    width,
-                    title,
-                    role,
-                    items,
-                    anchor,
-                } => {
-                    let pos = vp.point(*at, *anchor);
-                    self.draw_list(pos, *width * vp.scale, title, *role, items, vp.scale);
                 }
                 Mark::Arrow {
                     at,
@@ -1653,6 +1864,25 @@ mod win {
                     };
                     self.draw_seek(spec, vp);
                 }
+                Mark::List { .. } | Mark::StockTable { .. } | Mark::CountGrid { .. } => {
+                    self.render_panel_mark(vp, mark);
+                }
+            }
+        }
+
+        fn render_panel_mark(&mut self, vp: &Viewport, mark: &Mark) {
+            match mark {
+                Mark::List {
+                    at,
+                    width,
+                    title,
+                    role,
+                    items,
+                    anchor,
+                } => {
+                    let pos = vp.point(*at, *anchor);
+                    self.draw_list(pos, *width * vp.scale, title, *role, items, vp.scale);
+                }
                 Mark::StockTable {
                     bottom_left,
                     width,
@@ -1671,6 +1901,20 @@ mod win {
                         vp.scale,
                     );
                 }
+                Mark::CountGrid {
+                    bottom_right,
+                    role,
+                    group_size,
+                    columns,
+                    anchor,
+                } => {
+                    let pos = vp.point(*bottom_right, *anchor);
+                    self.draw_count_grid(pos, *role, *group_size, columns, vp.scale);
+                }
+                Mark::Frame { .. }
+                | Mark::Plate { .. }
+                | Mark::Arrow { .. }
+                | Mark::Seek { .. } => {}
             }
         }
 
@@ -1908,9 +2152,9 @@ mod win {
             scale: f32,
         ) {
             let w = width.max(120.0);
-            let header_h = (34.0 * scale).max(22.0);
-            let row_h = (30.0 * scale).max(20.0);
-            let pad_bottom = (6.0 * scale).max(4.0);
+            let header_h = (LIST_HEADER_H * scale).max(22.0);
+            let row_h = (LIST_ROW_H * scale).max(20.0);
+            let pad_bottom = (LIST_PAD_BOTTOM * scale).max(4.0);
             let total_h = header_h + (items.len() as f32) * row_h + pad_bottom;
             let radius = (8.0 * scale).max(4.0);
             let rgb = role_rgb(role);
@@ -2350,6 +2594,184 @@ mod win {
                 self.create_layout(&val.text, font_size, bold, 2, w, row_h)
             {
                 self.draw_text_with_shadow(&text_layout, x, row_top, stock_value_color(val), scale);
+            }
+        }
+
+        fn draw_count_grid(
+            &mut self,
+            (right, bottom): (f32, f32),
+            role: Role,
+            group_size: usize,
+            columns: &[CountColumn],
+            scale: f32,
+        ) {
+            let row_count = columns.iter().map(|c| c.entries.len()).max().unwrap_or(0);
+            let has_header = columns.iter().any(|c| c.header.is_some());
+            let Some(layout) = compute_count_grid_layout(CountGridMetrics {
+                right,
+                bottom,
+                col_count: columns.len(),
+                row_count,
+                has_header,
+                group_size,
+                scale,
+            }) else {
+                return;
+            };
+            self.draw_count_grid_chrome(&layout, role, scale);
+            self.draw_count_grid_contents(&layout, columns, scale);
+        }
+
+        fn draw_count_grid_chrome(&self, layout: &super::CountGridLayout, role: Role, scale: f32) {
+            let radius = (6.0 * scale).max(3.0);
+            let rgb = role_rgb(role);
+            let panel = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.left,
+                    top: layout.top,
+                    right: layout.left + layout.width,
+                    bottom: layout.top + layout.height,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let (bl, bt, br, bb) = layout.accent_bar;
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bl,
+                    top: bt,
+                    right: br,
+                    bottom: bb,
+                },
+                radiusX: (br - bl) * 0.5,
+                radiusY: (br - bl) * 0.5,
+            };
+            let rule_left = br + (4.0 * scale).max(2.0);
+            let rule_right = layout.left + layout.width - (5.0 * scale).max(2.5);
+            let rule_w = (1.0 * scale).max(1.0);
+
+            // SAFETY: Drawing upright dark-glass count grid panel and dividers on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+                self.brush.SetColor(&rgba(rgb, 0.18));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (5.0 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const panel, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const bar, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.72));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (1.3 * scale).max(1.0),
+                    None,
+                );
+                if let Some(hy) = layout.header_rule_y {
+                    self.brush.SetColor(&rgba(rgb, 0.34));
+                    self.d2d_context.DrawLine(
+                        Vector2::new(rule_left, hy),
+                        Vector2::new(rule_right, hy),
+                        &self.brush,
+                        rule_w,
+                        None,
+                    );
+                }
+                self.brush.SetColor(&rgba((1.0, 1.0, 1.0), 0.14));
+                for &gy in &layout.group_dividers_y {
+                    self.d2d_context.DrawLine(
+                        Vector2::new(rule_left, gy),
+                        Vector2::new(rule_right, gy),
+                        &self.brush,
+                        rule_w,
+                        None,
+                    );
+                }
+                for &dx in &layout.col_dividers_x {
+                    self.d2d_context.DrawLine(
+                        Vector2::new(dx, bt),
+                        Vector2::new(dx, bb),
+                        &self.brush,
+                        rule_w,
+                        None,
+                    );
+                }
+            }
+        }
+
+        fn draw_count_grid_contents(
+            &mut self,
+            layout: &super::CountGridLayout,
+            columns: &[CountColumn],
+            scale: f32,
+        ) {
+            if let Some((hy, hh)) = layout.header_y {
+                let header_font = (12.5 * scale).clamp(8.5, 36.0);
+                for (col, &(cx, cw)) in columns.iter().zip(&layout.col_headers) {
+                    if let Some(header) = col.header.as_deref()
+                        && !header.is_empty()
+                        && let Ok((hl, _)) =
+                            self.create_layout(header, header_font, true, 1, cw, hh)
+                    {
+                        self.draw_text_with_shadow(&hl, cx, hy, TEXT_WHITE, scale);
+                    }
+                }
+            }
+
+            let font_size = (15.0 * scale).clamp(9.0, 48.0);
+            let tile_radius = (3.5 * scale).max(1.5);
+            let tile_inset = (1.5 * scale).max(1.0);
+            for (col, col_cells) in columns.iter().zip(&layout.cells) {
+                for (entry_opt, cell) in col.entries.iter().zip(col_cells) {
+                    let Some(entry) = entry_opt else {
+                        continue;
+                    };
+                    if let Some(icon_name) = entry.icon.as_deref()
+                        && let Some(bmp) = self.icon_bitmap(icon_name)
+                    {
+                        let (ix0, iy0, ix1, iy1) = cell.icon_box;
+                        let tile = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ix0,
+                                top: iy0,
+                                right: ix1,
+                                bottom: iy1,
+                            },
+                            radiusX: tile_radius,
+                            radiusY: tile_radius,
+                        };
+                        self.set_color(rgba((0.88, 0.94, 1.0), 0.22));
+                        // SAFETY: Drawing soft light icon backing tile on active D2D1 context.
+                        unsafe {
+                            self.d2d_context
+                                .FillRoundedRectangle(&raw const tile, &self.brush);
+                        }
+                        self.draw_bitmap_fit(
+                            &bmp,
+                            (
+                                ix0 + tile_inset,
+                                iy0 + tile_inset,
+                                ix1 - tile_inset,
+                                iy1 - tile_inset,
+                            ),
+                            1.0,
+                        );
+                    }
+                    self.draw_stock_value(
+                        &entry.value,
+                        (cell.text_x, cell.text_w),
+                        cell.row_top,
+                        cell.row_h,
+                        font_size,
+                        scale,
+                    );
+                }
             }
         }
 
@@ -5372,6 +5794,138 @@ mod tests {
                 scale: 1.0,
             }),
             None
+        );
+    }
+
+    #[test]
+    fn compute_count_grid_layout_anchors_bottom_right_and_separates_columns_and_groups() {
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2354, 1324), (1600, 1200)] {
+            let vp = Viewport::new(w, h).expect("valid viewport");
+            let (rx, by) = vp.point((992.0, 818.0), crate::screen::Anchor::Middle);
+            for col_count in [1usize, 2] {
+                let layout = compute_count_grid_layout(CountGridMetrics {
+                    right: rx,
+                    bottom: by,
+                    col_count,
+                    row_count: 9,
+                    has_header: true,
+                    group_size: 3,
+                    scale: vp.scale,
+                })
+                .expect("valid count grid layout");
+                assert!((layout.left + layout.width - rx).abs() < 0.05);
+                assert!((layout.top + layout.height - by).abs() < 0.05);
+                assert_eq!(layout.cells.len(), col_count);
+                assert_eq!(layout.col_dividers_x.len(), col_count - 1);
+                assert_eq!(layout.group_dividers_y.len(), 2);
+                for c in 0..col_count {
+                    assert_eq!(layout.cells[c].len(), 9);
+                    for r in 0..9 {
+                        let cell = layout.cells[c][r];
+                        assert!(cell.icon_box.2 < cell.text_x);
+                        assert!(cell.text_x + cell.text_w <= layout.left + layout.width);
+                        if r > 0 {
+                            let prev = layout.cells[c][r - 1];
+                            assert!(prev.row_top + prev.row_h < cell.row_top);
+                        }
+                    }
+                    if c > 0 {
+                        assert!(
+                            layout.cells[c - 1][0].text_x + layout.cells[c - 1][0].text_w
+                                < layout.cells[c][0].icon_box.0,
+                            "{w}x{h} col {} and {c} must not overlap",
+                            c - 1
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compute_count_grid_layout(CountGridMetrics {
+                right: 992.0,
+                bottom: 818.0,
+                col_count: 0,
+                row_count: 9,
+                has_header: true,
+                group_size: 3,
+                scale: 1.0,
+            }),
+            None
+        );
+        assert_eq!(
+            compute_count_grid_layout(CountGridMetrics {
+                right: 992.0,
+                bottom: 818.0,
+                col_count: 1,
+                row_count: 0,
+                has_header: true,
+                group_size: 3,
+                scale: 1.0,
+            }),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offscreen_count_grid_renders_visible_pixels_within_bottom_right_bounds() {
+        use crate::guide::{CountColumn, CountEntry, Role, StockValue};
+
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let make_col = |header: &str, count: usize| CountColumn {
+            header: Some(header.to_owned()),
+            entries: (0..count)
+                .map(|i| {
+                    Some(CountEntry {
+                        icon: Some("equipment_icon_hat_tier10".to_owned()),
+                        value: StockValue {
+                            text: format!("{}.5", i * 2),
+                            role: match i % 3 {
+                                0 => Role::Urgent,
+                                1 => Role::Warn,
+                                _ => Role::Good,
+                            },
+                            unread: false,
+                        },
+                    })
+                })
+                .collect(),
+        };
+        let mark = Mark::count_grid(
+            (992.0, 818.0),
+            Role::Recommend,
+            3,
+            vec![make_col("T10 個分", 9), make_col("T11 個分", 6)],
+        )
+        .with_anchor(crate::screen::Anchor::Middle);
+        let bgra = win::render_offscreen_bgra(&vp, &[mark]).expect("CountGrid renders offscreen");
+        let mut inside_lit = 0usize;
+        let mut below_bar_lit = 0usize;
+        let mut stage_list_lit = 0usize;
+        for y in 0..1080u32 {
+            for x in 0..1920u32 {
+                let a = bgra[((y * 1920 + x) * 4 + 3) as usize];
+                if a > 16 {
+                    if (790..=1000).contains(&x) && (515..=825).contains(&y) {
+                        inside_lit += 1;
+                    }
+                    if y >= 826 {
+                        below_bar_lit += 1;
+                    }
+                    if x >= 1002 {
+                        stage_list_lit += 1;
+                    }
+                }
+            }
+        }
+        assert!(inside_lit > 20_000, "CountGrid must draw visible pixels");
+        assert_eq!(
+            below_bar_lit, 0,
+            "CountGrid must never bleed into bottom bar / 一括掃討 (y >= 826)"
+        );
+        assert_eq!(
+            stage_list_lit, 0,
+            "CountGrid must never bleed into stage list (x >= 1002)"
         );
     }
 }

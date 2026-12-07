@@ -214,17 +214,30 @@ fn is_card_white([r, g, b]: [u8; 3]) -> bool {
     r >= 215 && g >= 215 && b >= 215 && r.max(g).max(b) - r.min(g).min(b) <= 30
 }
 
-/// Whether `c` is the dark navy fill of the selected `Normal` or `Hard` tab.
-/// Measured on `title-ninmu-normal-2370.png`: `RGB(54, 74, 94)`.
+/// Whether `c` is the dark navy fill of a selected tab (`RGB(54, 74, 94)` on `Normal`).
 #[inline]
 fn is_tab_navy([r, g, b]: [u8; 3]) -> bool {
     r < 85 && g < 110 && b >= 55 && b > r + 10
 }
 
-/// Whether `c` is the bright yellow label text on the selected `Normal` or `Hard` tab.
+/// Whether `c` is a crimson/red fill used by a selected `Hard` tab.
+#[inline]
+fn is_tab_hard_red([r, g, b]: [u8; 3]) -> bool {
+    r >= 110 && r > g.saturating_add(30) && r > b.saturating_add(20)
+}
+
+/// Whether `c` is the bright yellow label text on the selected `Normal` tab.
 #[inline]
 fn is_tab_yellow([r, g, b]: [u8; 3]) -> bool {
     r >= 195 && g >= 165 && b <= 95 && r.saturating_sub(b) >= 110
+}
+
+/// Whether `c` is bright label ink on a selected `Hard` tab (yellow, coral/pink/red, or white).
+#[inline]
+fn is_tab_hard_label(c @ [r, g, b]: [u8; 3]) -> bool {
+    is_tab_yellow(c)
+        || is_card_white(c)
+        || (r >= 180 && r > b.saturating_add(25) && r > g.saturating_add(15))
 }
 
 /// Whether `c` is the dark ink of the `Area N` and stage number (`14-2`) digits.
@@ -274,24 +287,30 @@ pub fn detect_tab(image: &RgbImage) -> Option<MissionTab> {
     let hard_px = ref_to_px(&vp, HARD_TAB_BOX, Anchor::Middle)?;
 
     let normal_navy = area_share(image, normal_px, is_tab_navy);
+    let normal_red = area_share(image, normal_px, is_tab_hard_red);
     let normal_yellow = area_share(image, normal_px, is_tab_yellow);
     let normal_white = area_share(image, normal_px, is_card_white);
 
     let hard_navy = area_share(image, hard_px, is_tab_navy);
-    let hard_yellow = area_share(image, hard_px, is_tab_yellow);
+    let hard_red = area_share(image, hard_px, is_tab_hard_red);
+    let hard_label = area_share(image, hard_px, is_tab_hard_label);
+    let hard_light_text = area_share(image, hard_px, |c| is_card_white(c) || is_tab_yellow(c));
     let hard_white = area_share(image, hard_px, is_card_white);
 
     let is_normal = normal_navy >= TAB_NAVY_MIN
         && normal_yellow >= TAB_YELLOW_MIN
         && normal_white <= TAB_SELECTED_WHITE_MAX
         && hard_white >= TAB_WHITE_MIN
-        && hard_navy <= TAB_OTHER_NAVY_MAX;
+        && hard_navy <= TAB_OTHER_NAVY_MAX
+        && hard_red <= TAB_OTHER_NAVY_MAX;
 
-    let is_hard = hard_navy >= TAB_NAVY_MIN
-        && hard_yellow >= TAB_YELLOW_MIN
+    let hard_selected_fill = (hard_navy >= TAB_NAVY_MIN && hard_label >= TAB_YELLOW_MIN)
+        || (hard_red >= TAB_NAVY_MIN && hard_light_text >= TAB_YELLOW_MIN);
+    let is_hard = hard_selected_fill
         && hard_white <= TAB_SELECTED_WHITE_MAX
         && normal_white >= TAB_WHITE_MIN
-        && normal_navy <= TAB_OTHER_NAVY_MAX;
+        && normal_navy <= TAB_OTHER_NAVY_MAX
+        && normal_red <= TAB_OTHER_NAVY_MAX;
 
     match (is_normal, is_hard) {
         (true, false) => Some(MissionTab::Normal),
@@ -720,8 +739,46 @@ mod tests {
             }],
         };
         assert!(
-            guide::for_mission(&seen, Some(&farm)).is_empty(),
-            "Hard tab must never emit overlay marks"
+            guide::for_mission(&seen, Some(&farm), &[], true, &[]).is_empty(),
+            "Hard tab with no equipment/hard-reservation data emits no stage marks"
+        );
+
+        // Hard tab variants: navy+coral text and crimson-red+white text must both detect as Hard,
+        // while dimmed Hard frames must be rejected.
+        let vp = Viewport::new(base.width(), base.height()).expect("viewport");
+        let hard_px = ref_to_px(&vp, HARD_TAB_BOX, Anchor::Middle).expect("hard box");
+        let mut navy_pink = hard_frame.clone();
+        for y in hard_px.1..hard_px.3 {
+            for x in hard_px.0..hard_px.2 {
+                let p = navy_pink.get_pixel(x, y).0;
+                if is_tab_yellow(p) {
+                    navy_pink.put_pixel(x, y, image::Rgb([245, 92, 120]));
+                }
+            }
+        }
+        assert_eq!(detect_tab(&navy_pink), Some(MissionTab::Hard));
+
+        let mut crimson_white = hard_frame.clone();
+        for y in hard_px.1..hard_px.3 {
+            for x in hard_px.0..hard_px.2 {
+                let p = crimson_white.get_pixel(x, y).0;
+                if is_tab_yellow(p) {
+                    crimson_white.put_pixel(x, y, image::Rgb([248, 248, 250]));
+                } else {
+                    crimson_white.put_pixel(x, y, image::Rgb([196, 62, 78]));
+                }
+            }
+        }
+        assert_eq!(detect_tab(&crimson_white), Some(MissionTab::Hard));
+
+        let mut dimmed_hard = crimson_white;
+        for px in dimmed_hard.pixels_mut() {
+            px.0 = [px.0[0] / 2, px.0[1] / 2, px.0[2] / 2];
+        }
+        assert_eq!(
+            detect_tab(&dimmed_hard),
+            None,
+            "dimmed Hard modal must clear mission detection"
         );
     }
 
@@ -844,7 +901,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let marks = guide::for_mission(&seen, Some(&farm));
+        let marks = guide::for_mission(&seen, Some(&farm), &[], true, &[]);
         assert_eq!(marks.len(), 3, "1 ranked frame (#1 14-2) + < + > arrows");
         assert!(matches!(
             (&marks[0], &marks[1], &marks[2]),
@@ -965,7 +1022,7 @@ mod tests {
                 .collect(),
             next: Vec::new(),
         };
-        let marks = guide::for_mission(&seen, Some(&farm));
+        let marks = guide::for_mission(&seen, Some(&farm), &[], true, &[]);
         assert_eq!(marks.len(), 5, "frame + Up/Down seeks + < / > arrows");
         let has_up = marks.iter().any(|m| {
             matches!(

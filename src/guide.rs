@@ -20,7 +20,7 @@ use crate::{
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
     watch::Place,
-    work::{BountyRow, CommissionRow, Farm, HeldCell, SchoolRow},
+    work::{BountyRow, CommissionRow, Farm, HardCard, HeldCell, SchoolRow, SlotRow},
 };
 
 /// Reference canvas width (Full HD 16:9) used for all overlay coordinates.
@@ -203,6 +203,80 @@ pub fn stock_table_ref_height(row_count: usize) -> f32 {
         + (row_count.saturating_sub(1) as f32) * STOCK_TABLE_ROW_GAP
 }
 
+/// Reference vertical metrics of `Mark::List` in 1920x1080 coordinates (shared between `guide`
+/// bottom-aligned placement and `overlay` Direct2D layout).
+pub const LIST_HEADER_H: f32 = 34.0;
+pub const LIST_ROW_H: f32 = 30.0;
+pub const LIST_PAD_BOTTOM: f32 = 6.0;
+
+/// Computes the exact height of a `Mark::List` with `item_count` rows in 1920x1080 reference
+/// coordinates.
+pub fn list_ref_height(item_count: usize) -> f32 {
+    LIST_HEADER_H + (item_count as f32) * LIST_ROW_H + LIST_PAD_BOTTOM
+}
+
+/// One cell inside a `CountColumn` of a `Mark::CountGrid`: an optional built-in icon paired
+/// with a right-aligned semantic-colored `StockValue` (e.g. T10 equipment icon + `"4.5"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountEntry {
+    /// Optional built-in icon name resolved via `crate::icon`.
+    pub icon: Option<String>,
+    /// Formatted count and semantic tone.
+    pub value: StockValue,
+}
+
+/// One vertical column inside a `Mark::CountGrid` (e.g. T10 equipment slots now, plus a
+/// sibling T11 column when higher tiers unlock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountColumn {
+    /// Optional compact column caption (e.g. `"T10 個分"` or `"T11"`).
+    pub header: Option<String>,
+    /// Row entries top-to-bottom (`None` leaves a blank slot to preserve category alignment).
+    pub entries: Vec<Option<CountEntry>>,
+}
+
+/// Shared reference dimensions of `Mark::CountGrid` in 1920x1080 coordinates.
+pub const COUNT_GRID_HEADER_H: f32 = 20.0;
+pub const COUNT_GRID_HEADER_GAP: f32 = 3.0;
+pub const COUNT_GRID_ROW_H: f32 = 28.0;
+pub const COUNT_GRID_ROW_GAP: f32 = 2.0;
+pub const COUNT_GRID_GROUP_GAP: f32 = 4.0;
+pub const COUNT_GRID_PAD_Y: f32 = 5.0;
+pub const COUNT_GRID_COL_W: f32 = 78.0;
+pub const COUNT_GRID_COL_GAP: f32 = 10.0;
+pub const COUNT_GRID_LEFT_CHROME: f32 = 12.0;
+pub const COUNT_GRID_PAD_RIGHT: f32 = 8.0;
+
+/// Computes the `(width, height)` of a `Mark::CountGrid` in 1920x1080 reference coordinates.
+pub fn count_grid_ref_size(columns: &[CountColumn], group_size: usize) -> (f32, f32) {
+    let col_count = columns.len();
+    let row_count = columns.iter().map(|c| c.entries.len()).max().unwrap_or(0);
+    if col_count == 0 || row_count == 0 {
+        return (0.0, 0.0);
+    }
+    let width = COUNT_GRID_LEFT_CHROME
+        + (col_count as f32) * COUNT_GRID_COL_W
+        + (col_count.saturating_sub(1) as f32) * COUNT_GRID_COL_GAP
+        + COUNT_GRID_PAD_RIGHT;
+    let has_header = columns.iter().any(|c| c.header.is_some());
+    let header_band = if has_header {
+        COUNT_GRID_HEADER_H + COUNT_GRID_HEADER_GAP
+    } else {
+        0.0
+    };
+    let group_breaks = if group_size > 0 && row_count > group_size {
+        (row_count - 1) / group_size
+    } else {
+        0
+    };
+    let height = COUNT_GRID_PAD_Y * 2.0
+        + header_band
+        + (row_count as f32) * COUNT_GRID_ROW_H
+        + (row_count.saturating_sub(1) as f32) * COUNT_GRID_ROW_GAP
+        + (group_breaks as f32) * COUNT_GRID_GROUP_GAP;
+    (width, height)
+}
+
 /// Pure data description of one Tactical HUD overlay mark in 1920x1080 reference coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mark {
@@ -267,6 +341,17 @@ pub enum Mark {
         /// Starting rarity-tier index (`0` = 初級..最上級, `1` = 中級..最上級).
         tier_start: usize,
         rows: Vec<StockRow>,
+        anchor: Anchor,
+    },
+    /// Ultra-compact dark-glass multi-column count grid anchored at its bottom-right corner
+    /// `(right, bottom)` in 1920x1080 reference coordinates (used on 任務 for T10/T11
+    /// equipment blueprint piece counts).
+    CountGrid {
+        bottom_right: (f32, f32),
+        role: Role,
+        /// Optional row grouping stride (e.g. `3` for Attack/Defense/Support triplets; `0` = none).
+        group_size: usize,
+        columns: Vec<CountColumn>,
         anchor: Anchor,
     },
 }
@@ -421,6 +506,23 @@ impl Mark {
         }
     }
 
+    /// Creates an ultra-compact bottom-right anchored `Mark::CountGrid` anchored to
+    /// `Anchor::Middle`.
+    pub fn count_grid(
+        bottom_right: (f32, f32),
+        role: Role,
+        group_size: usize,
+        columns: Vec<CountColumn>,
+    ) -> Self {
+        Self::CountGrid {
+            bottom_right,
+            role,
+            group_size,
+            columns,
+            anchor: Anchor::Middle,
+        }
+    }
+
     /// Sets the vertical aspect-ratio anchor (`Top`, `Middle`, or `Bottom`) on this mark.
     #[must_use]
     pub fn with_anchor(mut self, target: Anchor) -> Self {
@@ -430,7 +532,8 @@ impl Mark {
             | Self::List { anchor, .. }
             | Self::Arrow { anchor, .. }
             | Self::Seek { anchor, .. }
-            | Self::StockTable { anchor, .. } => *anchor = target,
+            | Self::StockTable { anchor, .. }
+            | Self::CountGrid { anchor, .. } => *anchor = target,
         }
         self
     }
@@ -444,6 +547,7 @@ impl Mark {
             Self::Arrow { .. } => "arrow",
             Self::Seek { .. } => "seek",
             Self::StockTable { .. } => "stock_table",
+            Self::CountGrid { .. } => "count_grid",
         }
     }
 }
@@ -587,7 +691,14 @@ pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<
         return for_commission(seen, &snapshot.work.commissions);
     }
     if let Some(seen) = views.mission {
-        return for_mission(seen, snapshot.work.farm.as_ref());
+        let equipment_read = snapshot.read_at.equipment.is_some() || !snapshot.equipment.is_empty();
+        return for_mission(
+            seen,
+            snapshot.work.farm.as_ref(),
+            &snapshot.work.slots,
+            equipment_read,
+            &snapshot.hard,
+        );
     }
     if let Some(seen) = views.bounty {
         return for_bounty(seen, &snapshot.work.bounties);
@@ -1049,32 +1160,248 @@ fn mission_seek_detail(count: usize) -> Option<String> {
     (count > 1).then(|| format!("他{}件", count - 1))
 }
 
+/// Bottom-right anchor of the ultra-compact equipment stock `Mark::CountGrid` on 任務 in
+/// 1920x1080 reference coordinates (`Anchor::Middle`).
+///
+/// Measured on live `2354x1324` 任務 captures:
+/// - Stage list panel begins at `x ≈ 1001.6` (`992.0` leaves ~10 px clearance to its left).
+/// - Left card's bottom white bar (`スター獲得状況` / `獲得済み` / `一括掃討`) begins at
+///   `y ≈ 826.3`, with `一括掃討` at `y ≈ 845..922` (`818.0` stays strictly above the bar).
+/// - Campaign banner ends at `y ≈ 496.0`; 9 grouped rows with a 20 px header measure 309 px
+///   tall (`y = 509..818`), leaving 13 px clear below the campaign banner even when 2 columns
+///   (T10 + Area 31's 6 T11 equipments) are shown side-by-side (`x = 806..992`).
+const MISSION_EQUIP_BOTTOM_RIGHT: (f32, f32) = (992.0, 818.0);
+/// Maximum equipment rows per column (3 attack + 3 defense + 3 support) before wrapping into
+/// an adjacent narrow column (e.g. T11 beside T10).
+const MISSION_EQUIP_ROWS_PER_COL: usize = 9;
+/// Row grouping stride matching Blue Archive's Attack / Defense / Support equipment triplets.
+const MISSION_EQUIP_GROUP_SIZE: usize = 3;
+
+/// Bottom-left placement of the reserved Hard students `Mark::List` above `☆ スター獲得状況`
+/// on 任務 in 1920x1080 reference coordinates (`Anchor::Middle`).
+///
+/// Measured on live `2354x1324` 任務 captures:
+/// - `☆ スター獲得状況` + gold progress bar spans `x ≈ 162..492`, `y ≈ 845..920`.
+/// - `獲得済み` button starts at `x ≈ 509.8`, so `x = 148..504` (`width = 356`) aligns cleanly
+///   over the star progress bar without overhanging the buttons.
+const MISSION_HARD_LIST_LEFT: f32 = 148.0;
+const MISSION_HARD_LIST_BOTTOM: f32 = 818.0;
+const MISSION_HARD_LIST_WIDTH: f32 = 356.0;
+const MISSION_HARD_LIST_TITLE: &str = "任務 Hard 予約";
+/// Maximum Hard list rows when no left `<` arrow plate is present (`top = 508 > 496` campaign).
+const MISSION_HARD_MAX_ROWS_DEFAULT: usize = 9;
+/// Maximum Hard list rows when a left `<` area arrow plate is present
+/// (`top = 628 > 609.5` arrow plate bottom + glow).
+const MISSION_HARD_MAX_ROWS_WITH_LEFT_ARROW: usize = 5;
+
+/// Extracts the numeric equipment tier from an icon identifier such as
+/// `"equipment_icon_hat_tier10"` (`Some(10)`) or `"equipment_icon_hat_tier11"` (`Some(11)`).
+fn slot_tier_from_icon(icon: &str) -> Option<u32> {
+    let rest = icon.rsplit_once("_tier")?.1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Derives a column header caption from a chunk of equipment slots (e.g. `"T10 個分"` or
+/// `"T11 個分"` when all icon tiers in the chunk agree, or `"個分"` if mixed/unknown).
+fn mission_equipment_column_header(chunk: &[SlotRow], col_idx: usize) -> String {
+    let mut tiers = chunk.iter().filter_map(|s| slot_tier_from_icon(&s.icon));
+    if let Some(first) = tiers.next() {
+        if tiers.all(|t| t == first) {
+            return format!("T{first} 個分");
+        }
+        return "個分".to_owned();
+    }
+    format!("T{} 個分", 10 + col_idx)
+}
+
+/// Formats one equipment slot's top-tier blueprint stock into a `CountEntry` matching the Work
+/// tab's `view::stock_cells` thresholds (`< 1.0` urgent red, `< golden` warn gold, `>= golden`
+/// sufficient green), or muted `"—"` when equipment has not been read yet.
+fn mission_equipment_entry(slot: &SlotRow, equipment_read: bool) -> CountEntry {
+    let icon = (!slot.icon.is_empty()).then(|| slot.icon.clone());
+    if !equipment_read {
+        return CountEntry {
+            icon,
+            value: StockValue {
+                text: "—".to_owned(),
+                role: Role::Neutral,
+                unread: true,
+            },
+        };
+    }
+    let cells = view::stock_cells(&slot.top, slot.golden.students);
+    let role = match cells.tone {
+        Some(Tone::Short) => Role::Urgent,
+        Some(Tone::Low) => Role::Warn,
+        _ => Role::Good,
+    };
+    CountEntry {
+        icon,
+        value: StockValue {
+            text: cells
+                .pieces
+                .strip_suffix("個分")
+                .unwrap_or(&cells.pieces)
+                .to_owned(),
+            role,
+            unread: false,
+        },
+    }
+}
+
+/// Builds the ultra-compact multi-column equipment stock `Mark::CountGrid` placed above
+/// `一括掃討` and immediately left of the stage list.
+///
+/// Today's 9 T10 slots render as a single 98 px-wide column (`x = 894..992`, `y = 509..818`).
+/// When higher-tier equipment (e.g. Area 31's 6 T11 slots) expands `slots` past 9 items, the
+/// grid wraps into adjacent 78 px columns growing leftward away from the stage list while
+/// keeping height fixed at 309 px.
+pub fn mission_equipment_grid(slots: &[SlotRow], equipment_read: bool) -> Option<Mark> {
+    if slots.is_empty() {
+        return None;
+    }
+    let columns: Vec<CountColumn> = slots
+        .chunks(MISSION_EQUIP_ROWS_PER_COL)
+        .enumerate()
+        .map(|(col_idx, chunk)| CountColumn {
+            header: Some(mission_equipment_column_header(chunk, col_idx)),
+            entries: chunk
+                .iter()
+                .map(|slot| Some(mission_equipment_entry(slot, equipment_read)))
+                .collect(),
+        })
+        .collect();
+    Some(
+        Mark::count_grid(
+            MISSION_EQUIP_BOTTOM_RIGHT,
+            Role::Recommend,
+            MISSION_EQUIP_GROUP_SIZE,
+            columns,
+        )
+        .with_anchor(Anchor::Middle),
+    )
+}
+
+/// Builds the bottom-aligned reserved 任務 Hard student summary panel positioned directly above
+/// `☆ スター獲得状況`, showing each reserved student's current star/weapon tier and held eleph
+/// count (e.g. `"固有2 / 148文字"`). Returns `None` when no Hard students are reserved.
+pub fn mission_hard_list(hard: &[HardCard], has_left_arrow: bool) -> Option<Mark> {
+    let mut items: Vec<ListItem> = hard
+        .iter()
+        .filter(|card| card.reserved)
+        .map(|card| {
+            let label = card
+                .name
+                .strip_suffix("の神名文字")
+                .unwrap_or(&card.name)
+                .to_owned();
+            let star = card.star.map_or_else(|| "?".to_owned(), view::star_name);
+            let held = card.held.map_or_else(
+                || "?文字".to_owned(),
+                |count| format!("{}文字", view::format_count(count)),
+            );
+            let role = if card.done {
+                Role::Good
+            } else if card.star.is_none() && card.held.is_none() {
+                Role::Neutral
+            } else {
+                Role::Recommend
+            };
+            let mut item = ListItem::new(label, role)
+                .with_detail(format!("{star} / {held}"))
+                .with_done(card.done);
+            if !card.icon.is_empty() {
+                item = item.with_icon(card.icon.clone());
+            }
+            item
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    let max_rows = if has_left_arrow {
+        MISSION_HARD_MAX_ROWS_WITH_LEFT_ARROW
+    } else {
+        MISSION_HARD_MAX_ROWS_DEFAULT
+    };
+    if items.len() > max_rows {
+        let omitted = items.len() - (max_rows - 1);
+        items.truncate(max_rows - 1);
+        items.push(ListItem::new(format!("ほか {omitted} 名"), Role::Neutral));
+    }
+
+    let top = MISSION_HARD_LIST_BOTTOM - list_ref_height(items.len());
+    Some(
+        Mark::list(
+            (MISSION_HARD_LIST_LEFT, top),
+            MISSION_HARD_LIST_WIDTH,
+            MISSION_HARD_LIST_TITLE,
+            Role::Recommend,
+            items,
+        )
+        .with_anchor(Anchor::Middle),
+    )
+}
+
 /// Generates Tactical HUD overlay marks for a 任務 (Mission) screen.
 ///
-/// - Only emits marks when `MissionTab::Normal` is selected; returns an empty vector on
-///   `MissionTab::Hard` or when no `work::Farm` plan is available.
-/// - **Golden ratio unmet** (`farm.stages` non-empty): highlights the `入場` button of every
-///   needed stage currently visible in the displayed area with an urgent slanted `Mark::Frame`.
-/// - **Golden ratio reached** (`farm.stages` empty): highlights the `入場` button of any
-///   currently visible Top 3 stage (`farm.next[..3]`) with a ranked slanted frame (`#1..#3`).
-/// - **Same-area vertical scroll guidance**: when target/recommended stages in `seen.area` fall
-///   above (`< min_visible`) and/or below (`> max_visible`) the visible stage range, emits
-///   upward and/or downward `Mark::Seek` panels above/below the stage list.
-/// - **Other-area guidance**: when target/recommended stages exist in earlier areas
-///   (`< seen.area`) and/or later areas (`> seen.area`), emits a glowing `<` and/or `>`
-///   `Mark::Arrow` with concise area/mission guidance.
-pub fn for_mission(seen: &MissionSeen, farm: Option<&Farm>) -> Vec<Mark> {
-    if seen.tab != MissionTab::Normal {
-        return Vec::new();
-    }
-    let Some(farm) = farm else {
-        return Vec::new();
-    };
-    if farm.stages.is_empty() {
-        for_mission_reached(seen, farm)
+/// - **Normal stage guidance** (`MissionTab::Normal` with a `work::Farm` plan):
+///   - **Golden ratio unmet** (`farm.stages` non-empty): highlights the `入場` button of every
+///     needed stage currently visible in the displayed area with an urgent slanted `Mark::Frame`.
+///   - **Golden ratio reached** (`farm.stages` empty): highlights the `入場` button of any
+///     currently visible Top 3 stage (`farm.next[..3]`) with a ranked slanted frame (`#1..#3`).
+///   - **Same-area vertical scroll guidance**: when target/recommended stages in `seen.area` fall
+///     above (`< min_visible`) and/or below (`> max_visible`) the visible stage range, emits
+///     upward and/or downward `Mark::Seek` panels above/below the stage list.
+///   - **Other-area guidance**: when target/recommended stages exist in earlier areas
+///     (`< seen.area`) and/or later areas (`> seen.area`), emits a glowing `<` and/or `>`
+///     `Mark::Arrow` with concise area/mission guidance.
+/// - **Equipment blueprint stock (`Mark::CountGrid`)**: on both Normal and Hard tabs, places an
+///   ultra-compact icon + piece-count grid above `一括掃討` and immediately left of the stage
+///   list whenever `slots` is non-empty.
+/// - **Reserved Hard students (`Mark::List`)**: on both Normal and Hard tabs, places a compact
+///   summary panel above `☆ スター獲得状況` showing each reserved student's star/weapon tier and
+///   held elephs whenever at least one Hard student is reserved.
+pub fn for_mission(
+    seen: &MissionSeen,
+    farm: Option<&Farm>,
+    slots: &[SlotRow],
+    equipment_read: bool,
+    hard: &[HardCard],
+) -> Vec<Mark> {
+    let mut marks = if seen.tab == MissionTab::Normal
+        && let Some(farm) = farm
+    {
+        if farm.stages.is_empty() {
+            for_mission_reached(seen, farm)
+        } else {
+            for_mission_unmet(seen, farm)
+        }
     } else {
-        for_mission_unmet(seen, farm)
+        Vec::new()
+    };
+
+    let has_left_arrow = marks.iter().any(|m| {
+        matches!(
+            m,
+            Mark::Arrow {
+                direction: Direction::Left,
+                ..
+            }
+        )
+    });
+    if let Some(grid) = mission_equipment_grid(slots, equipment_read) {
+        marks.push(grid);
     }
+    if let Some(hard_list) = mission_hard_list(hard, has_left_arrow) {
+        marks.push(hard_list);
+    }
+    marks
 }
 
 /// Overlay marks while the golden ratio is unmet: highlight all visible needed stages, guide
@@ -2965,7 +3292,7 @@ mod tests {
             next: Vec::new(),
         };
 
-        let marks = for_mission(&seen, Some(&farm));
+        let marks = for_mission(&seen, Some(&farm), &[], true, &[]);
         assert_eq!(
             marks.len(),
             4,
@@ -3041,7 +3368,7 @@ mod tests {
             ],
         };
 
-        let marks = for_mission(&seen, Some(&farm));
+        let marks = for_mission(&seen, Some(&farm), &[], true, &[]);
         assert_eq!(marks.len(), 3, "#3 28-1, #1 28-3, and > arrow for #2 29-1");
         assert_eq!(
             marks[0],
@@ -3097,7 +3424,7 @@ mod tests {
             }],
         };
 
-        let normal_marks = for_mission(&normal_seen, Some(&farm));
+        let normal_marks = for_mission(&normal_seen, Some(&farm), &[], true, &[]);
         assert_eq!(
             normal_marks,
             vec![
@@ -3106,13 +3433,15 @@ mod tests {
             ],
             "no arrows when all targets are in current area"
         );
-        assert!(
-            for_mission(&hard_seen, Some(&farm)).is_empty(),
-            "Hard tab produces empty marks"
+        assert_eq!(
+            for_mission(&hard_seen, Some(&farm), &[], true, &[]),
+            Vec::new(),
+            "Hard tab with no equipment/hard-reservation data produces empty marks"
         );
-        assert!(
-            for_mission(&normal_seen, None).is_empty(),
-            "missing farm plan produces empty marks"
+        assert_eq!(
+            for_mission(&normal_seen, None, &[], true, &[]),
+            Vec::new(),
+            "missing farm plan with no equipment/hard-reservation data produces empty marks"
         );
     }
 
@@ -3159,7 +3488,13 @@ mod tests {
             tab: MissionTab::Normal,
             stages: sample_mission_stages(14, &[2, 3, 4]),
         };
-        let up_only = for_mission(&seen_mid, Some(&sample_unmet_farm(&["14-1", "14-3"])));
+        let up_only = for_mission(
+            &seen_mid,
+            Some(&sample_unmet_farm(&["14-1", "14-3"])),
+            &[],
+            true,
+            &[],
+        );
         assert_eq!(
             up_only,
             vec![
@@ -3182,7 +3517,13 @@ mod tests {
             "unmet single stage above emits Up seek without detail pill"
         );
 
-        let down_only = for_mission(&seen_mid, Some(&sample_unmet_farm(&["14-5"])));
+        let down_only = for_mission(
+            &seen_mid,
+            Some(&sample_unmet_farm(&["14-5"])),
+            &[],
+            true,
+            &[],
+        );
         assert_eq!(
             down_only,
             vec![
@@ -3212,6 +3553,9 @@ mod tests {
             Some(&sample_unmet_farm(&[
                 "12-2", "14-1", "14-2", "14-3", "14-5", "14-6", "16-1",
             ])),
+            &[],
+            true,
+            &[],
         );
         assert_eq!(
             both,
@@ -3272,6 +3616,9 @@ mod tests {
         let marks = for_mission(
             &seen,
             Some(&sample_reached_farm(&["14-1", "14-5", "14-2", "14-6"])),
+            &[],
+            true,
+            &[],
         );
         assert_eq!(
             marks,
@@ -3306,6 +3653,9 @@ mod tests {
         let mixed = for_mission(
             &seen_mid,
             Some(&sample_reached_farm(&["11-2", "14-3", "14-5"])),
+            &[],
+            true,
+            &[],
         );
         assert_eq!(
             mixed,
@@ -3350,7 +3700,7 @@ mod tests {
             stages: Vec::new(),
         };
         for farm in [&unmet_farm, &reached_farm] {
-            let marks = for_mission(&empty_seen, Some(farm));
+            let marks = for_mission(&empty_seen, Some(farm), &[], true, &[]);
             assert!(
                 !marks.iter().any(|m| matches!(m, Mark::Seek { .. })),
                 "empty visible stages must never emit vertical seek marks"
@@ -3372,7 +3722,13 @@ mod tests {
             tab: MissionTab::Normal,
             stages: sample_mission_stages(14, &[2, 3, 4]),
         };
-        let other_marks = for_mission(&normal_seen, Some(&sample_unmet_farm(&["12-1"])));
+        let other_marks = for_mission(
+            &normal_seen,
+            Some(&sample_unmet_farm(&["12-1"])),
+            &[],
+            true,
+            &[],
+        );
         assert!(
             !other_marks.iter().any(|m| matches!(m, Mark::Seek { .. })),
             "other-area-only targets must not emit vertical seeks"
@@ -3383,13 +3739,15 @@ mod tests {
             tab: MissionTab::Hard,
             stages: sample_mission_stages(14, &[2, 3, 4]),
         };
-        assert!(
-            for_mission(&hard_seen, Some(&unmet_farm)).is_empty(),
-            "Hard tab unmet emits nothing"
+        assert_eq!(
+            for_mission(&hard_seen, Some(&unmet_farm), &[], true, &[]),
+            Vec::new(),
+            "Hard tab unmet emits no stage marks"
         );
-        assert!(
-            for_mission(&hard_seen, Some(&reached_farm)).is_empty(),
-            "Hard tab reached emits nothing"
+        assert_eq!(
+            for_mission(&hard_seen, Some(&reached_farm), &[], true, &[]),
+            Vec::new(),
+            "Hard tab reached emits no stage marks"
         );
 
         let gapped_seen = MissionSeen {
@@ -3398,9 +3756,15 @@ mod tests {
             stages: sample_mission_stages(14, &[2, 4]),
         };
         assert!(
-            !for_mission(&gapped_seen, Some(&sample_unmet_farm(&["14-3"])))
-                .iter()
-                .any(|m| matches!(m, Mark::Seek { .. })),
+            !for_mission(
+                &gapped_seen,
+                Some(&sample_unmet_farm(&["14-3"])),
+                &[],
+                true,
+                &[]
+            )
+            .iter()
+            .any(|m| matches!(m, Mark::Seek { .. })),
             "target stage within [min_visible, max_visible] must not emit vertical seek"
         );
     }
@@ -4288,5 +4652,319 @@ mod tests {
             },
         );
         assert_eq!(both_marks.len(), 10);
+    }
+
+    fn sample_slot_row(name: &str, icon: &str, golden: u32, pieces: f64) -> SlotRow {
+        use crate::work::{Golden, Stock};
+        SlotRow {
+            name: name.to_owned(),
+            icon: icon.to_owned(),
+            golden: Golden {
+                students: golden,
+                slots: 1,
+                all: 9,
+                total: 24,
+            },
+            top: Stock {
+                held: (pieces * 60.0).round() as u64,
+                about: false,
+                need: 60,
+                pieces,
+            },
+            universal: Stock {
+                held: 0,
+                about: false,
+                need: 100,
+                pieces: 0.0,
+            },
+        }
+    }
+
+    fn sample_nine_slots() -> Vec<SlotRow> {
+        vec![
+            sample_slot_row("帽子", "equipment_icon_hat_tier10", 5, 0.5),
+            sample_slot_row("グローブ", "equipment_icon_gloves_tier10", 4, 2.3),
+            sample_slot_row("シューズ", "equipment_icon_shoes_tier10", 4, 8.0),
+            sample_slot_row("バッグ", "equipment_icon_bag_tier10", 4, 0.0),
+            sample_slot_row("バッジ", "equipment_icon_badge_tier10", 2, 1.9),
+            sample_slot_row("ヘアピン", "equipment_icon_hairpin_tier10", 5, 12.4),
+            sample_slot_row("お守り", "equipment_icon_charm_tier10", 3, 3.0),
+            sample_slot_row("腕時計", "equipment_icon_watch_tier10", 6, 4.1),
+            sample_slot_row("ネックレス", "equipment_icon_necklace_tier10", 3, 15.2),
+        ]
+    }
+
+    fn sample_hard_card(
+        id: i64,
+        name: &str,
+        star: Option<u8>,
+        held: Option<u32>,
+        reserved: bool,
+    ) -> HardCard {
+        use crate::quantity::Count;
+        HardCard {
+            id,
+            name: name.to_owned(),
+            icon: format!("item_icon_secretstone_{id}"),
+            stages: vec!["18-3".to_owned()],
+            ap: 60,
+            star,
+            held: held.map(Count::Exact),
+            done: star == Some(crate::plan::TOP_STAR),
+            reserved,
+        }
+    }
+
+    #[test]
+    fn mission_equipment_grid_renders_single_narrow_column_for_nine_slots_and_wraps_for_t11() {
+        assert_eq!(mission_equipment_grid(&[], true), None);
+
+        let nine = sample_nine_slots();
+        // Unread equipment must render muted "—" (Neutral, unread=true) instead of urgent red "0.0".
+        let Mark::CountGrid {
+            columns: unread_cols,
+            ..
+        } = mission_equipment_grid(&nine, false).expect("unread slots still render CountGrid")
+        else {
+            panic!("expected CountGrid");
+        };
+        for entry in unread_cols[0].entries.iter().flatten() {
+            assert_eq!(entry.value.text, "—");
+            assert_eq!(entry.value.role, Role::Neutral);
+            assert!(entry.value.unread);
+        }
+
+        let mark = mission_equipment_grid(&nine, true).expect("9 T10 slots emit a CountGrid");
+        let Mark::CountGrid {
+            bottom_right,
+            role,
+            group_size,
+            columns,
+            anchor,
+        } = mark
+        else {
+            panic!("expected CountGrid");
+        };
+        assert_eq!(bottom_right, MISSION_EQUIP_BOTTOM_RIGHT);
+        assert_eq!(role, Role::Recommend);
+        assert_eq!(group_size, 3);
+        assert_eq!(anchor, Anchor::Middle);
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].header.as_deref(), Some("T10 個分"));
+        assert_eq!(columns[0].entries.len(), 9);
+
+        let hat = columns[0].entries[0].as_ref().expect("hat entry");
+        assert_eq!(hat.icon.as_deref(), Some("equipment_icon_hat_tier10"));
+        assert_eq!(hat.value.text, "0.5");
+        assert_eq!(hat.value.role, Role::Urgent, "< 1.0 piece is Urgent red");
+
+        let gloves = columns[0].entries[1].as_ref().expect("gloves entry");
+        assert_eq!(gloves.value.text, "2.3");
+        assert_eq!(gloves.value.role, Role::Warn, "< golden is Warn gold");
+
+        let shoes = columns[0].entries[2].as_ref().expect("shoes entry");
+        assert_eq!(shoes.value.text, "8.0");
+        assert_eq!(shoes.value.role, Role::Good, ">= golden is Good green");
+
+        let (w1, h1) = count_grid_ref_size(&columns, group_size);
+        assert!(w1 <= 104.0, "single column stays ultra-narrow: {w1}");
+        assert!(
+            bottom_right.0 < 1001.6,
+            "right edge stays strictly left of stage list"
+        );
+        assert!(
+            bottom_right.1 < 826.3,
+            "bottom edge stays strictly above bottom white bar / 一括掃討"
+        );
+        assert!(
+            bottom_right.1 - h1 > 496.0,
+            "top edge stays strictly below campaign banner"
+        );
+
+        // Future Area 31: 9 T10 + 6 T11 = 15 items wraps into 2 ultra-narrow columns without
+        // growing taller or colliding with the Hard list on the left (x <= 504), deriving each
+        // column's tier header from its icon tier.
+        let mut fifteen = nine;
+        fifteen.extend(sample_nine_slots().into_iter().take(6).map(|mut s| {
+            s.icon = s.icon.replace("_tier10", "_tier11");
+            s
+        }));
+        let Mark::CountGrid {
+            columns: cols2,
+            group_size: gs2,
+            ..
+        } = mission_equipment_grid(&fifteen, true).expect("15 slots emit a 2-col CountGrid")
+        else {
+            panic!("expected CountGrid");
+        };
+        assert_eq!(cols2.len(), 2);
+        assert_eq!(cols2[0].header.as_deref(), Some("T10 個分"));
+        assert_eq!(cols2[1].header.as_deref(), Some("T11 個分"));
+        assert_eq!(cols2[1].entries.len(), 6);
+        let (w2, h2) = count_grid_ref_size(&cols2, gs2);
+        assert!((h2 - h1).abs() < 0.01, "wrapping keeps height unchanged");
+        assert!(
+            MISSION_EQUIP_BOTTOM_RIGHT.0 - w2
+                > MISSION_HARD_LIST_LEFT + MISSION_HARD_LIST_WIDTH + 200.0,
+            "2-column T10+T11 grid stays well clear of reserved Hard students list"
+        );
+
+        // In-place T11 upgrade (all 9 slots upgraded to _tier11) derives "T11 個分" on column 0.
+        let t11_only: Vec<SlotRow> = sample_nine_slots()
+            .into_iter()
+            .map(|mut s| {
+                s.icon = s.icon.replace("_tier10", "_tier11");
+                s
+            })
+            .collect();
+        let Mark::CountGrid {
+            columns: t11_cols, ..
+        } = mission_equipment_grid(&t11_only, true).expect("T11-only slots emit CountGrid")
+        else {
+            panic!("expected CountGrid");
+        };
+        assert_eq!(t11_cols[0].header.as_deref(), Some("T11 個分"));
+    }
+
+    #[test]
+    fn mission_hard_list_formats_reserved_students_and_avoids_left_arrow_and_campaign() {
+        let none_reserved = vec![sample_hard_card(
+            1,
+            "アルの神名文字",
+            Some(6),
+            Some(80),
+            false,
+        )];
+        assert_eq!(mission_hard_list(&none_reserved, false), None);
+
+        let cards = vec![
+            sample_hard_card(1, "アルの神名文字", Some(6), Some(148), true),
+            sample_hard_card(2, "ヒナの神名文字", Some(3), Some(85), true),
+            sample_hard_card(3, "ホシノの神名文字", None, None, true),
+            sample_hard_card(4, "イオリの神名文字", Some(8), Some(12), true),
+            sample_hard_card(5, "シロコの神名文字", Some(5), Some(30), false),
+        ];
+        let mark = mission_hard_list(&cards, false).expect("reserved Hard students emit List");
+        let Mark::List {
+            at,
+            width,
+            title,
+            items,
+            anchor,
+            ..
+        } = mark
+        else {
+            panic!("expected List");
+        };
+        assert_eq!(title, MISSION_HARD_LIST_TITLE);
+        assert_eq!(anchor, Anchor::Middle);
+        assert_eq!(at.0, MISSION_HARD_LIST_LEFT);
+        assert_eq!(width, MISSION_HARD_LIST_WIDTH);
+        assert!(
+            at.0 + width < 509.8,
+            "right edge stops cleanly left of 獲得済み button"
+        );
+        let bottom = at.1 + list_ref_height(items.len());
+        assert!((bottom - MISSION_HARD_LIST_BOTTOM).abs() < 0.01);
+        assert_eq!(items.len(), 4, "unreserved students excluded");
+        assert_eq!(items[0].label, "アル");
+        assert_eq!(items[0].detail.as_deref(), Some("固有2 / 148文字"));
+        assert_eq!(items[0].role, Role::Recommend);
+        assert!(!items[0].done);
+
+        assert_eq!(items[1].label, "ヒナ");
+        assert_eq!(items[1].detail.as_deref(), Some("★3 / 85文字"));
+
+        assert_eq!(items[2].label, "ホシノ");
+        assert_eq!(items[2].detail.as_deref(), Some("? / ?文字"));
+        assert_eq!(items[2].role, Role::Neutral);
+
+        assert_eq!(items[3].label, "イオリ");
+        assert_eq!(items[3].detail.as_deref(), Some("固有4 / 12文字"));
+        assert_eq!(items[3].role, Role::Good);
+        assert!(items[3].done);
+
+        // Overflow capping: 11 reserved students cap to 5 rows with left arrow (below y=594 plate)
+        // and 9 rows without left arrow (below y=496 campaign banner).
+        let many: Vec<HardCard> = (0..11)
+            .map(|i| {
+                sample_hard_card(
+                    100 + i,
+                    &format!("生徒{i}の神名文字"),
+                    Some(5),
+                    Some(10),
+                    true,
+                )
+            })
+            .collect();
+        let Mark::List {
+            at: at_arrow,
+            items: items_arrow,
+            ..
+        } = mission_hard_list(&many, true).expect("capped with arrow")
+        else {
+            panic!("expected List");
+        };
+        assert_eq!(items_arrow.len(), 5);
+        assert_eq!(items_arrow[4].label, "ほか 7 名");
+        assert!(at_arrow.1 > 600.0, "stays strictly below < arrow plate");
+
+        let Mark::List {
+            at: at_plain,
+            items: items_plain,
+            ..
+        } = mission_hard_list(&many, false).expect("capped without arrow")
+        else {
+            panic!("expected List");
+        };
+        assert_eq!(items_plain.len(), 9);
+        assert_eq!(items_plain[8].label, "ほか 3 名");
+        assert!(at_plain.1 > 496.0, "stays strictly below campaign banner");
+    }
+
+    #[test]
+    fn for_mission_emits_equipment_and_hard_lists_on_both_normal_and_hard_tabs() {
+        let slots = sample_nine_slots();
+        let hard = vec![sample_hard_card(
+            1,
+            "アルの神名文字",
+            Some(6),
+            Some(148),
+            true,
+        )];
+        let visible = sample_mission_stages(29, &[2, 3, 4, 5]);
+        let normal_seen = MissionSeen {
+            area: 29,
+            tab: MissionTab::Normal,
+            stages: visible.clone(),
+        };
+        let hard_seen = MissionSeen {
+            area: 29,
+            tab: MissionTab::Hard,
+            stages: visible,
+        };
+        let farm = sample_unmet_farm(&["28-1", "29-3"]);
+
+        let normal_marks = for_mission(&normal_seen, Some(&farm), &slots, true, &hard);
+        assert!(normal_marks.iter().any(|m| matches!(m, Mark::Frame { .. })));
+        assert!(normal_marks.iter().any(|m| matches!(m, Mark::Arrow { .. })));
+        assert!(
+            normal_marks
+                .iter()
+                .any(|m| matches!(m, Mark::CountGrid { .. }))
+        );
+        assert!(normal_marks.iter().any(|m| matches!(m, Mark::List { .. })));
+
+        let hard_marks = for_mission(&hard_seen, Some(&farm), &slots, true, &hard);
+        assert!(
+            !hard_marks.iter().any(|m| matches!(
+                m,
+                Mark::Frame { .. } | Mark::Arrow { .. } | Mark::Seek { .. }
+            )),
+            "Hard tab never emits Normal stage frames, seeks, or arrows"
+        );
+        assert_eq!(hard_marks.len(), 2, "Hard tab emits CountGrid + Hard list");
+        assert!(matches!(hard_marks[0], Mark::CountGrid { .. }));
+        assert!(matches!(hard_marks[1], Mark::List { .. }));
     }
 }

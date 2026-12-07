@@ -458,7 +458,12 @@ impl Live {
         }
         // Keep `self.mission` when `place == None` (the 任務 screen has no `Place` whenever no
         // campaign is active); clear it only when entering another named screen.
-        if matches!(place, Some(p) if p != Place::Screen(crate::mission::NORMAL_SCREEN)) {
+        if matches!(
+            place,
+            Some(p)
+                if p != Place::Screen(crate::mission::NORMAL_SCREEN)
+                    && p != Place::Screen(crate::work::HARD)
+        ) {
             self.mission = None;
         }
     }
@@ -1695,9 +1700,13 @@ mod tests {
         );
         if cfg!(windows) {
             let marks = core.overlay_marks();
-            assert_eq!(marks.len(), 3, "28-2 frame + < arrow + > arrow");
+            assert_eq!(
+                marks.len(),
+                4,
+                "28-2 frame + < arrow + > arrow + T10 equipment CountGrid"
+            );
             assert!(matches!(
-                (&marks[0], &marks[1], &marks[2]),
+                (&marks[0], &marks[1], &marks[2], &marks[3]),
                 (
                     Mark::Frame {
                         role: Role::Urgent,
@@ -1712,6 +1721,7 @@ mod tests {
                         direction: Direction::Right,
                         ..
                     },
+                    Mark::CountGrid { .. },
                 )
             ));
         } else {
@@ -1741,7 +1751,7 @@ mod tests {
         // Place(None) (no campaign) must NOT clear active mission overlay.
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
         if cfg!(windows) {
-            assert_eq!(core.overlay_marks().len(), 3);
+            assert_eq!(core.overlay_marks().len(), 4);
         }
 
         // Snapshot update transitioning to golden ratio reached refreshes marks to Top 3 ranked.
@@ -1762,12 +1772,43 @@ mod tests {
         });
         if cfg!(windows) {
             let marks = core.overlay_marks();
-            assert_eq!(marks.len(), 2, "Top 2 visible in Area 28, no arrows");
+            assert_eq!(
+                marks.len(),
+                3,
+                "Top 2 visible in Area 28 + T10 equipment CountGrid, no arrows"
+            );
             assert!(matches!(marks[0], Mark::Frame { rank: Some(1), .. }));
             assert!(matches!(marks[1], Mark::Frame { rank: Some(2), .. }));
+            assert!(matches!(marks[2], Mark::CountGrid { .. }));
         }
 
-        // Hard tab and leaving mission screen both clear all overlay marks immediately.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Mission(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_mission_hard_tab_keeps_equipment_grid_and_reserved_hard_list() {
+        use crate::{guide::Mark, mission::MissionTab};
+
+        let (core, dir, mut rx) = shop_overlay_test_core("mission-hard", &Kept::default());
+        seed_unmet_mission_farm(&core);
+        core.update(|snapshot, _| {
+            snapshot.hard.push(crate::work::HardCard {
+                id: 10000,
+                name: "アルの神名文字".to_owned(),
+                icon: "item_icon_secretstone_aru".to_owned(),
+                stages: vec!["18-3".to_owned()],
+                ap: 60,
+                star: Some(6),
+                held: Some(crate::quantity::Count::Exact(148)),
+                done: false,
+                reserved: true,
+            });
+        });
+        while rx.try_recv().is_ok() {}
+
         core.apply_watch_update(
             &Status::OtherScreen,
             Some(Update::Mission(Some(sample_mission_seen(
@@ -1776,7 +1817,19 @@ mod tests {
                 0.0,
             )))),
         );
-        assert_eq!(core.overlay_marks(), Vec::new(), "Hard tab clears marks");
+        assert!(
+            rx.try_recv().is_err(),
+            "Hard tab Update::Mission must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            let marks = core.overlay_marks();
+            assert_eq!(marks.len(), 2, "Hard tab keeps CountGrid + Hard list");
+            assert!(matches!(marks[0], Mark::CountGrid { .. }));
+            assert!(matches!(marks[1], Mark::List { .. }));
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Mission(None)));
         assert_eq!(core.overlay_marks(), Vec::new());
 
