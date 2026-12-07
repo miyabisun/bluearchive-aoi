@@ -21,7 +21,7 @@ use image::RgbImage;
 use serde_json::json;
 
 #[cfg(any(windows, test))]
-use crate::guide::{Align, Direction};
+use crate::guide::{Align, Direction, STOCK_TABLE_PAD_Y, STOCK_TABLE_ROW_GAP, STOCK_TABLE_ROW_H};
 use crate::{
     guide::{Mark, Viewport},
     live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
@@ -839,6 +839,131 @@ fn compute_seek_layout(m: SeekMetrics) -> SeekLayout {
     }
 }
 
+/// Inputs describing a `Mark::StockTable` for pure pixel-space layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct StockTableMetrics {
+    left: f32,
+    bottom: f32,
+    width: f32,
+    row_count: usize,
+    scale: f32,
+}
+
+/// Computed bounds for a single rarity-tier cell inside a `Mark::StockTable` row.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StockTierCellLayout {
+    rect: (f32, f32, f32, f32),
+    single: (f32, f32),
+    pair_left: (f32, f32),
+    pair_slash: (f32, f32),
+    pair_right: (f32, f32),
+}
+
+/// Computed slot coordinates for a single row inside a `Mark::StockTable`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StockTableRowLayout {
+    top: f32,
+    height: f32,
+    icon_box: (f32, f32, f32, f32),
+    tiers: [StockTierCellLayout; 4],
+}
+
+/// Computed panel, accent bar, and per-row slot geometry for a `Mark::StockTable` so icons,
+/// four rarity-tier cells, and paired `BD / note` splits never overlap at any resolution.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq)]
+struct StockTableLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    accent_bar: (f32, f32, f32, f32),
+    rows: Vec<StockTableRowLayout>,
+}
+
+#[cfg(any(windows, test))]
+fn compute_stock_table_layout(m: StockTableMetrics) -> Option<StockTableLayout> {
+    if m.row_count == 0 || !m.scale.is_finite() || m.scale <= 0.0 || m.width <= 0.0 {
+        return None;
+    }
+    let scale = m.scale;
+    let row_h = (STOCK_TABLE_ROW_H * scale).max(10.0);
+    let row_gap = (STOCK_TABLE_ROW_GAP * scale).max(1.0);
+    let pad_y = (STOCK_TABLE_PAD_Y * scale).max(2.0);
+    let height = pad_y * 2.0
+        + (m.row_count as f32) * row_h
+        + (m.row_count.saturating_sub(1) as f32) * row_gap;
+    let top = m.bottom - height;
+
+    let bar_x = m.left + (4.0 * scale).max(2.0);
+    let bar_w = (3.0 * scale).max(2.0);
+    let bar_inset_y = (4.0 * scale).max(2.0);
+    let accent_bar = (
+        bar_x,
+        top + bar_inset_y,
+        bar_x + bar_w,
+        m.bottom - bar_inset_y,
+    );
+
+    let icon_col_left = bar_x + bar_w + (4.0 * scale).max(2.0);
+    let icon_col_w = (28.0 * scale).max(14.0);
+    let icon_gap = (5.0 * scale).max(2.0);
+    let pad_right = (7.0 * scale).max(4.0);
+    let col_gap = (3.0 * scale).max(1.5);
+
+    let grid_left = icon_col_left + icon_col_w + icon_gap;
+    let grid_right = (m.left + m.width - pad_right).max(grid_left + 16.0);
+    let tier_w = ((grid_right - grid_left) - col_gap * 3.0).max(12.0) / 4.0;
+    let cell_pad_x = (5.0 * scale).min(tier_w * 0.12).max(2.0);
+    let slash_w = (14.0 * scale).min(tier_w * 0.18).max(7.0);
+    let icon_pad_y = (2.0 * scale).max(1.0);
+
+    let mut rows = Vec::with_capacity(m.row_count);
+    for r in 0..m.row_count {
+        let ry = top + pad_y + (r as f32) * (row_h + row_gap);
+        let icon_box = (
+            icon_col_left,
+            ry + icon_pad_y,
+            icon_col_left + icon_col_w,
+            ry + row_h - icon_pad_y,
+        );
+        let tiers = std::array::from_fn(|t| {
+            let cx0 = grid_left + (t as f32) * (tier_w + col_gap);
+            let cx1 = cx0 + tier_w;
+            let inner_l = cx0 + cell_pad_x;
+            let inner_r = (cx1 - cell_pad_x).max(inner_l + 1.0);
+            let mid_x = f32::midpoint(cx0, cx1);
+            let slash_l = (mid_x - slash_w * 0.5).max(inner_l);
+            let slash_r = (mid_x + slash_w * 0.5).min(inner_r);
+            StockTierCellLayout {
+                rect: (cx0, ry, cx1, ry + row_h),
+                single: (inner_l, (inner_r - inner_l).max(1.0)),
+                pair_left: (inner_l, (slash_l - inner_l).max(1.0)),
+                pair_slash: (slash_l, (slash_r - slash_l).max(1.0)),
+                pair_right: (slash_r, (inner_r - slash_r).max(1.0)),
+            }
+        });
+        rows.push(StockTableRowLayout {
+            top: ry,
+            height: row_h,
+            icon_box,
+            tiers,
+        });
+    }
+
+    Some(StockTableLayout {
+        left: m.left,
+        top,
+        width: m.width,
+        height,
+        accent_bar,
+        rows,
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -931,12 +1056,15 @@ mod win {
 
     use super::{
         BufferAction, BufferLifecycle, ListRowMetrics, OverlayPlacement, OverlayState,
-        PlateMetrics, SeekMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput, WindowPresence,
-        compute_list_row_layout, compute_plate_layout, compute_seek_layout, fit_aspect_rect,
-        host_poll_delay,
+        PlateMetrics, SeekMetrics, StockTableMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput,
+        WindowPresence, compute_list_row_layout, compute_plate_layout, compute_seek_layout,
+        compute_stock_table_layout, fit_aspect_rect, host_poll_delay,
     };
     use crate::{
-        guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
+        guide::{
+            Align, Direction, ListItem, Mark, Role, Shape, StockCell, StockRow, StockValue,
+            Viewport,
+        },
         live::{CaptureSource, LiveState},
         watch::window as game_window,
     };
@@ -1004,6 +1132,69 @@ mod win {
         b: 166.0 / 255.0,
         a: 0.92,
     };
+
+    /// Four rarity-tier cell tints on dark glass matching DESIGN.md's Sumi tier palette
+    /// (`N` grey, `R` blue, `SR` dark gold, `SSR` dark purple). Every `stock_value_color`
+    /// maintains >= 5.25:1 WCAG AA contrast over these cells even atop pure-white game cards.
+    const TIER_CELL_RGB: [(f32, f32, f32); 4] = [
+        (42.0 / 255.0, 46.0 / 255.0, 54.0 / 255.0),
+        (24.0 / 255.0, 44.0 / 255.0, 68.0 / 255.0),
+        (58.0 / 255.0, 46.0 / 255.0, 8.0 / 255.0),
+        (58.0 / 255.0, 30.0 / 255.0, 92.0 / 255.0),
+    ];
+
+    const STOCK_UNREAD_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+        r: 168.0 / 255.0,
+        g: 178.0 / 255.0,
+        b: 192.0 / 255.0,
+        a: 0.94,
+    };
+    const STOCK_SLASH_COLOR: D2D1_COLOR_F = D2D1_COLOR_F {
+        r: 148.0 / 255.0,
+        g: 162.0 / 255.0,
+        b: 180.0 / 255.0,
+        a: 0.90,
+    };
+
+    /// High-contrast semantic ink color for a `StockValue` inside a tinted rarity-tier cell.
+    const fn stock_value_color(val: &StockValue) -> D2D1_COLOR_F {
+        if val.unread {
+            return STOCK_UNREAD_COLOR;
+        }
+        match val.role {
+            Role::Urgent => D2D1_COLOR_F {
+                r: 1.0,
+                g: 118.0 / 255.0,
+                b: 128.0 / 255.0,
+                a: 0.98,
+            },
+            Role::Recommend => D2D1_COLOR_F {
+                r: 112.0 / 255.0,
+                g: 198.0 / 255.0,
+                b: 1.0,
+                a: 0.98,
+            },
+            Role::Good => D2D1_COLOR_F {
+                r: 112.0 / 255.0,
+                g: 232.0 / 255.0,
+                b: 152.0 / 255.0,
+                a: 0.98,
+            },
+            Role::Warn => D2D1_COLOR_F {
+                r: 1.0,
+                g: 204.0 / 255.0,
+                b: 72.0 / 255.0,
+                a: 0.98,
+            },
+            Role::Pick => D2D1_COLOR_F {
+                r: 1.0,
+                g: 128.0 / 255.0,
+                b: 182.0 / 255.0,
+                a: 0.98,
+            },
+            Role::Neutral => TEXT_WHITE,
+        }
+    }
 
     const fn role_rgb(role: Role) -> (f32, f32, f32) {
         match role {
@@ -1350,97 +1541,102 @@ mod win {
         /// and `EndDraw`.
         pub(crate) fn render_marks(&mut self, vp: &Viewport, marks: &[Mark]) {
             for mark in marks {
-                match mark {
-                    Mark::Frame {
-                        area,
-                        shape,
-                        role,
-                        rank,
-                        tag,
-                        anchor,
-                    } => {
-                        let rect = vp.area(*area, *anchor);
-                        self.draw_frame(rect, *shape, *role, *rank, tag.as_deref(), vp.scale);
-                    }
-                    Mark::Plate {
-                        at,
-                        height,
-                        align,
-                        role,
-                        icon,
-                        text,
-                        anchor,
-                    } => {
-                        let pos = vp.point(*at, *anchor);
-                        self.draw_plate(
-                            PlateSpec {
-                                pos,
-                                height: *height * vp.scale,
-                                align: *align,
-                                role: *role,
-                                icon_name: icon.as_deref(),
-                                text,
-                            },
-                            vp.scale,
-                        );
-                    }
-                    Mark::List {
-                        at,
-                        width,
-                        title,
-                        role,
-                        items,
-                        anchor,
-                    } => {
-                        let pos = vp.point(*at, *anchor);
-                        self.draw_list(pos, *width * vp.scale, title, *role, items, vp.scale);
-                    }
-                    Mark::Arrow {
-                        at,
-                        size,
-                        direction,
-                        role,
-                        label,
-                        anchor,
-                    } => {
-                        let pos = vp.point(*at, *anchor);
-                        self.draw_arrow(
-                            ArrowSpec {
-                                pos,
-                                size: *size * vp.scale,
-                                direction: *direction,
-                                role: *role,
-                                label: label.as_deref(),
-                            },
-                            vp,
-                        );
-                    }
-                    Mark::Seek {
-                        at,
-                        direction,
-                        role,
-                        rank,
-                        label,
-                        detail,
-                        anchor,
-                    } => {
-                        let pos = vp.point(*at, *anchor);
-                        self.draw_seek(
-                            SeekSpec {
-                                pos,
-                                direction: *direction,
-                                role: *role,
-                                rank: *rank,
-                                label,
-                                detail: detail.as_deref(),
-                            },
-                            vp,
-                        );
-                    }
-                }
+                self.render_mark(vp, mark);
             }
             // SAFETY: Reset transform to identity after rendering marks.
             unsafe { self.d2d_context.SetTransform(&Matrix3x2::identity()) };
+        }
+
+        fn render_mark(&mut self, vp: &Viewport, mark: &Mark) {
+            match mark {
+                Mark::Frame {
+                    area,
+                    shape,
+                    role,
+                    rank,
+                    tag,
+                    anchor,
+                } => {
+                    let rect = vp.area(*area, *anchor);
+                    self.draw_frame(rect, *shape, *role, *rank, tag.as_deref(), vp.scale);
+                }
+                Mark::Plate {
+                    at,
+                    height,
+                    align,
+                    role,
+                    icon,
+                    text,
+                    anchor,
+                } => {
+                    let spec = PlateSpec {
+                        pos: vp.point(*at, *anchor),
+                        height: *height * vp.scale,
+                        align: *align,
+                        role: *role,
+                        icon_name: icon.as_deref(),
+                        text,
+                    };
+                    self.draw_plate(spec, vp.scale);
+                }
+                Mark::List {
+                    at,
+                    width,
+                    title,
+                    role,
+                    items,
+                    anchor,
+                } => {
+                    let pos = vp.point(*at, *anchor);
+                    self.draw_list(pos, *width * vp.scale, title, *role, items, vp.scale);
+                }
+                Mark::Arrow {
+                    at,
+                    size,
+                    direction,
+                    role,
+                    label,
+                    anchor,
+                } => {
+                    let spec = ArrowSpec {
+                        pos: vp.point(*at, *anchor),
+                        size: *size * vp.scale,
+                        direction: *direction,
+                        role: *role,
+                        label: label.as_deref(),
+                    };
+                    self.draw_arrow(spec, vp);
+                }
+                Mark::Seek {
+                    at,
+                    direction,
+                    role,
+                    rank,
+                    label,
+                    detail,
+                    anchor,
+                } => {
+                    let spec = SeekSpec {
+                        pos: vp.point(*at, *anchor),
+                        direction: *direction,
+                        role: *role,
+                        rank: *rank,
+                        label,
+                        detail: detail.as_deref(),
+                    };
+                    self.draw_seek(spec, vp);
+                }
+                Mark::StockTable {
+                    bottom_left,
+                    width,
+                    role,
+                    rows,
+                    anchor,
+                } => {
+                    let pos = vp.point(*bottom_left, *anchor);
+                    self.draw_stock_table(pos, *width * vp.scale, *role, rows, vp.scale);
+                }
+            }
         }
 
         fn draw_frame(
@@ -1944,6 +2140,180 @@ mod win {
                     label_color,
                     row.scale,
                 );
+            }
+        }
+
+        fn draw_stock_table(
+            &mut self,
+            (left, bottom): (f32, f32),
+            width: f32,
+            role: Role,
+            rows: &[StockRow],
+            scale: f32,
+        ) {
+            let Some(layout) = compute_stock_table_layout(StockTableMetrics {
+                left,
+                bottom,
+                width,
+                row_count: rows.len(),
+                scale,
+            }) else {
+                return;
+            };
+            let radius = (6.0 * scale).max(3.0);
+            let rgb = role_rgb(role);
+            let panel = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.left,
+                    top: layout.top,
+                    right: layout.left + layout.width,
+                    bottom: layout.top + layout.height,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let (bl, bt, br, bb) = layout.accent_bar;
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bl,
+                    top: bt,
+                    right: br,
+                    bottom: bb,
+                },
+                radiusX: (br - bl) * 0.5,
+                radiusY: (br - bl) * 0.5,
+            };
+
+            // SAFETY: Drawing upright dark-glass stock table panel on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+                self.brush.SetColor(&rgba(rgb, 0.18));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (5.0 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const panel, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const bar, &self.brush);
+                self.brush.SetColor(&rgba(rgb, 0.72));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const panel,
+                    &self.brush,
+                    (1.3 * scale).max(1.0),
+                    None,
+                );
+            }
+
+            let font_size = (15.0 * scale).clamp(9.0, 48.0);
+            let cell_radius = (3.0 * scale).max(1.5);
+            for (row, row_layout) in rows.iter().zip(&layout.rows) {
+                if let Some(icon_name) = row.icon.as_deref()
+                    && let Some(bmp) = self.icon_bitmap(icon_name)
+                {
+                    self.draw_bitmap_fit(&bmp, row_layout.icon_box, 1.0);
+                }
+                for (tier_idx, (cell, cell_layout)) in
+                    row.tiers.iter().zip(&row_layout.tiers).enumerate()
+                {
+                    let (cx0, cy0, cx1, cy1) = cell_layout.rect;
+                    let cell_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx0,
+                            top: cy0,
+                            right: cx1,
+                            bottom: cy1,
+                        },
+                        radiusX: cell_radius,
+                        radiusY: cell_radius,
+                    };
+                    self.set_color(rgba(TIER_CELL_RGB[tier_idx.min(3)], 0.85));
+                    // SAFETY: Drawing rarity-tier cell fill on active D2D1 context.
+                    unsafe {
+                        self.d2d_context
+                            .FillRoundedRectangle(&raw const cell_rect, &self.brush);
+                    }
+                    self.draw_stock_cell(
+                        cell,
+                        *cell_layout,
+                        row_layout.top,
+                        row_layout.height,
+                        font_size,
+                        scale,
+                    );
+                }
+            }
+        }
+
+        fn draw_stock_cell(
+            &mut self,
+            cell: &StockCell,
+            layout: super::StockTierCellLayout,
+            row_top: f32,
+            row_h: f32,
+            font_size: f32,
+            scale: f32,
+        ) {
+            match cell {
+                StockCell::Empty => {}
+                StockCell::Single(val) => {
+                    self.draw_stock_value(val, layout.single, row_top, row_h, font_size, scale);
+                }
+                StockCell::Pair { left, right } => {
+                    if let Some(val) = left {
+                        self.draw_stock_value(
+                            val,
+                            layout.pair_left,
+                            row_top,
+                            row_h,
+                            font_size,
+                            scale,
+                        );
+                    }
+                    let (sx, sw) = layout.pair_slash;
+                    if let Ok((slash_layout, _)) =
+                        self.create_layout("/", font_size * 0.88, false, 1, sw, row_h)
+                    {
+                        self.draw_text_with_shadow(
+                            &slash_layout,
+                            sx,
+                            row_top,
+                            STOCK_SLASH_COLOR,
+                            scale,
+                        );
+                    }
+                    if let Some(val) = right {
+                        self.draw_stock_value(
+                            val,
+                            layout.pair_right,
+                            row_top,
+                            row_h,
+                            font_size,
+                            scale,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn draw_stock_value(
+            &mut self,
+            val: &StockValue,
+            (x, w): (f32, f32),
+            row_top: f32,
+            row_h: f32,
+            font_size: f32,
+            scale: f32,
+        ) {
+            let bold = !val.unread && val.role != Role::Neutral;
+            if let Ok((text_layout, _)) =
+                self.create_layout(&val.text, font_size, bold, 2, w, row_h)
+            {
+                self.draw_text_with_shadow(&text_layout, x, row_top, stock_value_color(val), scale);
             }
         }
 
@@ -4877,5 +5247,83 @@ mod tests {
         drop(pipe);
         drop(win);
         drop(backdrop);
+    }
+
+    #[test]
+    fn stock_table_layout_keeps_icons_tiers_and_pairs_non_overlapping_across_resolutions() {
+        for (w, h) in [
+            (1280u32, 720u32),
+            (1600, 900),
+            (1920, 1080),
+            (2354, 1324),
+            (2560, 1440),
+            (1600, 1200),
+            (2560, 1080),
+        ] {
+            let vp = Viewport::new(w, h).expect("valid viewport");
+            let (left, bottom) = vp.point((991.5, 398.5), crate::screen::Anchor::Middle);
+            let width = 592.0 * vp.scale;
+            for row_count in [4usize, 5] {
+                let layout = compute_stock_table_layout(StockTableMetrics {
+                    left,
+                    bottom,
+                    width,
+                    row_count,
+                    scale: vp.scale,
+                })
+                .expect("valid stock table layout");
+                assert_eq!(layout.rows.len(), row_count);
+                assert!(
+                    (layout.top + layout.height - bottom).abs() < 0.05,
+                    "{w}x{h} bottom anchor matches"
+                );
+                assert!(
+                    layout.accent_bar.2 < layout.rows[0].icon_box.0,
+                    "{w}x{h} accent bar stays left of icon column"
+                );
+                for (ri, row) in layout.rows.iter().enumerate() {
+                    // Check oopart (146x116) and square emblem (128x128) aspect ratio preservation.
+                    for (bw, bh) in [(146u32, 116u32), (128, 128)] {
+                        let (il, it, ir, ib) = fit_aspect_rect(row.icon_box, bw, bh);
+                        let expected = bw as f32 / bh as f32;
+                        let actual = (ir - il) / (ib - it);
+                        assert!(
+                            (actual - expected).abs() < 0.02,
+                            "{w}x{h} row {ri} icon {bw}x{bh} aspect ratio distorted: {actual} vs {expected}"
+                        );
+                    }
+                    assert!(
+                        row.icon_box.2 < row.tiers[0].rect.0,
+                        "{w}x{h} row {ri} icon never overlaps tier 0"
+                    );
+                    for t in 0..4 {
+                        let cell = row.tiers[t];
+                        assert!(cell.rect.2 <= layout.left + layout.width);
+                        if t > 0 {
+                            assert!(
+                                row.tiers[t - 1].rect.2 < cell.rect.0,
+                                "{w}x{h} tier {} and {t} must not overlap",
+                                t - 1
+                            );
+                        }
+                        // Paired left / slash / right slots must stay strictly disjoint inside cell.
+                        assert!(cell.pair_left.0 >= cell.rect.0);
+                        assert!(cell.pair_left.0 + cell.pair_left.1 <= cell.pair_slash.0 + 0.05);
+                        assert!(cell.pair_slash.0 + cell.pair_slash.1 <= cell.pair_right.0 + 0.05);
+                        assert!(cell.pair_right.0 + cell.pair_right.1 <= cell.rect.2 + 0.05);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            compute_stock_table_layout(StockTableMetrics {
+                left: 0.0,
+                bottom: 100.0,
+                width: 500.0,
+                row_count: 0,
+                scale: 1.0,
+            }),
+            None
+        );
     }
 }

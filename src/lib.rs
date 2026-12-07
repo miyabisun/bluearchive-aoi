@@ -8,6 +8,7 @@
 
 pub mod android;
 pub mod app;
+pub mod bounty;
 pub mod broadcast;
 pub mod campaign;
 pub mod catalog;
@@ -1247,6 +1248,20 @@ impl Recognizer {
     ) -> Option<mission::MissionSeen> {
         let texts = self.texts(image);
         mission::read_after_title(image, texts.fonts())
+    }
+
+    /// Reads the 指名手配 (Bounty) Location Select screen from a normalized frame; returns
+    /// `None` on Stage Select or any non-bounty screen.
+    pub fn read_bounty(&self, image: &RgbImage) -> Option<bounty::BountySeen> {
+        let texts = self.texts(image);
+        bounty::read(image, &texts.glyphs)
+    }
+
+    /// Reads the 指名手配 (Bounty) Location Select screen when the top-left title has already
+    /// been matched as `"指名手配"`.
+    pub(crate) fn read_bounty_after_title(&self, image: &RgbImage) -> Option<bounty::BountySeen> {
+        let texts = self.texts(image);
+        bounty::read_after_title(image, &texts.glyphs)
     }
 
     /// The schedule's location the chosen screen names (see `schedule::named`).

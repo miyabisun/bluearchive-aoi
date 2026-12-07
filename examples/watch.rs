@@ -64,6 +64,9 @@ fn main() {
                 Some(aoi::watch::Update::Mission(seen)) => {
                     println!("{at:6.1}s mission {seen:?}");
                 }
+                Some(aoi::watch::Update::Bounty(seen)) => {
+                    println!("{at:6.1}s bounty {seen:?}");
+                }
                 Some(aoi::watch::Update::Cast(Cast::Waiting { url, problem, .. })) => {
                     println!("{at:6.1}s waiting at {url} {problem:?}");
                 }

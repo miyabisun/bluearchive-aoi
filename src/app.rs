@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::{
     List, Recognizer, Row,
     android::Link,
+    bounty::BountySeen,
     broadcast::Cast,
     commission::CommissionSeen,
     cursor::{Highlight, Palette},
@@ -288,7 +289,8 @@ impl Snapshot {
             Update::ShopView(_)
             | Update::Scrimmage(_)
             | Update::Commission(_)
-            | Update::Mission(_) => return,
+            | Update::Mission(_)
+            | Update::Bounty(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -372,6 +374,7 @@ pub struct Live {
     pub scrimmage: Option<ScrimmageSeen>,
     pub commission: Option<CommissionSeen>,
     pub mission: Option<MissionSeen>,
+    pub bounty: Option<BountySeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -385,8 +388,41 @@ impl Live {
             scrimmage: None,
             commission: None,
             mission: None,
+            bounty: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
+        }
+    }
+
+    fn clear_overlays(&mut self) {
+        self.shop_view = None;
+        self.scrimmage = None;
+        self.commission = None;
+        self.mission = None;
+        self.bounty = None;
+    }
+
+    fn retain_overlays_for(&mut self, place: Option<Place>) {
+        if self
+            .shop_view
+            .as_ref()
+            .is_some_and(|view| place != Some(Place::Shop(view.shop)))
+        {
+            self.shop_view = None;
+        }
+        if place != Some(Place::Screen(crate::scrimmage::TITLE)) {
+            self.scrimmage = None;
+        }
+        if place != Some(Place::Screen(crate::commission::TITLE)) {
+            self.commission = None;
+        }
+        if place != Some(Place::Screen(crate::bounty::TITLE)) {
+            self.bounty = None;
+        }
+        // Keep `self.mission` when `place == None` (the 任務 screen has no `Place` whenever no
+        // campaign is active); clear it only when entering another named screen.
+        if matches!(place, Some(p) if p != Place::Screen(crate::mission::NORMAL_SCREEN)) {
+            self.mission = None;
         }
     }
 }
@@ -494,10 +530,7 @@ impl Core {
                         | Status::TooSmall
                         | Status::Failed { .. }
                 ) {
-                    live.shop_view = None;
-                    live.scrimmage = None;
-                    live.commission = None;
-                    live.mission = None;
+                    live.clear_overlays();
                 }
                 drop(live);
                 self.refresh_overlay();
@@ -507,25 +540,7 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.place = place;
-                if live
-                    .shop_view
-                    .as_ref()
-                    .is_some_and(|view| place != Some(Place::Shop(view.shop)))
-                {
-                    live.shop_view = None;
-                }
-                if place != Some(Place::Screen(crate::scrimmage::TITLE)) {
-                    live.scrimmage = None;
-                }
-                if place != Some(Place::Screen(crate::commission::TITLE)) {
-                    live.commission = None;
-                }
-                // Keep `live.mission` when `place == None` (the 任務 screen has no `Place`
-                // whenever no campaign is active); clear it only when entering another named
-                // screen.
-                if matches!(place, Some(p) if p != Place::Screen(crate::mission::NORMAL_SCREEN)) {
-                    live.mission = None;
-                }
+                live.retain_overlays_for(place);
                 drop(live);
                 self.refresh_overlay();
                 let _ = self.changed.unbounded_send(());
@@ -555,6 +570,13 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.mission = seen;
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::Bounty(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.bounty = seen;
                 drop(live);
                 self.refresh_overlay();
             }
@@ -605,11 +627,13 @@ impl Core {
             let scrimmage = live.scrimmage.clone();
             let commission = live.commission.clone();
             let mission = live.mission.clone();
+            let bounty = live.bounty.clone();
             *live = Live::from_snapshot(snapshot);
             live.shop_view = shop_view;
             live.scrimmage = scrimmage;
             live.commission = commission;
             live.mission = mission;
+            live.bounty = bounty;
         }
         drop(guard);
         self.live_state.set_counts(counts);
@@ -743,6 +767,7 @@ impl Core {
                 live.scrimmage = None;
                 live.commission = None;
                 live.mission = None;
+                live.bounty = None;
             } else if matches!(live.status, Status::Paused) {
                 live.status = if self.live_state.snapshot().window.found {
                     Status::OtherScreen
@@ -851,6 +876,7 @@ impl Core {
             live.scrimmage.as_ref(),
             live.commission.as_ref(),
             live.mission.as_ref(),
+            live.bounty.as_ref(),
         )
     }
 
@@ -893,6 +919,17 @@ impl Core {
             return;
         }
         live.mission = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed 指名手配 (Bounty) Location Select screen and refreshes the overlay.
+    pub fn set_bounty_seen(&self, seen: Option<BountySeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.bounty == seen {
+            return;
+        }
+        live.bounty = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -1694,6 +1731,81 @@ mod tests {
         );
         assert_eq!(core.overlay_marks(), Vec::new(), "Hard tab clears marks");
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Mission(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_bounty_overlay_updates_without_gpui_repaint_and_clears_on_stage_select_and_leave() {
+        use crate::bounty::{self, BountySeen, LocationCard};
+        use crate::guide::Mark;
+
+        let (core, dir, mut rx) = shop_overlay_test_core("bounty", &Kept::default());
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(bounty::TITLE)))),
+        );
+        while rx.try_recv().is_ok() {}
+
+        let seen_top = BountySeen {
+            cards: vec![
+                LocationCard {
+                    index: 0,
+                    name: "ハイウェイ",
+                    area: (983.5, 233.0, 1860.5, 404.5),
+                    title_left_x: 1608.0,
+                },
+                LocationCard {
+                    index: 1,
+                    name: "砂漠の線路",
+                    area: (983.5, 417.0, 1860.5, 588.5),
+                    title_left_x: 1609.0,
+                },
+            ],
+        };
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Bounty(Some(seen_top))));
+        assert!(
+            rx.try_recv().is_err(),
+            "Bounty scroll update must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            let marks = core.overlay_marks();
+            assert_eq!(marks.len(), 2, "2 visible full cards emit 2 StockTables");
+            assert!(marks.iter().all(|m| matches!(m, Mark::StockTable { .. })));
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Entering Bounty Stage Select emits Update::Bounty(None) while Place stays 指名手配 -> clears overlay.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Bounty(None)));
+        assert_eq!(
+            core.overlay_marks(),
+            Vec::new(),
+            "Stage Select clears marks"
+        );
+
+        // Re-entering Location Select then leaving to another screen clears live.bounty and marks.
+        core.set_bounty_seen(Some(BountySeen {
+            cards: vec![LocationCard {
+                index: 4,
+                name: "屋敷",
+                area: (983.5, 846.0, 1860.5, 1018.0),
+                title_left_x: 1735.0,
+            }],
+        }));
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1);
+        }
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen("学園交流会")))),
+        );
+        assert_eq!(
+            core.live().bounty,
+            None,
+            "leaving 指名手配 clears live.bounty"
+        );
         assert_eq!(core.overlay_marks(), Vec::new());
 
         let _ = std::fs::remove_dir_all(&dir);

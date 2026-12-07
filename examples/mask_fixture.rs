@@ -21,7 +21,7 @@ use std::path::Path;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 use aoi::{
-    Recognizer, campaign, commission, credit, grid, mission, schedule,
+    Recognizer, bounty, campaign, commission, credit, grid, mission, schedule,
     screen::{self, Region},
     scrimmage, shop, student, title,
 };
@@ -64,6 +64,7 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("scrimmage") => scrimmage::areas(),
         Some("commission") => commission::areas(),
         Some("mission") => mission::areas(),
+        Some("bounty") => bounty::areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
@@ -147,13 +148,14 @@ fn main() {
                 "scrimmage",
                 "commission",
                 "mission",
+                "bounty",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -289,6 +291,7 @@ fn verify_with_recognizer(
             assert!(whole.is_some(), "{from} is no mission screen");
             assert_eq!(whole, part, "{from} reads otherwise once masked");
         }
+        Some("bounty") => verify_bounty(&recognizer, from, image, read),
         _ => {
             let (whole, part) = (
                 recognizer.read_student(image),
@@ -297,6 +300,37 @@ fn verify_with_recognizer(
             assert!(whole.is_some(), "{from} is no student screen");
             assert_eq!(whole, part, "{from} reads otherwise once masked");
         }
+    }
+}
+
+fn verify_bounty(
+    recognizer: &Recognizer,
+    from: &str,
+    image: &image::RgbImage,
+    read: &image::RgbImage,
+) {
+    let (whole_title, part_title) = (title::ink(image), title::ink(read));
+    assert!(whole_title.is_some(), "{from} shows no title");
+    assert_eq!(whole_title, part_title, "{from} title reads otherwise");
+    let (whole_inks, part_inks) = (
+        bounty::location_title_inks(image),
+        bounty::location_title_inks(read),
+    );
+    assert!(
+        !whole_inks.is_empty(),
+        "{from} shows no bounty location cards"
+    );
+    assert_eq!(
+        whole_inks, part_inks,
+        "{from}'s bounty location titles read otherwise once masked"
+    );
+    if !recognizer.glyphs().index.bounties.is_empty() {
+        let (whole, part) = (recognizer.read_bounty(image), recognizer.read_bounty(read));
+        assert!(
+            whole.is_some(),
+            "{from} is no bounty location select screen"
+        );
+        assert_eq!(whole, part, "{from} reads otherwise once masked");
     }
 }
 

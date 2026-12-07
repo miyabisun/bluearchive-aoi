@@ -26,6 +26,7 @@ use serde::Serialize;
 use crate::{
     Frame as Shown, List, Recognizer, Row,
     android::{Link, Phone},
+    bounty::{self, BountySeen},
     broadcast::{Cast, Receiver},
     commission::{self, CommissionSeen},
     guide::ShopView,
@@ -136,6 +137,8 @@ pub enum Update {
     /// Observed 任務 (Mission) screen state (Area, Normal/Hard tab, visible stage rows) for
     /// the Windows overlay.
     Mission(Option<MissionSeen>),
+    /// Observed 指名手配 (Bounty) Location Select cards for the Windows overlay.
+    Bounty(Option<BountySeen>),
     Phone(Link),
     Cast(Cast),
 }
@@ -1033,6 +1036,7 @@ pub fn start_observing(
                     read.observe_scrimmage(&board, None);
                     read.observe_commission(&board, None);
                     read.observe_mission(&board, None);
+                    read.observe_bounty(&board, None);
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
@@ -1145,6 +1149,7 @@ struct LastReading {
     scrimmage: Option<ScrimmageSeen>,
     commission: Option<CommissionSeen>,
     mission: Option<MissionSeen>,
+    bounty: Option<BountySeen>,
 }
 
 /// Overlay and `Place` state observed on a non-target GPU frame.
@@ -1155,6 +1160,7 @@ struct NonTargetReading {
     scrimmage: Option<ScrimmageSeen>,
     commission: Option<CommissionSeen>,
     mission: Option<MissionSeen>,
+    bounty: Option<BountySeen>,
 }
 
 /// What the reader has read so far.
@@ -1174,6 +1180,8 @@ struct Read {
     commission: Option<CommissionSeen>,
     /// Last emitted 任務 (Mission) overlay observation.
     mission: Option<MissionSeen>,
+    /// Last emitted 指名手配 (Bounty) Location Select overlay observation.
+    bounty: Option<BountySeen>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
     /// Last reading result kept for zero-readback repeat frames settling `CONFIRM`.
@@ -1221,6 +1229,7 @@ impl Read {
             scrimmage: None,
             commission: None,
             mission: None,
+            bounty: None,
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
             #[cfg(windows)]
@@ -1331,6 +1340,7 @@ impl Read {
             self.observe_scrimmage(board, None);
             self.observe_commission(board, None);
             self.observe_mission(board, None);
+            self.observe_bounty(board, None);
             board.live.record_reading(
                 None,
                 None,
@@ -1361,9 +1371,9 @@ impl Read {
         {
             board.changed(Update::Credits(changed));
         }
-        let (place, scrimmage, commission, mission) = match &read {
-            Some(Shown::Shop(seen)) => (Some(Place::Shop(seen.shop)), None, None, None),
-            Some(_) => (None, None, None, None),
+        let (place, scrimmage, commission, mission, bounty) = match &read {
+            Some(Shown::Shop(seen)) => (Some(Place::Shop(seen.shop)), None, None, None, None),
+            Some(_) => (None, None, None, None, None),
             None => {
                 let raw_title = recognizer.read_title_raw(shot);
                 let place = place_of(recognizer, shot);
@@ -1382,7 +1392,12 @@ impl Read {
                 } else {
                     None
                 };
-                (place, scrimmage, commission, mission)
+                let bounty = if raw_title == Some(bounty::TITLE) {
+                    recognizer.read_bounty_after_title(shot)
+                } else {
+                    None
+                };
+                (place, scrimmage, commission, mission, bounty)
             }
         };
         self.apply_reading(
@@ -1395,15 +1410,18 @@ impl Read {
                 scrimmage,
                 commission,
                 mission,
+                bounty,
             },
         )
     }
 
-    /// Whether an overlay-only screen (Scrimmage, Special Commission, or 任務) is currently
-    /// tracked, keeping active capture cadence (<= 30 fps) even when `place` is `None` (e.g. 任務
-    /// without an active campaign).
+    /// Whether an overlay-only screen (Scrimmage, Special Commission, 任務, or 指名手配) is
+    /// currently tracked, keeping active capture cadence (<= 30 fps) even when `place` is `None`.
     fn has_overlay(&self) -> bool {
-        self.scrimmage.is_some() || self.commission.is_some() || self.mission.is_some()
+        self.scrimmage.is_some()
+            || self.commission.is_some()
+            || self.mission.is_some()
+            || self.bounty.is_some()
     }
 
     /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
@@ -1564,6 +1582,7 @@ impl Read {
                 self.observe_scrimmage(board, None);
                 self.observe_commission(board, None);
                 self.observe_mission(board, None);
+                self.observe_bounty(board, None);
                 board.live.record_reading(
                     None,
                     None,
@@ -1665,6 +1684,7 @@ impl Read {
                     | schedule::CHOSEN
                     | scrimmage::TITLE
                     | commission::TITLE
+                    | bounty::TITLE
             )
         );
         self.last_needed_full_frame = needs_full;
@@ -1684,6 +1704,7 @@ impl Read {
                 scrimmage: non_target.scrimmage,
                 commission: non_target.commission,
                 mission: non_target.mission,
+                bounty: non_target.bounty,
             },
         );
         let active = reads
@@ -1711,7 +1732,8 @@ impl Read {
                 | "ショップ"
                 | schedule::CHOSEN
                 | scrimmage::TITLE
-                | commission::TITLE,
+                | commission::TITLE
+                | bounty::TITLE,
             ) => {
                 // Transition or overlay screens whose details lie below the top bar.
                 let mut frame_buf = std::mem::take(&mut self.frame_buf);
@@ -1752,6 +1774,12 @@ impl Read {
                     NonTargetReading {
                         place: place_of(recognizer, &shot),
                         mission: recognizer.read_mission_after_title(&shot),
+                        ..Default::default()
+                    }
+                } else if raw_title == Some(bounty::TITLE) {
+                    NonTargetReading {
+                        place: Some(Place::Screen(bounty::TITLE)),
+                        bounty: recognizer.read_bounty_after_title(&shot),
                         ..Default::default()
                     }
                 } else {
@@ -1890,6 +1918,15 @@ impl Read {
         }
     }
 
+    /// Emits `Update::Bounty` only when the observed 指名手配 Location Select state changes,
+    /// avoiding redundant overlay refreshes on static frames.
+    fn observe_bounty(&mut self, board: &Board, seen: Option<BountySeen>) {
+        if self.bounty != seen {
+            self.bounty.clone_from(&seen);
+            board.changed(Update::Bounty(seen));
+        }
+    }
+
     /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
     /// GPU readback or recognition work.
     #[cfg(windows)]
@@ -1919,6 +1956,7 @@ impl Read {
             scrimmage,
             commission,
             mission,
+            bounty,
         } = reading;
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
@@ -1931,6 +1969,7 @@ impl Read {
         self.observe_scrimmage(board, scrimmage);
         self.observe_commission(board, commission);
         self.observe_mission(board, mission);
+        self.observe_bounty(board, bounty);
         let (screen, diagnostics) = diagnostics_of(read.as_ref());
         board.live.record_reading(screen, place, diagnostics);
         board.update(|seen| {

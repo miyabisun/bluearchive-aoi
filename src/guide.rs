@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     app::Snapshot,
+    bounty::{self, BountySeen},
     commission::{CommissionScreen, CommissionSeen},
     kinds::Enhancement,
     mission::{self, MissionSeen, MissionTab},
@@ -18,7 +19,7 @@ use crate::{
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
     watch::Place,
-    work::{CommissionRow, Farm, SchoolRow},
+    work::{BountyRow, CommissionRow, Farm, HeldCell, SchoolRow},
 };
 
 /// Reference canvas width (Full HD 16:9) used for all overlay coordinates.
@@ -141,6 +142,57 @@ impl ListItem {
     }
 }
 
+/// A single formatted count inside a `Mark::StockTable` cell with its semantic tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockValue {
+    /// Formatted count text (`"1,234"`, `"51K"`, `"0"`, or `"—"` when unread).
+    pub text: String,
+    /// Semantic tone (`Urgent` = short < 1x, `Recommend` = fair < 2x, `Good` = enough >= 2x,
+    /// `Neutral` = unread or no need).
+    pub role: Role,
+    /// Whether this count has never been read (rendered muted rather than urgent).
+    pub unread: bool,
+}
+
+/// One rarity-tier cell inside a `StockRow`: either a single count (oopart) or a paired
+/// `left / right` split (school BD / tech notes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StockCell {
+    Empty,
+    Single(StockValue),
+    Pair {
+        left: Option<StockValue>,
+        right: Option<StockValue>,
+    },
+}
+
+/// One row inside a `Mark::StockTable`: a leading built-in icon (top-tier oopart or school
+/// emblem) followed by four rarity-tier cells (`[N, R, SR, SSR]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockRow {
+    /// Optional built-in icon name resolved via `crate::icon`.
+    pub icon: Option<String>,
+    /// Four rarity-tier cells (`初級`, `中級`, `上級`, `最上級`).
+    pub tiers: [StockCell; 4],
+}
+
+/// Reference row height, inter-row gap, and vertical padding of `Mark::StockTable` in 1920x1080
+/// coordinates (shared between `guide` fit guards and `overlay` Direct2D layout).
+pub const STOCK_TABLE_ROW_H: f32 = 24.0;
+pub const STOCK_TABLE_ROW_GAP: f32 = 2.0;
+pub const STOCK_TABLE_PAD_Y: f32 = 5.0;
+
+/// Computes the exact height of a `Mark::StockTable` with `row_count` rows in 1920x1080
+/// reference coordinates.
+pub fn stock_table_ref_height(row_count: usize) -> f32 {
+    if row_count == 0 {
+        return 0.0;
+    }
+    STOCK_TABLE_PAD_Y * 2.0
+        + (row_count as f32) * STOCK_TABLE_ROW_H
+        + (row_count.saturating_sub(1) as f32) * STOCK_TABLE_ROW_GAP
+}
+
 /// Pure data description of one Tactical HUD overlay mark in 1920x1080 reference coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mark {
@@ -193,6 +245,15 @@ pub enum Mark {
         rank: Option<u8>,
         label: String,
         detail: Option<String>,
+        anchor: Anchor,
+    },
+    /// Compact dark-glass 4-tier material stock table anchored at its bottom-left corner
+    /// `(left, bottom)` in 1920x1080 reference coordinates (used on 指名手配 location cards).
+    StockTable {
+        bottom_left: (f32, f32),
+        width: f32,
+        role: Role,
+        rows: Vec<StockRow>,
         anchor: Anchor,
     },
 }
@@ -317,6 +378,22 @@ impl Mark {
         }
     }
 
+    /// Creates a compact 4-tier material `Mark::StockTable` anchored to `Anchor::Middle`.
+    pub fn stock_table(
+        bottom_left: (f32, f32),
+        width: f32,
+        role: Role,
+        rows: Vec<StockRow>,
+    ) -> Self {
+        Self::StockTable {
+            bottom_left,
+            width,
+            role,
+            rows,
+            anchor: Anchor::Middle,
+        }
+    }
+
     /// Sets the vertical aspect-ratio anchor (`Top`, `Middle`, or `Bottom`) on this mark.
     #[must_use]
     pub fn with_anchor(mut self, target: Anchor) -> Self {
@@ -325,7 +402,8 @@ impl Mark {
             | Self::Plate { anchor, .. }
             | Self::List { anchor, .. }
             | Self::Arrow { anchor, .. }
-            | Self::Seek { anchor, .. } => *anchor = target,
+            | Self::Seek { anchor, .. }
+            | Self::StockTable { anchor, .. } => *anchor = target,
         }
         self
     }
@@ -338,6 +416,7 @@ impl Mark {
             Self::List { .. } => "list",
             Self::Arrow { .. } => "arrow",
             Self::Seek { .. } => "seek",
+            Self::StockTable { .. } => "stock_table",
         }
     }
 }
@@ -457,8 +536,8 @@ pub struct ShopView {
 
 /// Builds Tactical HUD overlay marks for the currently active game screen.
 ///
-/// Acts as the central screen-guide dispatcher so sibling overlay screens (scrimmages, normal
-/// missions, commissions) plug into their own `Place` arms without touching other screens.
+/// Acts as the central screen-guide dispatcher so sibling overlay screens (scrimmages, bounties,
+/// normal missions, commissions) plug into their own `Place` arms without touching other screens.
 pub fn for_screen(
     snapshot: &Snapshot,
     place: Option<Place>,
@@ -466,6 +545,7 @@ pub fn for_screen(
     scrimmage: Option<&ScrimmageSeen>,
     commission: Option<&CommissionSeen>,
     mission: Option<&MissionSeen>,
+    bounty: Option<&BountySeen>,
 ) -> Vec<Mark> {
     if let Some(seen) = scrimmage {
         return for_scrimmage(seen, &snapshot.work.schools);
@@ -475,6 +555,9 @@ pub fn for_screen(
     }
     if let Some(seen) = mission {
         return for_mission(seen, snapshot.work.farm.as_ref());
+    }
+    if let Some(seen) = bounty {
+        return for_bounty(seen, &snapshot.work.bounties);
     }
     let Some(place) = place else {
         return Vec::new();
@@ -1175,6 +1258,111 @@ fn mission_reached_arrow(
         )
         .with_anchor(Anchor::Middle),
     )
+}
+
+/// Bottom-left placement budget for a 指名手配 (Bounty) Location Select material stock table
+/// in 1920x1080 reference coordinates (`Anchor::Middle`).
+const BOUNTY_TABLE_INSET_X: f32 = 8.0;
+const BOUNTY_TABLE_INSET_Y: f32 = 6.0;
+const BOUNTY_TABLE_TOP_MIN_INSET: f32 = 4.0;
+/// Minimum horizontal clearance kept left of a card's top-right location name.
+const BOUNTY_TITLE_CLEARANCE_X: f32 = 16.0;
+/// Preferred and minimum widths of a bounty stock table (`983.5 + 8 + 592 = 1583.5 <= 1600 - 16`).
+const BOUNTY_TABLE_MAX_WIDTH: f32 = 592.0;
+const BOUNTY_TABLE_MIN_WIDTH: f32 = 320.0;
+
+/// Formats one `HeldCell` into a `StockValue` matching the Work tab's `held_text` and
+/// `held_tone` semantics while rendering unread (`None`) counts muted instead of urgent red.
+fn stock_value(cell: &HeldCell) -> StockValue {
+    let unread = cell.held.is_none();
+    let role = if unread {
+        Role::Neutral
+    } else {
+        match view::held_tone(cell.held, cell.need) {
+            Some(Tone::Short) => Role::Urgent,
+            Some(Tone::Fair) => Role::Recommend,
+            Some(Tone::Enough) => Role::Good,
+            _ => Role::Neutral,
+        }
+    };
+    StockValue {
+        text: view::held_text(cell.held),
+        role,
+        unread,
+    }
+}
+
+/// Converts a `BountyRow` into compact `StockRow`s in Work-tab order (ooparts first, then
+/// schools with paired BD / tech note counts).
+fn bounty_stock_rows(row: &BountyRow) -> Vec<StockRow> {
+    let mut rows = Vec::with_capacity(row.ooparts.len() + row.schools.len());
+    for tiers in &row.ooparts {
+        let icon = tiers
+            .iter()
+            .rev()
+            .flatten()
+            .find(|cell| !cell.icon.is_empty())
+            .map(|cell| cell.icon.clone());
+        let cells = std::array::from_fn(|t| {
+            tiers[t].as_ref().map_or(StockCell::Empty, |cell| {
+                StockCell::Single(stock_value(cell))
+            })
+        });
+        rows.push(StockRow { icon, tiers: cells });
+    }
+    for school in &row.schools {
+        let icon = (!school.icon.is_empty()).then(|| school.icon.clone());
+        let cells = std::array::from_fn(|t| {
+            let left = school.bd[t].as_ref().map(stock_value);
+            let right = school.notes[t].as_ref().map(stock_value);
+            if left.is_none() && right.is_none() {
+                StockCell::Empty
+            } else {
+                StockCell::Pair { left, right }
+            }
+        });
+        rows.push(StockRow { icon, tiers: cells });
+    }
+    rows
+}
+
+/// Generates Tactical HUD `Mark::StockTable` overlays at the bottom-left of each visible
+/// 指名手配 (Bounty) Location Select card that has sufficient unclipped height to render
+/// cleanly inside its card without touching the top-right location title or neighboring cards.
+pub fn for_bounty(seen: &BountySeen, bounties: &[BountyRow]) -> Vec<Mark> {
+    let mut marks = Vec::with_capacity(seen.cards.len());
+    for card in &seen.cards {
+        let Some(row) = bounties
+            .iter()
+            .find(|b| view::place_name(&b.name) == card.name)
+        else {
+            continue;
+        };
+        let rows = bounty_stock_rows(row);
+        if rows.is_empty() {
+            continue;
+        }
+        let panel_h = stock_table_ref_height(rows.len());
+        let left = card.area.0 + BOUNTY_TABLE_INSET_X;
+        let bottom = card.area.3 - BOUNTY_TABLE_INSET_Y;
+        let top = bottom - panel_h;
+        let title_guard =
+            card.title_left_x.min(bounty::TITLE_SAFE_LEFT_X) - BOUNTY_TITLE_CLEARANCE_X;
+        let max_right = title_guard.min(card.area.2 - BOUNTY_TABLE_INSET_X);
+        let width = (max_right - left).min(BOUNTY_TABLE_MAX_WIDTH);
+        if width < BOUNTY_TABLE_MIN_WIDTH
+            || top < card.area.1 + BOUNTY_TABLE_TOP_MIN_INSET
+            || top < bounty::VIEWPORT_TOP
+            || bottom > bounty::VIEWPORT_BOTTOM
+        {
+            continue;
+        }
+        marks.push(
+            Mark::stock_table((left, bottom), width, Role::Recommend, rows)
+                .with_anchor(Anchor::Middle),
+        );
+    }
+    marks
 }
 
 #[cfg(test)]
@@ -2888,5 +3076,212 @@ mod tests {
                 .any(|m| matches!(m, Mark::Seek { .. })),
             "target stage within [min_visible, max_visible] must not emit vertical seek"
         );
+    }
+
+    fn held_cell(
+        id: i64,
+        icon: &str,
+        held: Option<crate::quantity::Count>,
+        need: Option<u64>,
+    ) -> HeldCell {
+        HeldCell {
+            id,
+            name: format!("item-{id}"),
+            icon: icon.to_owned(),
+            held,
+            need,
+        }
+    }
+
+    fn sample_bounty_row(name: &str, school_count: usize) -> BountyRow {
+        use crate::{kinds::SchoolMaterials, quantity::Count};
+        let oopart = |base: i64, icon: &str, spec: [(Option<Count>, Option<u64>); 4]| {
+            std::array::from_fn(|t| {
+                Some(held_cell(
+                    base + t as i64,
+                    &format!("{icon}_{t}"),
+                    spec[t].0,
+                    spec[t].1,
+                ))
+            })
+        };
+        let ooparts = vec![
+            oopart(
+                1,
+                "item_icon_material_phaistos",
+                [
+                    (None, Some(700)),
+                    (Some(Count::Exact(0)), Some(260)),
+                    (Some(Count::Exact(35)), Some(25)),
+                    (Some(Count::Thousands(12)), Some(45)),
+                ],
+            ),
+            oopart(
+                5,
+                "item_icon_material_mandragora",
+                [
+                    (Some(Count::Exact(9999)), None),
+                    (Some(Count::Exact(50)), Some(260)),
+                    (Some(Count::Exact(80)), Some(28)),
+                    (Some(Count::Exact(30)), Some(45)),
+                ],
+            ),
+        ];
+        let bd_spec = [
+            (Some(Count::Exact(0)), Some(30)),
+            (Some(Count::Exact(40)), Some(30)),
+            (Some(Count::Exact(100)), Some(30)),
+            (None, Some(8)),
+        ];
+        let note_spec = [
+            (Some(Count::Exact(1024)), Some(75)),
+            (Some(Count::Exact(100)), Some(75)),
+            (Some(Count::Exact(10)), Some(75)),
+            (Some(Count::Thousands(15)), Some(60)),
+        ];
+        let schools = (0..school_count)
+            .map(|i| SchoolMaterials {
+                name: format!("school-{i}"),
+                icon: "school_icon_gehenna".to_owned(),
+                bd: std::array::from_fn(|t| {
+                    Some(held_cell(
+                        100 + i as i64 * 10 + t as i64,
+                        "bd",
+                        bd_spec[t].0,
+                        bd_spec[t].1,
+                    ))
+                }),
+                notes: std::array::from_fn(|t| {
+                    Some(held_cell(
+                        200 + i as i64 * 10 + t as i64,
+                        "note",
+                        note_spec[t].0,
+                        note_spec[t].1,
+                    ))
+                }),
+            })
+            .collect();
+        BountyRow {
+            name: format!("指名手配：{name}"),
+            ooparts,
+            schools,
+        }
+    }
+
+    #[test]
+    fn for_bounty_emits_bottom_left_tables_and_skips_clipped_slivers() {
+        let bounties = vec![
+            sample_bounty_row("ハイウェイ", 2),
+            sample_bounty_row("道路", 3),
+            sample_bounty_row("屋敷", 3),
+        ];
+        let seen = BountySeen {
+            cards: vec![
+                bounty::LocationCard {
+                    index: 0,
+                    name: "ハイウェイ",
+                    area: (983.5, 233.0, 1860.5, 404.5),
+                    title_left_x: 1608.0,
+                },
+                bounty::LocationCard {
+                    index: 3,
+                    name: "道路",
+                    area: (983.5, 784.0, 1860.5, 955.5),
+                    title_left_x: 1735.0,
+                },
+                bounty::LocationCard {
+                    index: 4,
+                    name: "屋敷",
+                    area: (983.5, 968.0, 1860.5, 1035.0),
+                    title_left_x: 1735.0,
+                },
+            ],
+        };
+        let marks = for_bounty(&seen, &bounties);
+        assert_eq!(marks.len(), 2, "clipped 屋敷 sliver must be skipped");
+        assert_eq!(marks[0].kind_name(), "stock_table");
+
+        let Mark::StockTable {
+            bottom_left: (hl, hb),
+            width: hw,
+            rows: hrows,
+            anchor: ha,
+            ..
+        } = &marks[0]
+        else {
+            panic!("expected StockTable for ハイウェイ");
+        };
+        assert_eq!(*ha, Anchor::Middle);
+        assert_eq!(hrows.len(), 4);
+        assert!(hl + hw <= 1608.0 - BOUNTY_TITLE_CLEARANCE_X);
+        assert!(hb - stock_table_ref_height(hrows.len()) >= 233.0 + BOUNTY_TABLE_TOP_MIN_INSET);
+
+        let Mark::StockTable {
+            bottom_left: (dl, db),
+            width: dw,
+            rows: drows,
+            ..
+        } = &marks[1]
+        else {
+            panic!("expected StockTable for 道路");
+        };
+        assert_eq!(drows.len(), 5);
+        assert!(dl + dw < 1600.0);
+        assert!(db - stock_table_ref_height(drows.len()) >= 784.0 + BOUNTY_TABLE_TOP_MIN_INSET);
+    }
+
+    #[test]
+    fn for_bounty_formats_unread_zero_thousands_and_tones() {
+        let bounties = vec![sample_bounty_row("ハイウェイ", 2)];
+        let seen = BountySeen {
+            cards: vec![bounty::LocationCard {
+                index: 0,
+                name: "ハイウェイ",
+                area: (983.5, 233.0, 1860.5, 404.5),
+                title_left_x: 1608.0,
+            }],
+        };
+        let marks = for_bounty(&seen, &bounties);
+        let Mark::StockTable { rows, .. } = &marks[0] else {
+            panic!("expected StockTable");
+        };
+        assert_eq!(
+            rows[0].tiers,
+            [
+                StockCell::Single(StockValue {
+                    text: "—".to_owned(),
+                    role: Role::Neutral,
+                    unread: true,
+                }),
+                StockCell::Single(StockValue {
+                    text: "0".to_owned(),
+                    role: Role::Urgent,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "35".to_owned(),
+                    role: Role::Recommend,
+                    unread: false,
+                }),
+                StockCell::Single(StockValue {
+                    text: "12K".to_owned(),
+                    role: Role::Good,
+                    unread: false,
+                }),
+            ]
+        );
+        assert_eq!(
+            rows[1].tiers[0],
+            StockCell::Single(StockValue {
+                text: "9,999".to_owned(),
+                role: Role::Neutral,
+                unread: false,
+            })
+        );
+        assert_eq!(
+            rows[0].icon.as_deref(),
+            Some("item_icon_material_phaistos_3")
+        );
+        assert_eq!(rows[2].icon.as_deref(), Some("school_icon_gehenna"));
     }
 }

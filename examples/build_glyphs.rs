@@ -43,7 +43,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use aoi::{
-    campaign, credit,
+    bounty, campaign, credit,
     glyph::{
         self, Style,
         bank::{Bank, Group, Word, glyph_tile, join},
@@ -911,14 +911,44 @@ fn add_schedule(root: &Path) {
     });
 }
 
+/// Adds the 指名手配 (Bounty) Location Select card titles (`ハイウェイ` .. `屋敷`) from the
+/// `titles/shimeitehai.png` fixture, each word's id its place in `bounty::LOCATIONS`.
+fn bounty_words(bank: &mut Bank, open: &dyn Fn(&str) -> RgbImage) {
+    let image = open("titles/shimeitehai.png");
+    let cards = bounty::location_title_inks(&image);
+    assert_eq!(
+        cards.len(),
+        bounty::LOCATIONS.len(),
+        "titles/shimeitehai.png must expose all {} bounty location card titles",
+        bounty::LOCATIONS.len()
+    );
+    for (idx, ((_, ink), &name)) in cards.iter().zip(&bounty::LOCATIONS).enumerate() {
+        let word = entry(bank, idx as i64, name, ink)
+            .unwrap_or_else(|| panic!("bounty card title {name} has no ink"));
+        bank.index.bounties.push(word);
+    }
+}
+
+/// Adds to each bank kept the 指名手配 Location Select card titles it lacks.
+fn add_bounties(root: &Path) {
+    add_to_banks(root, &|bank, open| {
+        if !bank.index.bounties.is_empty() {
+            return Vec::new();
+        }
+        bounty_words(bank, open);
+        bank.index.bounties.iter().map(|w| w.text.clone()).collect()
+    });
+}
+
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let arg = std::env::args().nth(1).expect(
-        "usage: build_glyphs <folder of the fonts> | build_glyphs titles | build_glyphs schedule",
+        "usage: build_glyphs <folder of the fonts> | build_glyphs titles | build_glyphs schedule | build_glyphs bounties",
     );
     match arg.as_str() {
         "titles" => return add_titles(root),
         "schedule" => return add_schedule(root),
+        "bounties" => return add_bounties(root),
         _ => {}
     }
     let fonts = std::path::PathBuf::from(arg);
@@ -972,6 +1002,7 @@ fn main() {
             dark_digits_and_shops(&mut cuts, names_to, &credits, &shops, &open);
             titles(names_to, &title_labels, &open);
             schedule_words(names_to, &schedule_labels, &open);
+            bounty_words(names_to, &open);
             take_scaled_card_digits(&mut cuts, &at_window, &cards(&shops, &open));
         }
         stream_styles(&mut cuts, &labels, &levels, &dir, width);

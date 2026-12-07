@@ -67,6 +67,9 @@ pub struct Index {
     pub locations: Vec<Word>,
     #[serde(default)]
     pub rooms: Vec<Word>,
+    /// The 指名手配 (Bounty) Location Select card titles (`ハイウェイ` .. `屋敷`, see `bounty`).
+    #[serde(default)]
+    pub bounties: Vec<Word>,
 }
 
 /// A word as `word::compare` takes it: what it stands for and how it reads,
@@ -187,6 +190,7 @@ impl Bank {
             + words(&self.index.campaign)
             + words(&self.index.locations)
             + words(&self.index.rooms)
+            + words(&self.index.bounties)
     }
 
     /// The text styles' references (see `Fonts`).
