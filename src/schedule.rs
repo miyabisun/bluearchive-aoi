@@ -15,8 +15,10 @@ use crate::{
         bank::{Bank, Word},
         word::{self, Ink},
     },
+    guide::{Area as RefArea, Viewport},
     screen::{self, Anchor},
     student::{self, Area},
+    title,
 };
 
 /// The title of the schedule's list of locations, the name the work tab's
@@ -264,14 +266,553 @@ pub fn first_room_in_crop(crop: &RgbImage, u: f32, glyphs: &Bank) -> Option<&'st
     told(&ink, &glyphs.index.rooms, glyphs)
 }
 
+/// Observed state of a スケジュール (Schedule) Location Select screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleSeen {
+    /// Currently visible Location Select cards ordered top-to-bottom.
+    pub cards: Vec<ScheduleCard>,
+}
+
+/// One visible location card on the スケジュール Location Select screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleCard {
+    /// Index into `LOCATIONS` (`0..12`).
+    pub index: usize,
+    /// Exact location name (e.g. `"ゲヘナ学園・中央区"`).
+    pub name: &'static str,
+    /// School whose BDs and tech notes this location drops, or `None` for shared areas.
+    pub school: Option<&'static str>,
+    /// Visible card rectangle `(left, top, right, bottom)` in 1920x1080 reference coordinates
+    /// (`Anchor::Middle`), clipped to the scroll viewport.
+    pub area: RefArea,
+}
+
+/// Right-hand panel region kept by `mask_fixture` for schedule list fixtures (covers the
+/// `Location Select` header band and the full scrollable location list).
+pub const RIGHT_PANEL: Area = Area {
+    from_right: false,
+    x: (0.875, 1.770),
+    y: (0.105, 0.975),
+    anchor: Anchor::Middle,
+};
+
+/// Left edge (`x`) of every Schedule Location Select card in 1920x1080 reference coordinates.
+/// Measured on 2026-12-07 live capture (`2354x1324`).
+pub const CARD_LEFT: f32 = 978.0;
+
+/// Nominal right edge (`x`) of every Schedule Location Select card in 1920x1080 reference
+/// coordinates.
+pub const CARD_RIGHT_NOMINAL: f32 = 1850.0;
+
+/// Vertical divider between the card's left map illustration (`978..1702`) and right `REWARD`
+/// panel (`1702..1850`) in 1920x1080 reference coordinates.
+pub const REWARD_DIVIDER_X: f32 = 1702.0;
+
+/// Nominal unclipped height of a Schedule Location Select card in 1920x1080 reference
+/// coordinates (`148..149 px` with `10.5..11.5 px` inter-card gaps).
+pub const NOMINAL_CARD_H: f32 = 148.5;
+
+/// Vertical clearance below a card's true top reserved for the `RANK` box and location name
+/// (`dy = 12..52` measured on `2354x1324`). Overlays placed below this never cover the title.
+pub const NAME_BAND_BOTTOM_DY: f32 = 54.0;
+
+/// Scroll viewport vertical bounds inside the right panel (`Anchor::Middle`, 1920x1080 ref px).
+pub const VIEWPORT_TOP: f32 = 204.0;
+pub const VIEWPORT_BOTTOM: f32 = 1030.0;
+
+/// Bright sky-white `Location Select` header strip above the scrollable card list.
+const HEADER_BG: RefArea = (965.0, 120.0, 1855.0, 195.0);
+const HEADER_BRIGHT_MIN: f32 = 0.55;
+/// Blue italic `"Location Select"` header text region inside the right panel.
+const HEADER_TITLE: RefArea = (980.0, 134.0, 1335.0, 184.0);
+const HEADER_BLUE_MIN: f32 = 0.08;
+
+/// Pure-white columns inside each card's `REWARD` section that span the full card height cleanly
+/// without intersecting the `REWARD` text or reward icon.
+const REWARD_LEFT_WHITE_X: (f32, f32) = (1707.0, 1715.0);
+const REWARD_RIGHT_WHITE_X: (f32, f32) = (1833.0, 1844.0);
+
+/// Horizontal search span for a card's `RANK` box + location name in 1920x1080 ref px.
+const CARD_NAME_X: (f32, f32) = (986.0, 1696.0);
+const CARD_NAME_DY_MIN: f32 = 8.0;
+const CARD_NAME_DY_MAX: f32 = 55.0;
+/// Maximum horizontal whitespace gap inside a location name before cutting off trailing
+/// background map artwork (`・` gaps measure `14.7 px`; artwork starts `>= 93 px` past text).
+const CARD_NAME_MAX_GAP_REF: f32 = 34.0;
+/// Acceptable vertical inter-card gap in 1920x1080 ref px (nominal `10.5..11.5 px`).
+const CARD_GAP_RANGE: (f32, f32) = (4.0, 22.0);
+/// Slightly relaxed word distance ceiling for Location Select cards whose map artwork sits
+/// behind the right half of the name band (chosen-screen bank words match within `~12..25`).
+const LIST_MEAN_MAX: f32 = 34.0;
+
+/// Screen areas inspected by schedule list recognition (used by fixture masking tools).
+pub fn list_areas() -> Vec<Area> {
+    vec![title::AREA, RIGHT_PANEL]
+}
+
+/// Reads the スケジュール Location Select screen from a normalized frame, first verifying that
+/// the top-left title reads `"スケジュール"`.
+pub fn read_list(image: &RgbImage, glyphs: &Bank) -> Option<ScheduleSeen> {
+    if title::read_raw(image, glyphs) != Some(TITLE) {
+        return None;
+    }
+    read_list_after_title(image, glyphs)
+}
+
+/// Reads the スケジュール Location Select screen from a normalized frame whose top-left title
+/// has already been verified as `"スケジュール"`.
+///
+/// Returns `None` on dimmed modal dialogs (such as `チケット情報`), `"スケジュールを選択"`,
+/// or any screen where fewer than 2 consecutive location cards can be verified via OCR.
+pub fn read_list_after_title(image: &RgbImage, glyphs: &Bank) -> Option<ScheduleSeen> {
+    if glyphs.index.locations.is_empty() {
+        return None;
+    }
+    let vp = Viewport::new(image.width(), image.height())?;
+    if !has_location_header(image, &vp) {
+        return None;
+    }
+
+    let raw_cards = detect_card_strips(image, &vp);
+    if raw_cards.is_empty() {
+        return None;
+    }
+
+    let mut matched: Vec<Option<usize>> = Vec::with_capacity(raw_cards.len());
+    for &area in &raw_cards {
+        let ocr = extract_card_name_ink(image, &vp, area)
+            .and_then(|ink| match_list_location(&ink, glyphs));
+        matched.push(ocr);
+    }
+
+    resolve_cards(&raw_cards, &matched).map(|cards| ScheduleSeen { cards })
+}
+
+/// Extracts `(card_area, name_ink)` for each detected schedule list card in `image` (used by
+/// `examples/mask_fixture.rs` so masking verification shares the exact extraction path).
+pub fn list_name_inks(image: &RgbImage) -> Vec<(RefArea, Ink)> {
+    let Some(vp) = Viewport::new(image.width(), image.height()) else {
+        return Vec::new();
+    };
+    if !has_location_header(image, &vp) {
+        return Vec::new();
+    }
+    detect_card_strips(image, &vp)
+        .into_iter()
+        .filter_map(|area| Some((area, extract_card_name_ink(image, &vp, area)?)))
+        .collect()
+}
+
+/// Whether `c` is the bright neutral off-white card surface of a Schedule Location Select card.
+#[inline]
+fn is_card_white([r, g, b]: [u8; 3]) -> bool {
+    r >= 220 && g >= 220 && b >= 220 && r.max(g).max(b) - r.min(g).min(b) <= 30
+}
+
+/// Whether `c` is the bright light-sky / off-white background of the Location Select header.
+#[inline]
+fn is_header_bright(c: [u8; 3]) -> bool {
+    student::luminance(c) >= 195.0
+}
+
+/// Whether `c` is the saturated blue ink of the `"Location Select"` header heading.
+#[inline]
+fn is_header_blue([r, g, b]: [u8; 3]) -> bool {
+    b >= 115 && r < 115 && b > r + 35 && g < 165
+}
+
+/// Dark navy-grey ink of a card's `RANK` box and location name (rejects lighter pastel map lines).
+#[inline]
+fn is_card_name_dark(c: [u8; 3]) -> bool {
+    student::luminance(c) < 118.0
+}
+
+fn ref_to_px(vp: &Viewport, area: RefArea, anchor: Anchor) -> Option<(u32, u32, u32, u32)> {
+    let (x0, y0, x1, y1) = vp.area(area, anchor);
+    let ix0 = x0.round().clamp(0.0, vp.width as f32) as u32;
+    let iy0 = y0.round().clamp(0.0, vp.height as f32) as u32;
+    let ix1 = x1.round().clamp(0.0, vp.width as f32) as u32;
+    let iy1 = y1.round().clamp(0.0, vp.height as f32) as u32;
+    (ix0 < ix1 && iy0 < iy1).then_some((ix0, iy0, ix1, iy1))
+}
+
+fn area_share(
+    image: &RgbImage,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    pred: fn([u8; 3]) -> bool,
+) -> f32 {
+    let x1 = x1.min(image.width());
+    let y1 = y1.min(image.height());
+    if x0 >= x1 || y0 >= y1 {
+        return 0.0;
+    }
+    let mut hits = 0u64;
+    let total = u64::from(x1 - x0) * u64::from(y1 - y0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if pred(image.get_pixel(x, y).0) {
+                hits += 1;
+            }
+        }
+    }
+    hits as f32 / total as f32
+}
+
+fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
+    let Some(bg_px) = ref_to_px(vp, HEADER_BG, Anchor::Middle) else {
+        return false;
+    };
+    let Some(title_px) = ref_to_px(vp, HEADER_TITLE, Anchor::Middle) else {
+        return false;
+    };
+    area_share(image, bg_px, is_header_bright) >= HEADER_BRIGHT_MIN
+        && area_share(image, title_px, is_header_blue) >= HEADER_BLUE_MIN
+}
+
+/// Scans the pure-white `REWARD` left margin inside the scroll viewport to locate all visible
+/// Schedule Location Select cards ordered top-to-bottom.
+fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
+    let Some((mx0, my0, mx1, my1)) = ref_to_px(
+        vp,
+        (
+            REWARD_LEFT_WHITE_X.0,
+            VIEWPORT_TOP,
+            REWARD_LEFT_WHITE_X.1,
+            VIEWPORT_BOTTOM,
+        ),
+        Anchor::Middle,
+    ) else {
+        return Vec::new();
+    };
+    let strip_w = (mx1 - mx0) as f32;
+    let mut white_rows = Vec::with_capacity((my1 - my0) as usize);
+    for y in my0..my1 {
+        let mut hits = 0u32;
+        for x in mx0..mx1 {
+            if is_card_white(image.get_pixel(x, y).0) {
+                hits += 1;
+            }
+        }
+        white_rows.push(hits as f32 >= strip_w * 0.75);
+    }
+
+    let mut cards = Vec::new();
+    for (run_top, run_bot) in word::runs(white_rows) {
+        let py0 = my0 + run_top as u32;
+        let py1 = my0 + run_bot as u32 + 1;
+        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Middle);
+        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Middle);
+        let h = bottom - top;
+        if !(20.0..=170.0).contains(&h) {
+            continue;
+        }
+        // Confirm the far-right REWARD margin is also bright white card background (rejects
+        // non-schedule panels and dimmed overlays).
+        let right_margin = (
+            REWARD_RIGHT_WHITE_X.0,
+            top + 4.0,
+            REWARD_RIGHT_WHITE_X.1,
+            (bottom - 4.0).max(top + 5.0),
+        );
+        let Some(right_px) = ref_to_px(vp, right_margin, Anchor::Middle) else {
+            continue;
+        };
+        if area_share(image, right_px, is_card_white) < 0.70 {
+            continue;
+        }
+        cards.push((CARD_LEFT, top, CARD_RIGHT_NOMINAL, bottom));
+    }
+    cards
+}
+
+/// Finds the horizontal span `(first, last)` of the location name immediately following the
+/// `RANK` box, stopping before any wide gap (`> max_gap`) that separates the text from trailing
+/// map artwork on the right side of the card.
+pub fn card_name_after_box(
+    rows: &[Vec<bool>],
+    wide: usize,
+    tall: usize,
+    max_gap: usize,
+) -> Option<(usize, usize)> {
+    let width = rows.first()?.len();
+    let runs = word::runs((0..width).map(|x| rows.iter().any(|row| row[x])));
+    let &(box_first, box_last) = runs.first()?;
+    let on = |row: &Vec<bool>| row[box_first..=box_last].iter().filter(|&&on| on).count();
+    let dark: Vec<usize> = rows.iter().map(on).collect();
+    let top = dark.iter().position(|&n| n > 0)?;
+    let height = dark.iter().rposition(|&n| n > 0)? - top + 1;
+    let size = (box_last - box_first + 1) * height;
+    let filled = dark.iter().sum::<usize>() as f32 >= BOX_FILL * size as f32;
+    if box_last - box_first + 1 < wide || height < tall || !filled {
+        return None;
+    }
+    let &(name_first, mut name_last) = runs.get(1)?;
+    for &(start, end) in runs.iter().skip(2) {
+        if start.saturating_sub(name_last) > max_gap {
+            break;
+        }
+        name_last = end;
+    }
+    Some((name_first, name_last))
+}
+
+/// Extracts the dark ink of a Location Select card's location name (right of its `RANK` box),
+/// returning `None` if the top title band is clipped off or empty.
+fn extract_card_name_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Option<Ink> {
+    let (_, top, _, bottom) = card;
+    let height = bottom - top;
+    if height < 50.0 {
+        return None;
+    }
+    let top_clipped = top <= VIEWPORT_TOP + 6.0 && bottom < VIEWPORT_BOTTOM - 4.0;
+    let true_top = if top_clipped {
+        bottom - NOMINAL_CARD_H
+    } else {
+        top
+    };
+    if true_top + 12.0 < top {
+        return None;
+    }
+    let y0 = (true_top + CARD_NAME_DY_MIN).max(top + 2.0);
+    let y1 = (true_top + CARD_NAME_DY_MAX).min(bottom - 1.0);
+    if y1 - y0 < 30.0 {
+        return None;
+    }
+    let (x0, py0, x1, py1) = ref_to_px(vp, (CARD_NAME_X.0, y0, CARD_NAME_X.1, y1), Anchor::Middle)?;
+    let unit = vp.unit;
+    let px = |units: f32| (units * unit).round().max(1.0) as usize;
+    let max_gap = (CARD_NAME_MAX_GAP_REF * vp.scale).round().max(8.0) as usize;
+    let grid: Vec<Vec<bool>> = (py0..py1)
+        .map(|y| {
+            (x0..x1)
+                .map(|x| is_card_name_dark(image.get_pixel(x, y).0))
+                .collect()
+        })
+        .collect();
+    let (first, last) = card_name_after_box(&grid, px(BOX), px(BOX_TALL), max_gap)?;
+    let room = (ROOM * unit).round() as u32;
+    let left = (x0 + first as u32).saturating_sub(room).max(x0);
+    let right = (x0 + last as u32 + 1 + room).min(x1);
+    let speck = (SPECK * unit * unit).round().max(1.0) as usize;
+    let ink = Ink::parts(image, (left, py0, right, py1), is_card_name_dark, speck);
+    let (ink_left, ink_right, ink_top, ink_bottom) = ink.bounds()?;
+    let bw = (ink_right - ink_left) as f32 / vp.scale;
+    let bh = (ink_bottom - ink_top) as f32 / vp.scale;
+    if !(18.0..=44.0).contains(&bh) || !(60.0..=540.0).contains(&bw) {
+        return None;
+    }
+    Some(ink)
+}
+
+/// Matches a card's extracted location-name `ink` against `glyphs.index.locations`, returning
+/// the index into `LOCATIONS` (`0..12`) when the nearest word lies within `LIST_MEAN_MAX`.
+fn match_list_location(ink: &Ink, glyphs: &Bank) -> Option<usize> {
+    let none = std::collections::BTreeMap::new();
+    let named = word::nearest(
+        ink,
+        &glyphs.index.locations,
+        &glyphs.tiles,
+        &none,
+        f32::INFINITY,
+    )?;
+    let (mean, _) = word::compare(ink, named, &glyphs.tiles, &none)?;
+    let idx = usize::try_from(named.id).ok()?;
+    (idx < LOCATIONS.len() && mean <= LIST_MEAN_MAX).then_some(idx)
+}
+
+/// Pure sequence validator: accepts screens with at least 2 OCR-verified location cards in
+/// strictly increasing `LOCATIONS` order (`next_loc > prev_loc`) whose adjacent consecutive pairs
+/// satisfy `CARD_GAP_RANGE`.
+///
+/// Using strict monotonic order (rather than requiring every card to be `prev + 1`) keeps
+/// verification accurate even on accounts with locked middle locations or an isolated single-card
+/// OCR miss, while still rejecting single-card false hits, reversed matches, and invalid gaps.
+///
+/// Deterministic recovery fills:
+/// - One top-clipped card directly above the first verified card (`top <= VIEWPORT_TOP + 6.0`
+///   with valid inter-card gap and `first_loc >= 1`) as `LOCATIONS[first_loc - 1]`.
+/// - One isolated unOCR'd card strictly between two verified cards `(loc_a, loc_a + 2)` when both
+///   adjacent gaps lie inside `CARD_GAP_RANGE` as `LOCATIONS[loc_a + 1]`.
+fn resolve_cards(raw_cards: &[RefArea], ocr: &[Option<usize>]) -> Option<Vec<ScheduleCard>> {
+    if raw_cards.len() != ocr.len() || raw_cards.len() < 2 {
+        return None;
+    }
+
+    let verified: Vec<(usize, usize)> = ocr
+        .iter()
+        .enumerate()
+        .filter_map(|(raw_i, &loc)| Some((raw_i, loc?)))
+        .collect();
+    if verified.len() < 2 {
+        return None;
+    }
+
+    // Longest strictly increasing verified chain whose geometrically adjacent consecutive pairs
+    // obey `CARD_GAP_RANGE` and whose vertical spacing never contradicts `loc_diff`.
+    let n = verified.len();
+    let mut best_len = vec![1usize; n];
+    let mut prev_node = vec![None::<usize>; n];
+    for i in 0..n {
+        let (ri, li) = verified[i];
+        for j in 0..i {
+            let (rj, lj) = verified[j];
+            if li <= lj {
+                continue;
+            }
+            let raw_step = ri - rj;
+            let loc_step = li - lj;
+            // Two directly adjacent detected strips claiming consecutive locations must have a
+            // normal inter-card gap (rejects false matches separated by non-card space).
+            if raw_step == 1 && loc_step == 1 {
+                let gap = raw_cards[ri].1 - raw_cards[rj].3;
+                if !(CARD_GAP_RANGE.0..=CARD_GAP_RANGE.1).contains(&gap) {
+                    continue;
+                }
+            }
+            if best_len[j] + 1 > best_len[i] {
+                best_len[i] = best_len[j] + 1;
+                prev_node[i] = Some(j);
+            }
+        }
+    }
+
+    let (mut tail, &max_len) = best_len.iter().enumerate().max_by_key(|&(_, len)| len)?;
+    if max_len < 2 {
+        return None;
+    }
+
+    let mut chain = Vec::with_capacity(max_len);
+    loop {
+        chain.push(verified[tail]);
+        let Some(prev) = prev_node[tail] else {
+            break;
+        };
+        tail = prev;
+    }
+    chain.reverse();
+
+    let mut resolved = Vec::with_capacity(chain.len() + 2);
+
+    // Deterministically include one top-clipped predecessor directly above the first verified card.
+    if let Some(&(first_raw, first_loc)) = chain.first()
+        && first_raw == 1
+        && ocr[0].is_none()
+        && first_loc >= 1
+    {
+        let top_card = raw_cards[0];
+        let gap = raw_cards[1].1 - top_card.3;
+        let top_clipped = top_card.1 <= VIEWPORT_TOP + 6.0;
+        if top_clipped && (CARD_GAP_RANGE.0..=CARD_GAP_RANGE.1).contains(&gap) {
+            let loc = first_loc - 1;
+            resolved.push(ScheduleCard {
+                index: loc,
+                name: LOCATIONS[loc].name,
+                school: LOCATIONS[loc].school,
+                area: top_card,
+            });
+        }
+    }
+
+    for (pos, &(raw_idx, loc)) in chain.iter().enumerate() {
+        if pos > 0 {
+            let (prev_raw, prev_loc) = chain[pos - 1];
+            if raw_idx == prev_raw + 2 && loc == prev_loc + 2 {
+                let mid_idx = prev_raw + 1;
+                let gap_before = raw_cards[mid_idx].1 - raw_cards[prev_raw].3;
+                let gap_after = raw_cards[raw_idx].1 - raw_cards[mid_idx].3;
+                if (CARD_GAP_RANGE.0..=CARD_GAP_RANGE.1).contains(&gap_before)
+                    && (CARD_GAP_RANGE.0..=CARD_GAP_RANGE.1).contains(&gap_after)
+                {
+                    let mid_loc = prev_loc + 1;
+                    resolved.push(ScheduleCard {
+                        index: mid_loc,
+                        name: LOCATIONS[mid_loc].name,
+                        school: LOCATIONS[mid_loc].school,
+                        area: raw_cards[mid_idx],
+                    });
+                }
+            }
+        }
+        resolved.push(ScheduleCard {
+            index: loc,
+            name: LOCATIONS[loc].name,
+            school: LOCATIONS[loc].school,
+            area: raw_cards[raw_idx],
+        });
+    }
+
+    (!resolved.is_empty()).then_some(resolved)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{after_box, first_line};
+    use std::path::Path;
+
+    use image::{Rgb, imageops};
+
+    use super::*;
+    use crate::{Recognizer, screen};
 
     fn grid(rows: &[&str]) -> Vec<Vec<bool>> {
         rows.iter()
             .map(|row| row.chars().map(|c| c == '#').collect())
             .collect()
+    }
+
+    fn fixtures_dir() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+    }
+
+    fn open_norm(rel: &str) -> RgbImage {
+        let raw = image::open(fixtures_dir().join(rel))
+            .unwrap_or_else(|e| panic!("fixture {rel} opens: {e}"))
+            .to_rgb8();
+        screen::normalize(&raw).into_owned()
+    }
+
+    /// Embeds a 16:9 image inside a taller surface (4:3 or 16:10) matching Blue Archive's
+    /// `Anchor::Top` top bar and `Anchor::Middle` right panel placement.
+    fn place_on_canvas(src_16x9: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
+        let vp = Viewport::new(target_w, target_h).expect("valid target viewport");
+        let drawn_w = ((vp.unit * (16.0 / 9.0)).round() as u32).min(target_w);
+        let drawn_h = (vp.unit.round() as u32).min(target_h);
+        let scaled = imageops::resize(src_16x9, drawn_w, drawn_h, imageops::FilterType::Triangle);
+        let ox = (target_w - drawn_w) / 2;
+        let top_strip_h = (0.08 * vp.unit).round() as u32;
+        let mid_oy = (target_h - drawn_h) / 2;
+        let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb([18, 28, 44]));
+        for y in 0..drawn_h {
+            let dst_y = if y < top_strip_h { y } else { mid_oy + y };
+            if dst_y < target_h {
+                for x in 0..drawn_w {
+                    if ox + x < target_w {
+                        canvas.put_pixel(ox + x, dst_y, *scaled.get_pixel(x, y));
+                    }
+                }
+            }
+        }
+        canvas
+    }
+
+    /// Shifts the Location Select scroll viewport upward by `shift_y` px on a 1920x1080 frame
+    /// so the top card's `RANK` + name band scrolls above `VIEWPORT_TOP` while the remaining
+    /// cards stay intact.
+    fn shift_scroll_up_1080p(raw_fixture: &RgbImage, shift_y: u32) -> RgbImage {
+        let base = imageops::resize(raw_fixture, 1920, 1080, imageops::FilterType::Triangle);
+        let mut out = base.clone();
+        let vp_top = 205u32;
+        let vp_bot = 1028u32;
+        for y in vp_top..vp_bot {
+            let src_y = y + shift_y;
+            for x in 974..1856 {
+                if src_y < vp_bot {
+                    out.put_pixel(x, y, *base.get_pixel(x, src_y));
+                } else {
+                    out.put_pixel(x, y, *base.get_pixel(x, 200));
+                }
+            }
+        }
+        out
     }
 
     #[test]
@@ -292,6 +833,434 @@ mod tests {
             ".######..#...#.#.",
         ]);
         assert_eq!(after_box(&one_digit, 5, 4), Some((9, 15)));
+    }
+
+    #[test]
+    fn card_name_after_box_stops_before_trailing_map_artwork_gap() {
+        // RANK box (cols 1..=8), gap, letters (cols 11..=17), wide gap (6 cols), map artwork (cols 24..=27).
+        let with_art = grid(&[
+            ".########..#..##.#......####.",
+            ".#.##.#.#..#..#..#......#..#.",
+            ".########..##.##.#......####.",
+            ".########..#...#.#......####.",
+        ]);
+        assert_eq!(card_name_after_box(&with_art, 5, 4, 4), Some((11, 17)));
+        // Internal dot/middot gap within max_gap stays included.
+        assert_eq!(card_name_after_box(&with_art, 5, 4, 7), Some((11, 27)));
+    }
+
+    #[test]
+    fn resolve_cards_accepts_consecutive_sequence_and_top_clipped_predecessor() {
+        let cards = vec![
+            (CARD_LEFT, 206.0, CARD_RIGHT_NOMINAL, 285.0),
+            (CARD_LEFT, 296.0, CARD_RIGHT_NOMINAL, 444.5),
+            (CARD_LEFT, 455.5, CARD_RIGHT_NOMINAL, 604.0),
+            (CARD_LEFT, 615.0, CARD_RIGHT_NOMINAL, 763.5),
+        ];
+        let ocr = vec![None, Some(2), Some(3), Some(4)];
+        let resolved = resolve_cards(&cards, &ocr).expect("valid scrolled sequence");
+        let names: Vec<&str> = resolved.iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "シャーレ居住区",
+                "ゲヘナ学園・中央区",
+                "アビドス高等学校",
+                "ミレニアム・スタディーエリア",
+            ]
+        );
+        assert_eq!(resolved[0].school, None);
+        assert_eq!(resolved[1].school, Some("ゲヘナ"));
+        assert_eq!(resolved[2].school, Some("アビドス"));
+        assert_eq!(resolved[3].school, Some("ミレニアム"));
+    }
+
+    #[test]
+    fn resolve_cards_handles_unlocked_subsets_and_isolated_middle_ocr_miss() {
+        // Unlocked subset (locked location 6 omitted): 5 -> 7 -> 9 stays valid.
+        let subset_cards = vec![
+            (CARD_LEFT, 209.0, CARD_RIGHT_NOMINAL, 357.5),
+            (CARD_LEFT, 368.5, CARD_RIGHT_NOMINAL, 517.0),
+            (CARD_LEFT, 528.0, CARD_RIGHT_NOMINAL, 676.5),
+        ];
+        let subset = resolve_cards(&subset_cards, &[Some(5), Some(7), Some(9)])
+            .expect("strictly increasing unlocked subset is accepted");
+        let subset_names: Vec<&str> = subset.iter().map(|c| c.name).collect();
+        assert_eq!(
+            subset_names,
+            vec!["トリニティ・スクエア", "百鬼夜行中心部", "山海経中央特区"]
+        );
+
+        // Isolated middle OCR miss between loc 6 and loc 8 recovers loc 7 deterministically.
+        let five_cards = vec![
+            (CARD_LEFT, 209.0, CARD_RIGHT_NOMINAL, 357.5),
+            (CARD_LEFT, 368.5, CARD_RIGHT_NOMINAL, 517.0),
+            (CARD_LEFT, 528.0, CARD_RIGHT_NOMINAL, 676.5),
+            (CARD_LEFT, 687.5, CARD_RIGHT_NOMINAL, 836.0),
+            (CARD_LEFT, 847.0, CARD_RIGHT_NOMINAL, 995.5),
+        ];
+        let recovered = resolve_cards(&five_cards, &[Some(5), Some(6), None, Some(8), Some(9)])
+            .expect("isolated middle OCR miss recovers deterministically");
+        let rec_ids: Vec<usize> = recovered.iter().map(|c| c.index).collect();
+        assert_eq!(rec_ids, vec![5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn resolve_cards_rejects_single_reversed_duplicate_or_wide_gap() {
+        let cards = vec![
+            (CARD_LEFT, 209.0, CARD_RIGHT_NOMINAL, 357.5),
+            (CARD_LEFT, 368.5, CARD_RIGHT_NOMINAL, 517.0),
+        ];
+        assert_eq!(resolve_cards(&cards, &[Some(2), None]), None);
+        assert_eq!(resolve_cards(&cards, &[Some(4), Some(2)]), None);
+        assert_eq!(resolve_cards(&cards, &[Some(2), Some(2)]), None);
+        let far = vec![
+            (CARD_LEFT, 209.0, CARD_RIGHT_NOMINAL, 357.5),
+            (CARD_LEFT, 410.0, CARD_RIGHT_NOMINAL, 558.5),
+        ];
+        assert_eq!(resolve_cards(&far, &[Some(2), Some(3)]), None);
+    }
+
+    #[test]
+    fn real_schedule_fixture_detects_visible_locations_across_resolutions_and_aspects() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("titles/schedule.png"))
+            .expect("schedule fixture opens")
+            .to_rgb8();
+        let expected = vec![
+            "シャーレオフィス",
+            "シャーレ居住区",
+            "ゲヘナ学園・中央区",
+            "アビドス高等学校",
+            "ミレニアム・スタディーエリア",
+        ];
+
+        for width in [2354u32, 2222, 2100, 1920, 1760, 1600, 1550, 1500] {
+            let scaled = if width == raw.width() {
+                raw.clone()
+            } else {
+                let h =
+                    ((raw.height() as f32) * (width as f32 / raw.width() as f32)).round() as u32;
+                imageops::resize(&raw, width, h, imageops::FilterType::Triangle)
+            };
+            let norm = screen::normalize(&scaled);
+            let seen = rec
+                .read_schedule_list(&norm)
+                .unwrap_or_else(|| panic!("schedule at width {width} must read"));
+            let names: Vec<&str> = seen.cards.iter().map(|c| c.name).collect();
+            assert_eq!(names, expected, "width {width} must read all 5 cards");
+        }
+
+        for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
+            let canvas = place_on_canvas(&raw, w, h);
+            let norm = screen::normalize(&canvas);
+            let seen = rec
+                .read_schedule_list(&norm)
+                .unwrap_or_else(|| panic!("schedule at {w}x{h} must read"));
+            let names: Vec<&str> = seen.cards.iter().map(|c| c.name).collect();
+            assert_eq!(names, expected, "{w}x{h} must read all 5 cards");
+        }
+    }
+
+    #[test]
+    fn scrolled_top_clipped_schedule_resolves_predecessor_and_rejects_dimmed_and_other_screens() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("titles/schedule.png"))
+            .expect("schedule fixture opens")
+            .to_rgb8();
+
+        // Scroll up by 60 px so シャーレオフィス's RANK/name band is clipped off at the top,
+        // while its lower body (~92 px) remains visible above シャーレ居住区..ミレニアム.
+        let scrolled = shift_scroll_up_1080p(&raw, 60);
+        let seen = rec
+            .read_schedule_list(&scrolled)
+            .expect("top-clipped schedule scroll frame reads");
+        let names: Vec<&str> = seen.cards.iter().map(|c| c.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "シャーレオフィス",
+                "シャーレ居住区",
+                "ゲヘナ学園・中央区",
+                "アビドス高等学校",
+                "ミレニアム・スタディーエリア",
+            ]
+        );
+
+        // Dimmed modal over the schedule screen must return None.
+        let mut dimmed = screen::normalize(&raw).into_owned();
+        for px in dimmed.pixels_mut() {
+            px.0 = px.0.map(|c| ((f32::from(c) * 0.35).round()) as u8);
+        }
+        assert_eq!(
+            rec.read_schedule_list(&dimmed),
+            None,
+            "dimmed schedule modal must be rejected"
+        );
+
+        // Chosen-location screen, room dialogs, and sibling screens must never match.
+        for rel in [
+            "titles/schedule-chosen.png",
+            "schedule/chosen-abydos.png",
+            "schedule/rooms-gehenna.png",
+            "titles/shimeitehai.png",
+            "titles/gakuen-koryukai.png",
+            "titles/tokubetsu.png",
+            "titles/ninmu-normal.png",
+            "other/home.png",
+        ] {
+            let norm = open_norm(rel);
+            assert_eq!(
+                rec.read_schedule_list(&norm),
+                None,
+                "non-schedule-list fixture {rel} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn realistic_schools(rec: &Recognizer) -> Vec<crate::kinds::SchoolMaterials> {
+        use crate::quantity::Count;
+        let skeleton = rec.kinds(&[], &[]).schools;
+        let mut held = std::collections::HashMap::new();
+        let cycle = [
+            Count::Exact(12),
+            Count::Exact(45),
+            Count::Exact(128),
+            Count::Exact(0),
+            Count::Exact(677),
+            Count::Exact(1_420),
+            Count::Thousands(12),
+        ];
+        let mut idx = 0usize;
+        for sc in &skeleton {
+            for cell in sc.bd.iter().chain(&sc.notes).flatten() {
+                held.insert(cell.id, cycle[idx % cycle.len()]);
+                idx += 1;
+            }
+        }
+        let rows: Vec<crate::Row> = held
+            .into_iter()
+            .map(|(id, count)| crate::Row {
+                id,
+                name: String::new(),
+                icon: String::new(),
+                tier: None,
+                count,
+                rarity: None,
+                eleph: false,
+            })
+            .collect();
+        rec.kinds(&rows, &[]).schools
+    }
+
+    #[cfg(windows)]
+    fn edge_case_schools(rec: &Recognizer) -> Vec<crate::kinds::SchoolMaterials> {
+        use crate::quantity::Count;
+        let mut schools = rec.kinds(&[], &[]).schools;
+        let bd_pat: [Option<Count>; 3] = [None, Some(Count::Exact(0)), Some(Count::Exact(18))];
+        let note_pat: [Option<Count>; 3] = [
+            Some(Count::Exact(9_999)),
+            Some(Count::Thousands(125)),
+            Some(Count::Exact(12)),
+        ];
+        for (si, sc) in schools.iter_mut().enumerate() {
+            for (k, t) in (1..4).enumerate() {
+                if let Some(cell) = &mut sc.bd[t] {
+                    cell.held = if si % 2 == 0 { bd_pat[k] } else { note_pat[k] };
+                }
+                if let Some(cell) = &mut sc.notes[t] {
+                    cell.held = if si % 2 == 0 { note_pat[k] } else { bd_pat[k] };
+                }
+            }
+        }
+        schools
+    }
+
+    #[cfg(windows)]
+    fn composite_windows(
+        base: &RgbImage,
+        marks: Vec<crate::guide::Mark>,
+    ) -> crate::live::OverlayComposition {
+        use crate::live::{CaptureSource, GameWindowState, LiveObservation};
+        use crate::overlay::OverlayState;
+
+        let state = OverlayState::new(true);
+        state.set_marks(marks);
+        let obs = LiveObservation {
+            window: GameWindowState {
+                found: true,
+                source: Some(CaptureSource::Window),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.compositor().composite(base, &obs)
+    }
+
+    #[cfg(windows)]
+    fn count_changed_ref(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
+        let vp = Viewport::new(base.width(), base.height()).expect("valid viewport");
+        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Middle).expect("valid area");
+        let mut changed = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if base.get_pixel(x, y) != comp.get_pixel(x, y) {
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    #[cfg(windows)]
+    fn assert_headers_and_rewards_untouched(
+        base: &RgbImage,
+        comp: &RgbImage,
+        cards: &[ScheduleCard],
+        ctx: &str,
+    ) {
+        for card in cards {
+            let name_band = (
+                card.area.0 + 4.0,
+                card.area.1 + 8.0,
+                REWARD_DIVIDER_X - 4.0,
+                card.area.1 + NAME_BAND_BOTTOM_DY - 2.0,
+            );
+            assert_eq!(
+                count_changed_ref(base, comp, name_band),
+                0,
+                "{ctx}: card {} RANK/name band must NEVER be overlapped",
+                card.name
+            );
+            let reward_band = (
+                REWARD_DIVIDER_X,
+                card.area.1 + 2.0,
+                card.area.2 - 2.0,
+                card.area.3 - 2.0,
+            );
+            assert_eq!(
+                count_changed_ref(base, comp, reward_band),
+                0,
+                "{ctx}: card {} REWARD panel must NEVER be overlapped",
+                card.name
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn maybe_dump_png(img: &RgbImage, name: &str) {
+        if let Some(dir) = std::env::var_os("AOI_DUMP_SCHEDULE_PNG_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("dump dir creates");
+            img.save(dir.join(name)).expect("schedule PNG saves");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_schedule_overlay_renders_school_cards_cleanly_across_resolutions_and_scroll() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("titles/schedule.png"))
+            .expect("schedule fixture opens")
+            .to_rgb8();
+        let schools = realistic_schools(&rec);
+        let edge_schools = edge_case_schools(&rec);
+
+        let seen_top = rec
+            .read_schedule_list(&screen::normalize(&raw))
+            .expect("scroll top reads");
+        let marks_top = crate::guide::for_schedule(&seen_top, &schools);
+        assert_eq!(
+            marks_top.len(),
+            3,
+            "2 shared cards skipped, 3 school cards emit StockTables"
+        );
+        let comp_top = composite_windows(&raw, marks_top);
+        assert!(comp_top.overlay_active);
+        // Shared cards (index 0, 1) must remain 100% untouched.
+        for shared_card in &seen_top.cards[..2] {
+            assert_eq!(
+                count_changed_ref(&raw, &comp_top.image, shared_card.area),
+                0,
+                "shared card {} must stay untouched",
+                shared_card.name
+            );
+        }
+        // School cards (index 2, 3, 4) draw inside bottom-left without touching title or REWARD.
+        for school_card in &seen_top.cards[2..] {
+            let table_region = (
+                school_card.area.0 + 6.0,
+                school_card.area.3 - 70.0,
+                1330.0,
+                school_card.area.3 - 4.0,
+            );
+            assert!(count_changed_ref(&raw, &comp_top.image, table_region) > 4_000);
+        }
+        assert_headers_and_rewards_untouched(&raw, &comp_top.image, &seen_top.cards, "scroll_top");
+        for pair in seen_top.cards.windows(2) {
+            let (gy0, gy1) = (pair[0].area.3 + 2.0, pair[1].area.1 - 2.0);
+            if gy1 > gy0 + 1.0 {
+                assert_eq!(
+                    count_changed_ref(
+                        &raw,
+                        &comp_top.image,
+                        (CARD_LEFT, gy0, CARD_RIGHT_NOMINAL, gy1)
+                    ),
+                    0,
+                    "inter-card gap must remain untouched"
+                );
+            }
+        }
+        maybe_dump_png(&comp_top.image, "schedule_scroll_top_2354x1324.png");
+
+        // Edge counts (unread —, 0, 9,999, 125K) at 1920x1080.
+        let base_1080 = imageops::resize(&raw, 1920, 1080, imageops::FilterType::Triangle);
+        let seen_1080 = rec.read_schedule_list(&base_1080).expect("1080p reads");
+        let comp_edge = composite_windows(
+            &base_1080,
+            crate::guide::for_schedule(&seen_1080, &edge_schools),
+        );
+        assert!(comp_edge.overlay_active);
+        assert_headers_and_rewards_untouched(
+            &base_1080,
+            &comp_edge.image,
+            &seen_1080.cards,
+            "edge_counts",
+        );
+        maybe_dump_png(&comp_edge.image, "schedule_edge_counts_1920x1080.png");
+
+        // 4:3 (1600x1200) aspect ratio.
+        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200);
+        let seen_4x3 = rec
+            .read_schedule_list(&screen::normalize(&canvas_4x3))
+            .expect("4:3 reads");
+        let aspect_comp =
+            composite_windows(&canvas_4x3, crate::guide::for_schedule(&seen_4x3, &schools));
+        assert!(aspect_comp.overlay_active);
+        assert_headers_and_rewards_untouched(
+            &canvas_4x3,
+            &aspect_comp.image,
+            &seen_4x3.cards,
+            "4x3",
+        );
+        maybe_dump_png(&aspect_comp.image, "schedule_aspect_4x3_1600x1200.png");
+
+        // 1280x720 small window.
+        let small_720 = imageops::resize(&raw, 1280, 720, imageops::FilterType::Triangle);
+        let hd_comp =
+            composite_windows(&small_720, crate::guide::for_schedule(&seen_1080, &schools));
+        assert!(hd_comp.overlay_active);
+        assert_headers_and_rewards_untouched(&small_720, &hd_comp.image, &seen_1080.cards, "720p");
+        maybe_dump_png(&hd_comp.image, "schedule_small_1280x720.png");
+
+        // Chosen screen (スケジュールを選択) must never draw list overlays.
+        let chosen = open_norm("titles/schedule-chosen.png");
+        assert_eq!(rec.read_schedule_list(&chosen), None);
+        let comp_chosen = composite_windows(&chosen, Vec::new());
+        assert!(!comp_chosen.overlay_active);
+        assert_eq!(comp_chosen.image, chosen);
+        maybe_dump_png(&comp_chosen.image, "schedule_chosen_none.png");
     }
 
     #[test]

@@ -65,6 +65,7 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("commission") => commission::areas(),
         Some("mission") => mission::areas(),
         Some("bounty") => bounty::areas(),
+        Some("schedule") => schedule::list_areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
@@ -149,13 +150,14 @@ fn main() {
                 "commission",
                 "mission",
                 "bounty",
+                "schedule",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -292,6 +294,7 @@ fn verify_with_recognizer(
             assert_eq!(whole, part, "{from} reads otherwise once masked");
         }
         Some("bounty") => verify_bounty(&recognizer, from, image, read),
+        Some("schedule") => verify_schedule_list(&recognizer, from, image, read),
         _ => {
             let (whole, part) = (
                 recognizer.read_student(image),
@@ -332,6 +335,38 @@ fn verify_bounty(
         );
         assert_eq!(whole, part, "{from} reads otherwise once masked");
     }
+}
+
+fn verify_schedule_list(
+    recognizer: &Recognizer,
+    from: &str,
+    image: &image::RgbImage,
+    read: &image::RgbImage,
+) {
+    let (whole_title, part_title) = (title::ink(image), title::ink(read));
+    assert!(whole_title.is_some(), "{from} shows no title");
+    assert_eq!(whole_title, part_title, "{from} title reads otherwise");
+    let (whole_inks, part_inks) = (
+        schedule::list_name_inks(image),
+        schedule::list_name_inks(read),
+    );
+    assert!(
+        !whole_inks.is_empty(),
+        "{from} shows no schedule location cards"
+    );
+    assert_eq!(
+        whole_inks, part_inks,
+        "{from}'s schedule location names read otherwise once masked"
+    );
+    let (whole, part) = (
+        recognizer.read_schedule_list(image),
+        recognizer.read_schedule_list(read),
+    );
+    assert!(
+        whole.is_some(),
+        "{from} is no schedule location select screen"
+    );
+    assert_eq!(whole, part, "{from} reads otherwise once masked");
 }
 
 /// Refuses a fixture of the schedule (`only`: `place`, `location` or `room`) whose letters

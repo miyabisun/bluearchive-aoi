@@ -20,13 +20,14 @@ use crate::{
     cursor::{Highlight, Palette},
     export,
     ground::{Behind, Ground},
-    guide::{self, Mark, ShopView},
+    guide::{self, Mark, ScreenViews, ShopView},
     keep::{self, Kept, ReadAt, now},
     kinds::Kinds,
     live::{DataCounts, LiveState},
     mission::MissionSeen,
     overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
+    schedule::ScheduleSeen,
     scrimmage::ScrimmageSeen,
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
@@ -290,7 +291,8 @@ impl Snapshot {
             | Update::Scrimmage(_)
             | Update::Commission(_)
             | Update::Mission(_)
-            | Update::Bounty(_) => return,
+            | Update::Bounty(_)
+            | Update::Schedule(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -375,6 +377,7 @@ pub struct Live {
     pub commission: Option<CommissionSeen>,
     pub mission: Option<MissionSeen>,
     pub bounty: Option<BountySeen>,
+    pub schedule: Option<ScheduleSeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -389,9 +392,17 @@ impl Live {
             commission: None,
             mission: None,
             bounty: None,
+            schedule: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
+    }
+
+    fn sync_from_snapshot(&mut self, snapshot: &Snapshot) {
+        self.status = snapshot.status.clone();
+        self.place = snapshot.place;
+        self.phone = snapshot.phone.clone();
+        self.cast = snapshot.cast.clone();
     }
 
     fn clear_overlays(&mut self) {
@@ -400,6 +411,7 @@ impl Live {
         self.commission = None;
         self.mission = None;
         self.bounty = None;
+        self.schedule = None;
     }
 
     fn retain_overlays_for(&mut self, place: Option<Place>) {
@@ -418,6 +430,9 @@ impl Live {
         }
         if place != Some(Place::Screen(crate::bounty::TITLE)) {
             self.bounty = None;
+        }
+        if place != Some(Place::Screen(crate::schedule::TITLE)) {
+            self.schedule = None;
         }
         // Keep `self.mission` when `place == None` (the 任務 screen has no `Place` whenever no
         // campaign is active); clear it only when entering another named screen.
@@ -580,6 +595,13 @@ impl Core {
                 drop(live);
                 self.refresh_overlay();
             }
+            Some(Update::Schedule(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.schedule = seen;
+                drop(live);
+                self.refresh_overlay();
+            }
             Some(Update::Phone(link)) => {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
@@ -623,17 +645,7 @@ impl Core {
         let counts = counts_from_snapshot(snapshot);
         {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            let shop_view = live.shop_view.clone();
-            let scrimmage = live.scrimmage.clone();
-            let commission = live.commission.clone();
-            let mission = live.mission.clone();
-            let bounty = live.bounty.clone();
-            *live = Live::from_snapshot(snapshot);
-            live.shop_view = shop_view;
-            live.scrimmage = scrimmage;
-            live.commission = commission;
-            live.mission = mission;
-            live.bounty = bounty;
+            live.sync_from_snapshot(snapshot);
         }
         drop(guard);
         self.live_state.set_counts(counts);
@@ -763,11 +775,7 @@ impl Core {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if paused {
                 live.status = Status::Paused;
-                live.shop_view = None;
-                live.scrimmage = None;
-                live.commission = None;
-                live.mission = None;
-                live.bounty = None;
+                live.clear_overlays();
             } else if matches!(live.status, Status::Paused) {
                 live.status = if self.live_state.snapshot().window.found {
                     Status::OtherScreen
@@ -872,11 +880,14 @@ impl Core {
         guide::for_screen(
             &snapshot,
             live.place,
-            live.shop_view.as_ref(),
-            live.scrimmage.as_ref(),
-            live.commission.as_ref(),
-            live.mission.as_ref(),
-            live.bounty.as_ref(),
+            ScreenViews {
+                shop: live.shop_view.as_ref(),
+                scrimmage: live.scrimmage.as_ref(),
+                commission: live.commission.as_ref(),
+                mission: live.mission.as_ref(),
+                bounty: live.bounty.as_ref(),
+                schedule: live.schedule.as_ref(),
+            },
         )
     }
 
@@ -930,6 +941,17 @@ impl Core {
             return;
         }
         live.bounty = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed スケジュール (Schedule) Location Select screen and refreshes the overlay.
+    pub fn set_schedule_seen(&self, seen: Option<ScheduleSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.schedule == seen {
+            return;
+        }
+        live.schedule = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -1806,6 +1828,146 @@ mod tests {
             None,
             "leaving 指名手配 clears live.bounty"
         );
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_schedule_overlay_updates_without_gpui_repaint_and_survives_snapshot_updates() {
+        use crate::guide::Mark;
+        use crate::schedule::{self, ScheduleCard, ScheduleSeen};
+
+        let (core, dir, mut rx) = shop_overlay_test_core("schedule", &Kept::default());
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(schedule::TITLE)))),
+        );
+        while rx.try_recv().is_ok() {}
+
+        let seen = ScheduleSeen {
+            cards: vec![
+                ScheduleCard {
+                    index: 0,
+                    name: "シャーレオフィス",
+                    school: None,
+                    area: (978.0, 209.0, 1850.0, 357.0),
+                },
+                ScheduleCard {
+                    index: 2,
+                    name: "ゲヘナ学園・中央区",
+                    school: Some("ゲヘナ"),
+                    area: (978.0, 526.0, 1850.0, 674.5),
+                },
+                ScheduleCard {
+                    index: 3,
+                    name: "アビドス高等学校",
+                    school: Some("アビドス"),
+                    area: (978.0, 685.0, 1850.0, 833.5),
+                },
+            ],
+        };
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Schedule(Some(seen))));
+        assert!(
+            rx.try_recv().is_err(),
+            "Schedule scroll update must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            let marks = core.overlay_marks();
+            assert_eq!(marks.len(), 2, "only the 2 school cards emit StockTables");
+            assert!(marks.iter().all(|m| matches!(
+                m,
+                Mark::StockTable {
+                    tier_start: 1,
+                    rows,
+                    ..
+                } if rows.len() == 2
+            )));
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Snapshot updates (such as periodic credit reads) must preserve active schedule overlays.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Credits(123_456)));
+        assert!(
+            core.live().schedule.is_some(),
+            "periodic credits snapshot update must NOT wipe live.schedule"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                core.overlay_marks().len(),
+                2,
+                "schedule StockTables remain active after credit snapshot update"
+            );
+        }
+
+        // Pausing must clear live.schedule so resuming does not flash stale marks.
+        core.set_paused(true);
+        assert_eq!(
+            core.live().schedule,
+            None,
+            "pausing must clear live.schedule"
+        );
+        core.set_paused(false);
+        assert_eq!(
+            core.overlay_marks(),
+            Vec::new(),
+            "resuming after pause must not flash stale schedule marks"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_schedule_overlay_clears_on_chosen_screen_and_modal() {
+        use crate::schedule::{self, ScheduleCard, ScheduleSeen};
+
+        let (core, dir, _) = shop_overlay_test_core("schedule-clear", &Kept::default());
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(schedule::TITLE)))),
+        );
+        core.set_schedule_seen(Some(ScheduleSeen {
+            cards: vec![ScheduleCard {
+                index: 2,
+                name: "ゲヘナ学園・中央区",
+                school: Some("ゲヘナ"),
+                area: (978.0, 526.0, 1850.0, 674.5),
+            }],
+        }));
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1);
+        }
+
+        // Entering スケジュールを選択 transitions Place to Place::Schedule -> clears overlay.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("ゲヘナ"))))),
+        );
+        assert_eq!(
+            core.live().schedule,
+            None,
+            "entering スケジュールを選択 clears live.schedule"
+        );
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Returning to Location Select then clearing via Update::Schedule(None) (e.g. ticket modal).
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(schedule::TITLE)))),
+        );
+        core.set_schedule_seen(Some(ScheduleSeen {
+            cards: vec![ScheduleCard {
+                index: 5,
+                name: "トリニティ・スクエア",
+                school: Some("トリニティ"),
+                area: (978.0, 368.0, 1850.0, 516.5),
+            }],
+        }));
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 1);
+        }
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Schedule(None)));
         assert_eq!(core.overlay_marks(), Vec::new());
 
         let _ = std::fs::remove_dir_all(&dir);

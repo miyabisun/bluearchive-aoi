@@ -847,6 +847,7 @@ struct StockTableMetrics {
     bottom: f32,
     width: f32,
     row_count: usize,
+    col_count: usize,
     scale: f32,
 }
 
@@ -863,16 +864,16 @@ struct StockTierCellLayout {
 
 /// Computed slot coordinates for a single row inside a `Mark::StockTable`.
 #[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct StockTableRowLayout {
     top: f32,
     height: f32,
     icon_box: (f32, f32, f32, f32),
-    tiers: [StockTierCellLayout; 4],
+    tiers: Vec<StockTierCellLayout>,
 }
 
 /// Computed panel, accent bar, and per-row slot geometry for a `Mark::StockTable` so icons,
-/// four rarity-tier cells, and paired `BD / note` splits never overlap at any resolution.
+/// rarity-tier cells, and paired `BD / note` splits never overlap at any resolution.
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq)]
 struct StockTableLayout {
@@ -886,7 +887,12 @@ struct StockTableLayout {
 
 #[cfg(any(windows, test))]
 fn compute_stock_table_layout(m: StockTableMetrics) -> Option<StockTableLayout> {
-    if m.row_count == 0 || !m.scale.is_finite() || m.scale <= 0.0 || m.width <= 0.0 {
+    if m.row_count == 0
+        || m.col_count == 0
+        || !m.scale.is_finite()
+        || m.scale <= 0.0
+        || m.width <= 0.0
+    {
         return None;
     }
     let scale = m.scale;
@@ -916,7 +922,8 @@ fn compute_stock_table_layout(m: StockTableMetrics) -> Option<StockTableLayout> 
 
     let grid_left = icon_col_left + icon_col_w + icon_gap;
     let grid_right = (m.left + m.width - pad_right).max(grid_left + 16.0);
-    let tier_w = ((grid_right - grid_left) - col_gap * 3.0).max(12.0) / 4.0;
+    let total_gaps = col_gap * (m.col_count.saturating_sub(1) as f32);
+    let tier_w = ((grid_right - grid_left) - total_gaps).max(12.0) / (m.col_count as f32);
     let cell_pad_x = (5.0 * scale).min(tier_w * 0.12).max(2.0);
     let slash_w = (14.0 * scale).min(tier_w * 0.18).max(7.0);
     let icon_pad_y = (2.0 * scale).max(1.0);
@@ -930,22 +937,24 @@ fn compute_stock_table_layout(m: StockTableMetrics) -> Option<StockTableLayout> 
             icon_col_left + icon_col_w,
             ry + row_h - icon_pad_y,
         );
-        let tiers = std::array::from_fn(|t| {
-            let cx0 = grid_left + (t as f32) * (tier_w + col_gap);
-            let cx1 = cx0 + tier_w;
-            let inner_l = cx0 + cell_pad_x;
-            let inner_r = (cx1 - cell_pad_x).max(inner_l + 1.0);
-            let mid_x = f32::midpoint(cx0, cx1);
-            let slash_l = (mid_x - slash_w * 0.5).max(inner_l);
-            let slash_r = (mid_x + slash_w * 0.5).min(inner_r);
-            StockTierCellLayout {
-                rect: (cx0, ry, cx1, ry + row_h),
-                single: (inner_l, (inner_r - inner_l).max(1.0)),
-                pair_left: (inner_l, (slash_l - inner_l).max(1.0)),
-                pair_slash: (slash_l, (slash_r - slash_l).max(1.0)),
-                pair_right: (slash_r, (inner_r - slash_r).max(1.0)),
-            }
-        });
+        let tiers = (0..m.col_count)
+            .map(|t| {
+                let cx0 = grid_left + (t as f32) * (tier_w + col_gap);
+                let cx1 = cx0 + tier_w;
+                let inner_l = cx0 + cell_pad_x;
+                let inner_r = (cx1 - cell_pad_x).max(inner_l + 1.0);
+                let mid_x = f32::midpoint(cx0, cx1);
+                let slash_l = (mid_x - slash_w * 0.5).max(inner_l);
+                let slash_r = (mid_x + slash_w * 0.5).min(inner_r);
+                StockTierCellLayout {
+                    rect: (cx0, ry, cx1, ry + row_h),
+                    single: (inner_l, (inner_r - inner_l).max(1.0)),
+                    pair_left: (inner_l, (slash_l - inner_l).max(1.0)),
+                    pair_slash: (slash_l, (slash_r - slash_l).max(1.0)),
+                    pair_right: (slash_r, (inner_r - slash_r).max(1.0)),
+                }
+            })
+            .collect();
         rows.push(StockTableRowLayout {
             top: ry,
             height: row_h,
@@ -1630,11 +1639,19 @@ mod win {
                     bottom_left,
                     width,
                     role,
+                    tier_start,
                     rows,
                     anchor,
                 } => {
                     let pos = vp.point(*bottom_left, *anchor);
-                    self.draw_stock_table(pos, *width * vp.scale, *role, rows, vp.scale);
+                    self.draw_stock_table(
+                        pos,
+                        *width * vp.scale,
+                        *role,
+                        *tier_start,
+                        rows,
+                        vp.scale,
+                    );
                 }
             }
         }
@@ -2148,14 +2165,17 @@ mod win {
             (left, bottom): (f32, f32),
             width: f32,
             role: Role,
+            tier_start: usize,
             rows: &[StockRow],
             scale: f32,
         ) {
+            let col_count = rows.iter().map(|r| r.tiers.len()).max().unwrap_or(0);
             let Some(layout) = compute_stock_table_layout(StockTableMetrics {
                 left,
                 bottom,
                 width,
                 row_count: rows.len(),
+                col_count,
                 scale,
             }) else {
                 return;
@@ -2231,7 +2251,10 @@ mod win {
                         radiusX: cell_radius,
                         radiusY: cell_radius,
                     };
-                    self.set_color(rgba(TIER_CELL_RGB[tier_idx.min(3)], 0.85));
+                    self.set_color(rgba(
+                        TIER_CELL_RGB[(tier_start + tier_idx).min(TIER_CELL_RGB.len() - 1)],
+                        0.85,
+                    ));
                     // SAFETY: Drawing rarity-tier cell fill on active D2D1 context.
                     unsafe {
                         self.d2d_context
@@ -5262,13 +5285,16 @@ mod tests {
         ] {
             let vp = Viewport::new(w, h).expect("valid viewport");
             let (left, bottom) = vp.point((991.5, 398.5), crate::screen::Anchor::Middle);
-            let width = 592.0 * vp.scale;
-            for row_count in [4usize, 5] {
+            for (row_count, col_count, ref_w) in
+                [(4usize, 4usize, 592.0), (5, 4, 592.0), (2, 3, 336.0)]
+            {
+                let width = ref_w * vp.scale;
                 let layout = compute_stock_table_layout(StockTableMetrics {
                     left,
                     bottom,
                     width,
                     row_count,
+                    col_count,
                     scale: vp.scale,
                 })
                 .expect("valid stock table layout");
@@ -5282,6 +5308,7 @@ mod tests {
                     "{w}x{h} accent bar stays left of icon column"
                 );
                 for (ri, row) in layout.rows.iter().enumerate() {
+                    assert_eq!(row.tiers.len(), col_count);
                     // Check oopart (146x116) and square emblem (128x128) aspect ratio preservation.
                     for (bw, bh) in [(146u32, 116u32), (128, 128)] {
                         let (il, it, ir, ib) = fit_aspect_rect(row.icon_box, bw, bh);
@@ -5296,7 +5323,7 @@ mod tests {
                         row.icon_box.2 < row.tiers[0].rect.0,
                         "{w}x{h} row {ri} icon never overlaps tier 0"
                     );
-                    for t in 0..4 {
+                    for t in 0..col_count {
                         let cell = row.tiers[t];
                         assert!(cell.rect.2 <= layout.left + layout.width);
                         if t > 0 {
@@ -5321,6 +5348,18 @@ mod tests {
                 bottom: 100.0,
                 width: 500.0,
                 row_count: 0,
+                col_count: 4,
+                scale: 1.0,
+            }),
+            None
+        );
+        assert_eq!(
+            compute_stock_table_layout(StockTableMetrics {
+                left: 0.0,
+                bottom: 100.0,
+                width: 500.0,
+                row_count: 2,
+                col_count: 0,
                 scale: 1.0,
             }),
             None

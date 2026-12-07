@@ -1264,6 +1264,23 @@ impl Recognizer {
         bounty::read_after_title(image, &texts.glyphs)
     }
 
+    /// Reads the スケジュール (Schedule) Location Select screen from a normalized frame; returns
+    /// `None` on chosen-location screens, dialogs, or non-schedule screens.
+    pub fn read_schedule_list(&self, image: &RgbImage) -> Option<schedule::ScheduleSeen> {
+        let texts = self.texts(image);
+        schedule::read_list(image, &texts.glyphs)
+    }
+
+    /// Reads the スケジュール (Schedule) Location Select screen when the top-left title has
+    /// already been matched as `"スケジュール"`.
+    pub(crate) fn read_schedule_list_after_title(
+        &self,
+        image: &RgbImage,
+    ) -> Option<schedule::ScheduleSeen> {
+        let texts = self.texts(image);
+        schedule::read_list_after_title(image, &texts.glyphs)
+    }
+
     /// The schedule's location the chosen screen names (see `schedule::named`).
     pub fn read_location(&self, image: &RgbImage) -> Option<&'static schedule::Location> {
         schedule::named(image, &self.texts(image).glyphs)

@@ -11,8 +11,9 @@ use crate::{
     app::Snapshot,
     bounty::{self, BountySeen},
     commission::{CommissionScreen, CommissionSeen},
-    kinds::Enhancement,
+    kinds::{Enhancement, SchoolMaterials},
     mission::{self, MissionSeen, MissionTab},
+    schedule::{self, ScheduleSeen},
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
     shop::{ShopRow, VisibleCard},
@@ -166,14 +167,15 @@ pub enum StockCell {
     },
 }
 
-/// One row inside a `Mark::StockTable`: a leading built-in icon (top-tier oopart or school
-/// emblem) followed by four rarity-tier cells (`[N, R, SR, SSR]`).
+/// One row inside a `Mark::StockTable`: a leading built-in icon (top-tier oopart, school
+/// emblem, BD, or tech note) followed by rarity-tier cells (`初級..最上級` for 4-tier bounties
+/// or `中級..最上級` for 3-tier schedules).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StockRow {
     /// Optional built-in icon name resolved via `crate::icon`.
     pub icon: Option<String>,
-    /// Four rarity-tier cells (`初級`, `中級`, `上級`, `最上級`).
-    pub tiers: [StockCell; 4],
+    /// Rarity-tier cells ordered from `tier_start` upward.
+    pub tiers: Vec<StockCell>,
 }
 
 /// Reference row height, inter-row gap, and vertical padding of `Mark::StockTable` in 1920x1080
@@ -247,12 +249,15 @@ pub enum Mark {
         detail: Option<String>,
         anchor: Anchor,
     },
-    /// Compact dark-glass 4-tier material stock table anchored at its bottom-left corner
-    /// `(left, bottom)` in 1920x1080 reference coordinates (used on 指名手配 location cards).
+    /// Compact dark-glass rarity-tier material stock table anchored at its bottom-left corner
+    /// `(left, bottom)` in 1920x1080 reference coordinates (used on 指名手配 and スケジュール
+    /// location cards).
     StockTable {
         bottom_left: (f32, f32),
         width: f32,
         role: Role,
+        /// Starting rarity-tier index (`0` = 初級..最上級, `1` = 中級..最上級).
+        tier_start: usize,
         rows: Vec<StockRow>,
         anchor: Anchor,
     },
@@ -378,17 +383,31 @@ impl Mark {
         }
     }
 
-    /// Creates a compact 4-tier material `Mark::StockTable` anchored to `Anchor::Middle`.
+    /// Creates a compact 4-tier (`tier_start = 0`) material `Mark::StockTable` anchored to
+    /// `Anchor::Middle`.
     pub fn stock_table(
         bottom_left: (f32, f32),
         width: f32,
         role: Role,
         rows: Vec<StockRow>,
     ) -> Self {
+        Self::stock_table_tiers(bottom_left, width, role, 0, rows)
+    }
+
+    /// Creates a compact material `Mark::StockTable` starting at rarity tier `tier_start`
+    /// (`0` = 初級, `1` = 中級), anchored to `Anchor::Middle`.
+    pub fn stock_table_tiers(
+        bottom_left: (f32, f32),
+        width: f32,
+        role: Role,
+        tier_start: usize,
+        rows: Vec<StockRow>,
+    ) -> Self {
         Self::StockTable {
             bottom_left,
             width,
             role,
+            tier_start,
             rows,
             anchor: Anchor::Middle,
         }
@@ -534,36 +553,43 @@ pub struct ShopView {
     pub cards: Vec<VisibleCard>,
 }
 
+/// Live per-screen observations currently active on the game window.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ScreenViews<'a> {
+    pub shop: Option<&'a ShopView>,
+    pub scrimmage: Option<&'a ScrimmageSeen>,
+    pub commission: Option<&'a CommissionSeen>,
+    pub mission: Option<&'a MissionSeen>,
+    pub bounty: Option<&'a BountySeen>,
+    pub schedule: Option<&'a ScheduleSeen>,
+}
+
 /// Builds Tactical HUD overlay marks for the currently active game screen.
 ///
 /// Acts as the central screen-guide dispatcher so sibling overlay screens (scrimmages, bounties,
-/// normal missions, commissions) plug into their own `Place` arms without touching other screens.
-pub fn for_screen(
-    snapshot: &Snapshot,
-    place: Option<Place>,
-    shop_view: Option<&ShopView>,
-    scrimmage: Option<&ScrimmageSeen>,
-    commission: Option<&CommissionSeen>,
-    mission: Option<&MissionSeen>,
-    bounty: Option<&BountySeen>,
-) -> Vec<Mark> {
-    if let Some(seen) = scrimmage {
+/// schedules, normal missions, commissions) plug into their own arms without touching other
+/// screens.
+pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<'_>) -> Vec<Mark> {
+    if let Some(seen) = views.scrimmage {
         return for_scrimmage(seen, &snapshot.work.schools);
     }
-    if let Some(seen) = commission {
+    if let Some(seen) = views.commission {
         return for_commission(seen, &snapshot.work.commissions);
     }
-    if let Some(seen) = mission {
+    if let Some(seen) = views.mission {
         return for_mission(seen, snapshot.work.farm.as_ref());
     }
-    if let Some(seen) = bounty {
+    if let Some(seen) = views.bounty {
         return for_bounty(seen, &snapshot.work.bounties);
+    }
+    if let Some(seen) = views.schedule {
+        return for_schedule(seen, &snapshot.kinds.schools);
     }
     let Some(place) = place else {
         return Vec::new();
     };
     match place {
-        Place::Screen(NORMAL_SHOP_SCREEN) | Place::Shop(_) => for_shop(snapshot, place, shop_view),
+        Place::Screen(NORMAL_SHOP_SCREEN) | Place::Shop(_) => for_shop(snapshot, place, views.shop),
         Place::Screen(_) | Place::Schedule(_) => Vec::new(),
     }
 }
@@ -1303,24 +1329,29 @@ fn bounty_stock_rows(row: &BountyRow) -> Vec<StockRow> {
             .flatten()
             .find(|cell| !cell.icon.is_empty())
             .map(|cell| cell.icon.clone());
-        let cells = std::array::from_fn(|t| {
-            tiers[t].as_ref().map_or(StockCell::Empty, |cell| {
-                StockCell::Single(stock_value(cell))
+        let cells = tiers
+            .iter()
+            .map(|slot| {
+                slot.as_ref().map_or(StockCell::Empty, |cell| {
+                    StockCell::Single(stock_value(cell))
+                })
             })
-        });
+            .collect();
         rows.push(StockRow { icon, tiers: cells });
     }
     for school in &row.schools {
         let icon = (!school.icon.is_empty()).then(|| school.icon.clone());
-        let cells = std::array::from_fn(|t| {
-            let left = school.bd[t].as_ref().map(stock_value);
-            let right = school.notes[t].as_ref().map(stock_value);
-            if left.is_none() && right.is_none() {
-                StockCell::Empty
-            } else {
-                StockCell::Pair { left, right }
-            }
-        });
+        let cells = (0..4)
+            .map(|t| {
+                let left = school.bd[t].as_ref().map(stock_value);
+                let right = school.notes[t].as_ref().map(stock_value);
+                if left.is_none() && right.is_none() {
+                    StockCell::Empty
+                } else {
+                    StockCell::Pair { left, right }
+                }
+            })
+            .collect();
         rows.push(StockRow { icon, tiers: cells });
     }
     rows
@@ -1360,6 +1391,91 @@ pub fn for_bounty(seen: &BountySeen, bounties: &[BountyRow]) -> Vec<Mark> {
         marks.push(
             Mark::stock_table((left, bottom), width, Role::Recommend, rows)
                 .with_anchor(Anchor::Middle),
+        );
+    }
+    marks
+}
+
+/// Bottom-left placement budget for a スケジュール (Schedule) Location Select BD / tech note
+/// stock table in 1920x1080 reference coordinates (`Anchor::Middle`).
+const SCHEDULE_TABLE_INSET_X: f32 = 8.0;
+const SCHEDULE_TABLE_INSET_Y: f32 = 6.0;
+const SCHEDULE_TABLE_TOP_MIN_INSET: f32 = 4.0;
+/// Preferred and minimum widths for the 3-tier (`中級..最上級`) schedule stock table: spans
+/// `x = 986..1322`, keeping > 370 px clear of the right `REWARD` divider (`1702`).
+const SCHEDULE_TABLE_WIDTH: f32 = 336.0;
+const SCHEDULE_TABLE_MIN_WIDTH: f32 = 240.0;
+
+/// Builds one 3-tier (`view::SCHEDULE_TIERS` = 中級・上級・最上級) `StockRow` for either a
+/// school's tactical education BDs or tech notes, using the highest-tier icon as row lead.
+fn schedule_material_row(tiers: &[Option<HeldCell>; 4]) -> StockRow {
+    let icon = tiers
+        .iter()
+        .rev()
+        .flatten()
+        .find(|cell| !cell.icon.is_empty())
+        .map(|cell| cell.icon.clone());
+    let cells = view::SCHEDULE_TIERS
+        .map(|t| {
+            tiers[t].as_ref().map_or(StockCell::Empty, |cell| {
+                StockCell::Single(stock_value(cell))
+            })
+        })
+        .collect();
+    StockRow { icon, tiers: cells }
+}
+
+/// Generates Tactical HUD `Mark::StockTable` overlays at the bottom-left of each visible
+/// school-specific スケジュール (Schedule) Location Select card:
+/// - Row 1: that school's BDs (`中級`, `上級`, `最上級`)
+/// - Row 2: that school's tech notes (`中級`, `上級`, `最上級`)
+///
+/// Shared locations (`school == None`, such as `シャーレオフィス` and `D.U.シラトリ区`) and
+/// cards clipped too tightly to fit cleanly below the `RANK` + location name band are skipped.
+pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mark> {
+    let mut marks = Vec::with_capacity(seen.cards.len());
+    for card in &seen.cards {
+        let Some(school_name) = card.school else {
+            continue;
+        };
+        let Some(school) = schools.iter().find(|s| s.name == school_name) else {
+            continue;
+        };
+        let rows = vec![
+            schedule_material_row(&school.bd),
+            schedule_material_row(&school.notes),
+        ];
+        let panel_h = stock_table_ref_height(rows.len());
+        let left = card.area.0 + SCHEDULE_TABLE_INSET_X;
+        let bottom = card.area.3 - SCHEDULE_TABLE_INSET_Y;
+        let top = bottom - panel_h;
+
+        let top_clipped = card.area.1 <= schedule::VIEWPORT_TOP + 6.0
+            && card.area.3 < schedule::VIEWPORT_BOTTOM - 4.0;
+        let true_top = if top_clipped {
+            card.area.3 - schedule::NOMINAL_CARD_H
+        } else {
+            card.area.1
+        };
+        let safe_top = (true_top + schedule::NAME_BAND_BOTTOM_DY)
+            .max(card.area.1 + SCHEDULE_TABLE_TOP_MIN_INSET)
+            .max(schedule::VIEWPORT_TOP);
+        let max_right = (schedule::REWARD_DIVIDER_X - SCHEDULE_TABLE_INSET_X)
+            .min(card.area.2 - SCHEDULE_TABLE_INSET_X);
+        let width = (max_right - left).min(SCHEDULE_TABLE_WIDTH);
+        if width < SCHEDULE_TABLE_MIN_WIDTH || top < safe_top || bottom > schedule::VIEWPORT_BOTTOM
+        {
+            continue;
+        }
+        marks.push(
+            Mark::stock_table_tiers(
+                (left, bottom),
+                width,
+                Role::Recommend,
+                view::SCHEDULE_TIERS.start,
+                rows,
+            )
+            .with_anchor(Anchor::Middle),
         );
     }
     marks
@@ -3283,5 +3399,215 @@ mod tests {
             Some("item_icon_material_phaistos_3")
         );
         assert_eq!(rows[2].icon.as_deref(), Some("school_icon_gehenna"));
+    }
+
+    fn sample_schedule_school(name: &str, key: &str) -> SchoolMaterials {
+        use crate::quantity::Count;
+        let mk = |id: i64, icon: String, held: Option<Count>, need: Option<u64>| {
+            Some(HeldCell {
+                id,
+                name: String::new(),
+                icon,
+                held,
+                need,
+            })
+        };
+        SchoolMaterials {
+            name: name.to_owned(),
+            icon: format!("school_icon_{key}"),
+            bd: [
+                mk(
+                    1,
+                    format!("item_icon_material_exskill_{key}_0"),
+                    Some(Count::Exact(999)),
+                    Some(12),
+                ),
+                mk(
+                    2,
+                    format!("item_icon_material_exskill_{key}_1"),
+                    None,
+                    Some(18),
+                ),
+                mk(
+                    3,
+                    format!("item_icon_material_exskill_{key}_2"),
+                    Some(Count::Exact(0)),
+                    Some(30),
+                ),
+                mk(
+                    4,
+                    format!("item_icon_material_exskill_{key}_3"),
+                    Some(Count::Exact(14)),
+                    Some(10),
+                ),
+            ],
+            notes: [
+                mk(
+                    11,
+                    format!("item_icon_skillbook_{key}_0"),
+                    Some(Count::Exact(888)),
+                    Some(25),
+                ),
+                mk(
+                    12,
+                    format!("item_icon_skillbook_{key}_1"),
+                    Some(Count::Exact(9_999)),
+                    Some(30),
+                ),
+                mk(
+                    13,
+                    format!("item_icon_skillbook_{key}_2"),
+                    Some(Count::Thousands(12)),
+                    Some(45),
+                ),
+                mk(
+                    14,
+                    format!("item_icon_skillbook_{key}_3"),
+                    Some(Count::Exact(24)),
+                    Some(30),
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn for_schedule_emits_two_row_bd_then_notes_tables_only_for_school_cards() {
+        let schools = vec![
+            sample_schedule_school("ゲヘナ", "gehenna"),
+            sample_schedule_school("アビドス", "abydos"),
+            sample_schedule_school("トリニティ", "trinity"),
+        ];
+        let seen = ScheduleSeen {
+            cards: vec![
+                schedule::ScheduleCard {
+                    index: 0,
+                    name: "シャーレオフィス",
+                    school: None,
+                    area: (978.0, 209.0, 1850.0, 357.0),
+                },
+                schedule::ScheduleCard {
+                    index: 2,
+                    name: "ゲヘナ学園・中央区",
+                    school: Some("ゲヘナ"),
+                    area: (978.0, 526.0, 1850.0, 674.5),
+                },
+                schedule::ScheduleCard {
+                    index: 3,
+                    name: "アビドス高等学校",
+                    school: Some("アビドス"),
+                    area: (978.0, 685.0, 1850.0, 833.5),
+                },
+                // Bottom-clipped sliver too short to fit below RANK + location name band.
+                schedule::ScheduleCard {
+                    index: 5,
+                    name: "トリニティ・スクエア",
+                    school: Some("トリニティ"),
+                    area: (978.0, 960.0, 1850.0, 1028.0),
+                },
+            ],
+        };
+        let marks = for_schedule(&seen, &schools);
+        assert_eq!(
+            marks.len(),
+            2,
+            "shared area and clipped sliver must be skipped"
+        );
+
+        let Mark::StockTable {
+            bottom_left: (gl, gb),
+            width: gw,
+            tier_start,
+            rows,
+            anchor,
+            ..
+        } = &marks[0]
+        else {
+            panic!("expected StockTable for ゲヘナ");
+        };
+        assert_eq!(*anchor, Anchor::Middle);
+        assert_eq!(*tier_start, 1, "schedule tables start at 中級 (tier 1)");
+        assert_eq!(rows.len(), 2, "row 1 = BD, row 2 = tech notes");
+        assert_eq!(
+            rows[0].icon.as_deref(),
+            Some("item_icon_material_exskill_gehenna_3")
+        );
+        assert_eq!(
+            rows[1].icon.as_deref(),
+            Some("item_icon_skillbook_gehenna_3")
+        );
+        // Must sit strictly below the card's RANK + location name band and left of REWARD divider.
+        assert!(gb - stock_table_ref_height(rows.len()) >= 526.0 + schedule::NAME_BAND_BOTTOM_DY);
+        assert!(gl + gw <= schedule::REWARD_DIVIDER_X - SCHEDULE_TABLE_INSET_X);
+    }
+
+    #[test]
+    fn for_schedule_formats_mid_to_top_tiers_unread_zero_thousands_and_tones() {
+        let schools = vec![sample_schedule_school("ゲヘナ", "gehenna")];
+        let seen = ScheduleSeen {
+            cards: vec![schedule::ScheduleCard {
+                index: 2,
+                name: "ゲヘナ学園・中央区",
+                school: Some("ゲヘナ"),
+                area: (978.0, 526.0, 1850.0, 674.5),
+            }],
+        };
+        let marks = for_schedule(&seen, &schools);
+        let Mark::StockTable { rows, .. } = &marks[0] else {
+            panic!("expected StockTable for ゲヘナ");
+        };
+        let cell = |text: &str, role: Role, unread: bool| {
+            StockCell::Single(StockValue {
+                text: text.to_owned(),
+                role,
+                unread,
+            })
+        };
+        assert_eq!(
+            rows[0].tiers,
+            vec![
+                cell("—", Role::Neutral, true),
+                cell("0", Role::Urgent, false),
+                cell("14", Role::Recommend, false),
+            ]
+        );
+        assert_eq!(
+            rows[1].tiers,
+            vec![
+                cell("9,999", Role::Good, false),
+                cell("12K", Role::Good, false),
+                cell("24", Role::Urgent, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn for_schedule_keeps_top_clipped_school_card_when_lower_body_fits_table() {
+        let schools = vec![sample_schedule_school("ゲヘナ", "gehenna")];
+        // Card scrolled 60 px past VIEWPORT_TOP: visible y = 205..293.5 (88.5 px visible),
+        // true_top = 145.0, name band ends at 199.0 < 205.0, table height 60 px fits cleanly.
+        let seen = ScheduleSeen {
+            cards: vec![schedule::ScheduleCard {
+                index: 2,
+                name: "ゲヘナ学園・中央区",
+                school: Some("ゲヘナ"),
+                area: (978.0, 205.0, 1850.0, 293.5),
+            }],
+        };
+        let marks = for_schedule(&seen, &schools);
+        assert_eq!(
+            marks.len(),
+            1,
+            "top-clipped card with >= 70 px lower body keeps its table"
+        );
+        // Scrolled further so only 50 px remains (< 60 px table height): must skip.
+        let tight = ScheduleSeen {
+            cards: vec![schedule::ScheduleCard {
+                index: 2,
+                name: "ゲヘナ学園・中央区",
+                school: Some("ゲヘナ"),
+                area: (978.0, 205.0, 1850.0, 255.0),
+            }],
+        };
+        assert_eq!(for_schedule(&tight, &schools), Vec::new());
     }
 }
