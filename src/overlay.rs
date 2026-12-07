@@ -20,6 +20,8 @@ use std::{
 use image::RgbImage;
 use serde_json::json;
 
+#[cfg(any(windows, test))]
+use crate::guide::Align;
 use crate::{
     guide::{Mark, Viewport},
     live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
@@ -462,6 +464,141 @@ impl Drop for OverlayHost {
     }
 }
 
+/// Tangent of the 10-degree Blue Archive card slant angle (`tan(10 deg)`).
+#[cfg(any(windows, test))]
+const TAN_10_DEG: f32 = 0.176_326_98;
+
+/// Maximum width-to-height multiplier reserved for an overlay icon slot so wide sprites (such as
+/// `146x116` SchaleDB icons) render at full target height while extreme ultra-wide assets cannot
+/// blow up plate or list layouts.
+#[cfg(any(windows, test))]
+const MAX_ICON_ASPECT: f32 = 2.0;
+
+/// Computes `(draw_w, draw_h)` fitting a `(bmp_w, bmp_h)` bitmap inside `(max_w, max_h)` while
+/// preserving its native aspect ratio. Returns `(0.0, 0.0)` for zero, negative, or non-finite
+/// dimensions.
+#[cfg(any(windows, test))]
+fn fit_aspect_size(max_w: f32, max_h: f32, bmp_w: u32, bmp_h: u32) -> (f32, f32) {
+    if bmp_w == 0
+        || bmp_h == 0
+        || !max_w.is_finite()
+        || !max_h.is_finite()
+        || max_w <= 0.0
+        || max_h <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let scale = (max_w / bmp_w as f32).min(max_h / bmp_h as f32);
+    (bmp_w as f32 * scale, bmp_h as f32 * scale)
+}
+
+/// Computes `(draw_w, draw_h)` for an overlay icon with target height `target_h`, preserving its
+/// native aspect ratio and capping width at `target_h * MAX_ICON_ASPECT`.
+#[cfg(any(windows, test))]
+fn icon_size_for_height(target_h: f32, bmp_w: u32, bmp_h: u32) -> Option<(f32, f32)> {
+    let (w, h) = fit_aspect_size(target_h * MAX_ICON_ASPECT, target_h, bmp_w, bmp_h);
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// Fits a `(bmp_w, bmp_h)` image into `(left, top, right, bottom)` preserving aspect ratio and
+/// centering along the shorter axis. Returns a zero-area rect for degenerate inputs.
+#[cfg(any(windows, test))]
+fn fit_aspect_rect(
+    (left, top, right, bottom): (f32, f32, f32, f32),
+    bmp_w: u32,
+    bmp_h: u32,
+) -> (f32, f32, f32, f32) {
+    if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let box_w = (right - left).max(0.0);
+    let box_h = (bottom - top).max(0.0);
+    let (draw_w, draw_h) = fit_aspect_size(box_w, box_h, bmp_w, bmp_h);
+    let dx = left + (box_w - draw_w) * 0.5;
+    let dy = top + (box_h - draw_h) * 0.5;
+    (dx, dy, dx + draw_w, dy + draw_h)
+}
+
+/// Inputs describing a single `Mark::Plate` for pure horizontal and vertical layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct PlateMetrics {
+    ax: f32,
+    ay: f32,
+    height: f32,
+    align: Align,
+    scale: f32,
+    text_w: f32,
+    icon_px: Option<(u32, u32)>,
+}
+
+/// Computed slot coordinates for a single `Mark::Plate` so its dark-glass body, left accent bar,
+/// optional aspect-preserving icon, and text never overlap.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlateLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    accent_bar: (f32, f32, f32, f32),
+    accent_w: f32,
+    icon: Option<(f32, f32, f32, f32)>,
+    text_x: f32,
+}
+
+#[cfg(any(windows, test))]
+fn compute_plate_layout(m: PlateMetrics) -> PlateLayout {
+    let h = m.height.max(18.0);
+    let accent_w = (4.5 * m.scale).max(3.0);
+    let pad_left = (12.0 * m.scale).max(8.0);
+    let pad_right = (14.0 * m.scale).max(8.0);
+
+    let icon_size = m
+        .icon_px
+        .and_then(|(bw, bh)| icon_size_for_height(h * 0.68, bw, bh));
+    let (icon_w, icon_gap) = match icon_size {
+        Some((iw, _)) => (iw, 6.0 * m.scale),
+        None => (0.0, 0.0),
+    };
+
+    let w = (pad_left + accent_w + icon_w + icon_gap + m.text_w.max(0.0) + pad_right).max(h * 1.4);
+    let overhang = h * 0.5 * TAN_10_DEG;
+    let left = match m.align {
+        Align::Left => m.ax + overhang,
+        Align::Center => m.ax - w * 0.5,
+        Align::Right => m.ax - w - overhang,
+    };
+    let top = m.ay - h * 0.5;
+    let bar_inset = (3.5 * m.scale).max(2.0);
+    let bar_left = left + (4.0 * m.scale).max(2.0);
+    let accent_bar = (
+        bar_left,
+        top + bar_inset,
+        bar_left + accent_w,
+        top + h - bar_inset,
+    );
+
+    let mut cursor_x = left + pad_left + accent_w;
+    let icon = icon_size.map(|(iw, ih)| {
+        let iy = top + (h - ih) * 0.5;
+        let rect = (cursor_x, iy, cursor_x + iw, iy + ih);
+        cursor_x += iw + icon_gap;
+        rect
+    });
+
+    PlateLayout {
+        left,
+        top,
+        width: w,
+        height: h,
+        accent_bar,
+        accent_w,
+        icon,
+        text_x: cursor_x,
+    }
+}
+
 /// Horizontal slot coordinates computed for a single `Mark::List` row so item icon, label,
 /// optional coin icon, and right-aligned detail never overlap at any panel width or scale.
 #[cfg(any(windows, test))]
@@ -484,8 +621,8 @@ struct ListRowMetrics {
     width: f32,
     row_h: f32,
     scale: f32,
-    has_item_icon: bool,
-    has_coin_icon: bool,
+    item_icon_px: Option<(u32, u32)>,
+    coin_icon_px: Option<(u32, u32)>,
     /// Shared detail column width across the list when aligning a coin icon column, or this row's
     /// own measured detail width when no row in the list displays a coin icon.
     detail_col_w: f32,
@@ -505,15 +642,16 @@ fn compute_list_row_layout(m: ListRowMetrics) -> ListRowLayout {
     );
     let mut cursor_x = bar_x + bar_w + (7.0 * m.scale).max(4.0);
 
-    let item_icon = if m.has_item_icon {
-        let icon_size = m.row_h * 0.72;
-        let iy = m.y + (m.row_h - icon_size) * 0.5;
-        let rect = (cursor_x, iy, cursor_x + icon_size, iy + icon_size);
-        cursor_x += icon_size + (6.0 * m.scale).max(4.0);
-        Some(rect)
-    } else {
-        None
-    };
+    let icon_target_h = m.row_h * 0.72;
+    let item_icon = m
+        .item_icon_px
+        .and_then(|(bw, bh)| icon_size_for_height(icon_target_h, bw, bh))
+        .map(|(iw, ih)| {
+            let iy = m.y + (m.row_h - ih) * 0.5;
+            let rect = (cursor_x, iy, cursor_x + iw, iy + ih);
+            cursor_x += iw + (6.0 * m.scale).max(4.0);
+            rect
+        });
 
     let right_pad = (10.0 * m.scale).max(6.0);
     let right_edge = (m.x + m.width - right_pad).max(cursor_x);
@@ -533,9 +671,10 @@ fn compute_list_row_layout(m: ListRowMetrics) -> ListRowLayout {
     let detail_gap = (6.0 * m.scale).max(4.0);
     let min_label_w = (16.0 * m.scale).max(16.0);
 
-    let (coin_icon, label_right) = if m.has_coin_icon {
-        let coin_w = m.row_h * 0.76;
-        let coin_h = m.row_h * 0.72;
+    let coin_size = m
+        .coin_icon_px
+        .and_then(|(bw, bh)| icon_size_for_height(icon_target_h, bw, bh));
+    let (coin_icon, label_right) = if let Some((coin_w, coin_h)) = coin_size {
         let coin_right = if reserved_detail_w > 0.0 {
             detail_x - coin_gap_right
         } else {
@@ -571,27 +710,6 @@ fn compute_list_row_layout(m: ListRowMetrics) -> ListRowLayout {
         coin_icon,
         detail,
     }
-}
-
-/// Fits a `(bmp_w, bmp_h)` image into `(left, top, right, bottom)` preserving aspect ratio and
-/// centering along the shorter axis.
-#[cfg(any(windows, test))]
-fn fit_aspect_rect(
-    (left, top, right, bottom): (f32, f32, f32, f32),
-    bmp_w: u32,
-    bmp_h: u32,
-) -> (f32, f32, f32, f32) {
-    let box_w = (right - left).max(0.0);
-    let box_h = (bottom - top).max(0.0);
-    if bmp_w == 0 || bmp_h == 0 || box_w <= 0.0 || box_h <= 0.0 {
-        return (left, top, right, bottom);
-    }
-    let scale = (box_w / bmp_w as f32).min(box_h / bmp_h as f32);
-    let draw_w = bmp_w as f32 * scale;
-    let draw_h = bmp_h as f32 * scale;
-    let dx = left + (box_w - draw_w) * 0.5;
-    let dy = top + (box_h - draw_h) * 0.5;
-    (dx, dy, dx + draw_w, dy + draw_h)
 }
 
 #[cfg(windows)]
@@ -684,17 +802,14 @@ mod win {
 
     use super::{
         BufferAction, BufferLifecycle, ListRowMetrics, OverlayPlacement, OverlayState,
-        TargetPlatform, VisibilityInput, WindowPresence, compute_list_row_layout, fit_aspect_rect,
-        host_poll_delay,
+        PlateMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput, WindowPresence,
+        compute_list_row_layout, compute_plate_layout, fit_aspect_rect, host_poll_delay,
     };
     use crate::{
         guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
         live::{CaptureSource, LiveState},
         watch::window as game_window,
     };
-
-    /// Tangent of the 10-degree Blue Archive card slant angle (`tan(10 deg)`).
-    const TAN_10_DEG: f32 = 0.176_326_98;
 
     /// Preferred Windows UI font family supporting crisp Japanese and tabular numeric glyphs.
     const FONT_FAMILY_UTF16: &[u16] = &[
@@ -1297,46 +1412,43 @@ mod win {
             let h = height.max(18.0);
             let font_size = (h * 0.50).max(10.0);
             let icon = icon_name.and_then(|name| self.icon_bitmap(name));
-            let icon_size = if icon.is_some() { h * 0.68 } else { 0.0 };
-            let icon_gap = if icon.is_some() { 6.0 * scale } else { 0.0 };
-            let accent_w = (4.5 * scale).max(3.0);
-            let pad_left = (12.0 * scale).max(8.0);
-            let pad_right = (14.0 * scale).max(8.0);
+            let icon_px = icon.as_ref().map(Self::bitmap_pixel_size);
 
-            let Ok((layout, metrics)) = self.create_layout(text, font_size, true, 0, 1200.0, h)
+            let Ok((text_layout, metrics)) =
+                self.create_layout(text, font_size, true, 0, 1200.0, h)
             else {
                 return;
             };
-            let text_w = metrics.widthIncludingTrailingWhitespace;
-            let w = (pad_left + accent_w + icon_size + icon_gap + text_w + pad_right).max(h * 1.4);
-            let overhang = h * 0.5 * TAN_10_DEG;
-            let left = match align {
-                Align::Left => ax + overhang,
-                Align::Center => ax - w * 0.5,
-                Align::Right => ax - w - overhang,
-            };
-            let top = ay - h * 0.5;
+            let plate = compute_plate_layout(PlateMetrics {
+                ax,
+                ay,
+                height,
+                align,
+                scale,
+                text_w: metrics.widthIncludingTrailingWhitespace,
+                icon_px,
+            });
             let radius = (6.0 * scale).max(3.0);
             let body = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left,
-                    top,
-                    right: left + w,
-                    bottom: top + h,
+                    left: plate.left,
+                    top: plate.top,
+                    right: plate.left + plate.width,
+                    bottom: plate.top + plate.height,
                 },
                 radiusX: radius,
                 radiusY: radius,
             };
-            let bar_inset = (3.5 * scale).max(2.0);
+            let (al, at, ar, ab) = plate.accent_bar;
             let accent_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: left + (4.0 * scale).max(2.0),
-                    top: top + bar_inset,
-                    right: left + (4.0 * scale).max(2.0) + accent_w,
-                    bottom: top + h - bar_inset,
+                    left: al,
+                    top: at,
+                    right: ar,
+                    bottom: ab,
                 },
-                radiusX: accent_w * 0.4,
-                radiusY: accent_w * 0.4,
+                radiusX: plate.accent_w * 0.4,
+                radiusY: plate.accent_w * 0.4,
             };
             let rgb = role_rgb(role);
             let skew = skew_10_deg(ay);
@@ -1367,29 +1479,10 @@ mod win {
                 self.d2d_context.SetTransform(&Matrix3x2::identity());
             }
 
-            let mut cursor_x = left + pad_left + accent_w;
-            if let Some(bmp) = icon {
-                let iy = top + (h - icon_size) * 0.5;
-                let dst = D2D_RECT_F {
-                    left: cursor_x,
-                    top: iy,
-                    right: cursor_x + icon_size,
-                    bottom: iy + icon_size,
-                };
-                // SAFETY: `bmp` was created on `self.d2d_context`.
-                unsafe {
-                    self.d2d_context.DrawBitmap(
-                        &bmp,
-                        Some(&raw const dst),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-                cursor_x += icon_size + icon_gap;
+            if let (Some(bmp), Some(rect)) = (icon, plate.icon) {
+                self.draw_bitmap_fit(&bmp, rect, 1.0);
             }
-            self.draw_text_with_shadow(&layout, cursor_x, top, TEXT_WHITE, scale);
+            self.draw_text_with_shadow(&text_layout, plate.text_x, plate.top, TEXT_WHITE, scale);
         }
 
         fn draw_list(
@@ -1556,10 +1649,18 @@ mod win {
             }
         }
 
-        fn draw_bitmap_fit(&self, bmp: &ID2D1Bitmap1, target: (f32, f32, f32, f32), opacity: f32) {
+        fn bitmap_pixel_size(bmp: &ID2D1Bitmap1) -> (u32, u32) {
             // SAFETY: `bmp` is a valid D2D1 bitmap created on `self.d2d_context`.
             let px = unsafe { bmp.GetPixelSize() };
-            let (left, top, right, bottom) = fit_aspect_rect(target, px.width, px.height);
+            (px.width, px.height)
+        }
+
+        fn draw_bitmap_fit(&self, bmp: &ID2D1Bitmap1, target: (f32, f32, f32, f32), opacity: f32) {
+            let (bmp_w, bmp_h) = Self::bitmap_pixel_size(bmp);
+            let (left, top, right, bottom) = fit_aspect_rect(target, bmp_w, bmp_h);
+            if right <= left || bottom <= top {
+                return;
+            }
             let dst = D2D_RECT_F {
                 left,
                 top,
@@ -1593,8 +1694,8 @@ mod win {
                 width: row.width,
                 row_h: row.row_h,
                 scale: row.scale,
-                has_item_icon: item_bmp.is_some(),
-                has_coin_icon: coin_bmp.is_some(),
+                item_icon_px: item_bmp.as_ref().map(Self::bitmap_pixel_size),
+                coin_icon_px: coin_bmp.as_ref().map(Self::bitmap_pixel_size),
                 detail_col_w: row.detail_col_w,
                 has_detail,
             });
@@ -2877,70 +2978,268 @@ mod tests {
     }
 
     #[test]
+    fn fit_aspect_size_and_rect_handle_landscape_portrait_square_and_zero_boundaries() {
+        // Landscape 146x116 (SchaleDB item/equipment/coin icon) fitted by height.
+        let (lw, lh) = fit_aspect_size(100.0, 30.0, 146, 116);
+        assert!(
+            (lh - 30.0).abs() < 1e-4 && (lw - 30.0 * (146.0 / 116.0)).abs() < 1e-3,
+            "landscape fits full height with 146:116 width, got {lw}x{lh}"
+        );
+
+        // School icon 168x152 fitted inside tighter width box centers vertically.
+        let school_rect = fit_aspect_rect((10.0, 20.0, 31.0, 50.0), 168, 152);
+        let sw = school_rect.2 - school_rect.0;
+        let sh = school_rect.3 - school_rect.1;
+        assert!(
+            (sw - 21.0).abs() < 1e-4 && ((sw / sh) - (168.0 / 152.0)).abs() < 1e-3,
+            "landscape constrained by width preserves 168:152 aspect ratio, got {sw}x{sh}"
+        );
+        let top_pad = school_rect.1 - 20.0;
+        let bottom_pad = 50.0 - school_rect.3;
+        assert!(
+            (top_pad - bottom_pad).abs() < 1e-4 && top_pad > 0.0,
+            "vertical letterbox padding is centered ({top_pad} vs {bottom_pad})"
+        );
+
+        // Portrait 100x200 inside square box centers horizontally.
+        let portrait_rect = fit_aspect_rect((10.0, 20.0, 50.0, 60.0), 100, 200);
+        let pw = portrait_rect.2 - portrait_rect.0;
+        let ph = portrait_rect.3 - portrait_rect.1;
+        assert!(
+            (pw - 20.0).abs() < 1e-4 && (ph - 40.0).abs() < 1e-4,
+            "portrait 100x200 fits 40x40 box as 20x40, got {pw}x{ph}"
+        );
+        let left_pad = portrait_rect.0 - 10.0;
+        let right_pad = 50.0 - portrait_rect.2;
+        assert!(
+            (left_pad - right_pad).abs() < 1e-4 && (left_pad - 10.0).abs() < 1e-4,
+            "horizontal pillarbox padding is centered ({left_pad} vs {right_pad})"
+        );
+
+        // Square 100x100 inside square box fills exact box.
+        assert_eq!(
+            fit_aspect_rect((4.0, 8.0, 28.0, 32.0), 100, 100),
+            (4.0, 8.0, 28.0, 32.0),
+            "square icon fills square target box exactly"
+        );
+
+        // Zero-size bitmaps and degenerate target boxes return zero area safely (no NaN/Inf).
+        for (mw, mh, bw, bh) in [
+            (40.0, 40.0, 0, 116),
+            (40.0, 40.0, 146, 0),
+            (40.0, 40.0, 0, 0),
+            (0.0, 40.0, 146, 116),
+            (40.0, 0.0, 146, 116),
+            (-10.0, 40.0, 146, 116),
+            (f32::NAN, 40.0, 146, 116),
+            (f32::INFINITY, 40.0, 146, 116),
+        ] {
+            assert_eq!(
+                fit_aspect_size(mw, mh, bw, bh),
+                (0.0, 0.0),
+                "degenerate fit_aspect_size({mw}, {mh}, {bw}, {bh}) returns (0, 0)"
+            );
+        }
+        let zero_rect = fit_aspect_rect((10.0, 20.0, 50.0, 60.0), 0, 116);
+        assert!(
+            (zero_rect.2 - zero_rect.0).abs() < 1e-6 && (zero_rect.3 - zero_rect.1).abs() < 1e-6,
+            "zero-size bitmap produces zero-area rect, got {zero_rect:?}"
+        );
+        let inv_rect = fit_aspect_rect((50.0, 60.0, 10.0, 20.0), 146, 116);
+        assert!(
+            (inv_rect.2 - inv_rect.0).abs() < 1e-6 && (inv_rect.3 - inv_rect.1).abs() < 1e-6,
+            "inverted box produces zero-area rect, got {inv_rect:?}"
+        );
+
+        // Height-based icon sizing preserves full height for normal icons and caps ultra-wide ones.
+        let (iw, ih) = icon_size_for_height(30.0, 146, 116).expect("146x116 valid");
+        assert!((ih - 30.0).abs() < 1e-4 && ((iw / ih) - (146.0 / 116.0)).abs() < 1e-3);
+        let (pw, ph) = icon_size_for_height(30.0, 100, 200).expect("portrait valid");
+        assert!((ph - 30.0).abs() < 1e-4 && (pw - 15.0).abs() < 1e-4);
+        let (uw, uh) = icon_size_for_height(30.0, 1000, 100).expect("ultra-wide valid");
+        assert!(
+            (uw - 30.0 * MAX_ICON_ASPECT).abs() < 1e-4 && ((uw / uh) - 10.0).abs() < 1e-3,
+            "ultra-wide icon caps width at MAX_ICON_ASPECT while keeping 10:1 ratio, got {uw}x{uh}"
+        );
+        assert_eq!(icon_size_for_height(30.0, 0, 116), None);
+        assert_eq!(icon_size_for_height(0.0, 146, 116), None);
+    }
+
+    #[test]
+    fn plate_layout_preserves_icon_aspect_ratio_and_prevents_normal_shop_overlap() {
+        let base = PlateMetrics {
+            ax: 1134.0,
+            ay: 130.0,
+            height: 46.0,
+            align: Align::Left,
+            scale: 1.0,
+            text_w: 94.0,
+            icon_px: Some((146, 116)),
+        };
+        let wide = compute_plate_layout(base);
+        let square = compute_plate_layout(PlateMetrics {
+            icon_px: Some((116, 116)),
+            ..base
+        });
+        let portrait = compute_plate_layout(PlateMetrics {
+            icon_px: Some((100, 200)),
+            ..base
+        });
+        let no_icon = compute_plate_layout(PlateMetrics {
+            icon_px: None,
+            ..base
+        });
+        let zero_icon = compute_plate_layout(PlateMetrics {
+            icon_px: Some((0, 116)),
+            ..base
+        });
+
+        let wide_icon = wide.icon.expect("landscape icon rect present");
+        let wide_width = wide_icon.2 - wide_icon.0;
+        let wide_height = wide_icon.3 - wide_icon.1;
+        assert!(
+            ((wide_width / wide_height) - (146.0 / 116.0)).abs() < 1e-3,
+            "plate icon preserves 146:116 ratio (got {wide_width}x{wide_height})"
+        );
+        assert!(
+            wide_icon.0 > wide.accent_bar.2 && wide.text_x > wide_icon.2,
+            "plate icon sits strictly between accent bar and text"
+        );
+        let square_icon = square.icon.expect("square icon rect present");
+        assert!(
+            ((square_icon.2 - square_icon.0) - (square_icon.3 - square_icon.1)).abs() < 1e-4,
+            "square bitmap yields square plate icon"
+        );
+        assert!(
+            wide.width > square.width + 7.0 && wide.text_x > square.text_x + 7.0,
+            "landscape icon expands plate width and advances text_x accordingly"
+        );
+
+        let portrait_icon = portrait.icon.expect("portrait icon rect present");
+        assert!(
+            (((portrait_icon.2 - portrait_icon.0) / (portrait_icon.3 - portrait_icon.1)) - 0.5)
+                .abs()
+                < 1e-3,
+            "portrait bitmap yields 1:2 icon"
+        );
+        assert_eq!(no_icon.icon, None);
+        assert_eq!(zero_icon, no_icon, "zero-size icon behaves like no icon");
+
+        // Normal shop layout: credit plate (Align::Right at 1118) + orb plate (Align::Left at 1134)
+        // must keep exact 16 px slanted gap and leave the filter button (x >= 1346) unobstructed.
+        let credit = compute_plate_layout(PlateMetrics {
+            ax: 1118.0,
+            ay: 130.0,
+            height: 46.0,
+            align: Align::Right,
+            scale: 1.0,
+            text_w: 108.0,
+            icon_px: Some((146, 116)),
+        });
+        let orb = compute_plate_layout(PlateMetrics {
+            ax: 1134.0,
+            ay: 130.0,
+            height: 46.0,
+            align: Align::Left,
+            scale: 1.0,
+            text_w: 108.0,
+            icon_px: Some((146, 116)),
+        });
+        let overhang = credit.height * 0.5 * TAN_10_DEG;
+        let credit_slanted_right = credit.left + credit.width + overhang;
+        let orb_slanted_left = orb.left - overhang;
+        let orb_slanted_right = orb.left + orb.width + overhang;
+        assert!(
+            (credit_slanted_right - 1118.0).abs() < 1e-3,
+            "right-aligned credit plate slanted edge stops at anchor x=1118"
+        );
+        assert!(
+            (orb_slanted_left - 1134.0).abs() < 1e-3,
+            "left-aligned orb plate slanted edge starts at anchor x=1134"
+        );
+        assert!(
+            (orb_slanted_left - credit_slanted_right - 16.0).abs() < 1e-3,
+            "visual gap between credit and orb plates stays 16 px"
+        );
+        assert!(
+            orb_slanted_right + 4.0 < 1346.0,
+            "orb plate (including outer glow) stays clear of filter button at x=1346 (right={orb_slanted_right})"
+        );
+    }
+
+    fn standard_row_metrics(
+        item_icon_px: Option<(u32, u32)>,
+        coin_icon_px: Option<(u32, u32)>,
+        detail_col_w: f32,
+        has_detail: bool,
+    ) -> ListRowMetrics {
+        ListRowMetrics {
+            x: 556.0,
+            y: 218.0,
+            width: 360.0,
+            row_h: 30.0,
+            scale: 1.0,
+            item_icon_px,
+            coin_icon_px,
+            detail_col_w,
+            has_detail,
+        }
+    }
+
+    #[test]
     fn list_row_layout_prevents_overlap_across_coin_icon_detail_and_narrow_widths() {
+        let narrow = |px| ListRowMetrics {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            row_h: 20.0,
+            scale: 0.5,
+            item_icon_px: Some(px),
+            coin_icon_px: Some(px),
+            detail_col_w: 40.0,
+            has_detail: true,
+        };
         let cases = [
             (
-                "multi-coin with detail",
-                ListRowMetrics {
-                    x: 556.0,
-                    y: 218.0,
-                    width: 360.0,
-                    row_h: 30.0,
-                    scale: 1.0,
-                    has_item_icon: true,
-                    has_coin_icon: true,
-                    detail_col_w: 54.0,
-                    has_detail: true,
-                },
+                "multi-coin with detail (146x116 icons)",
+                standard_row_metrics(Some((146, 116)), Some((146, 116)), 54.0, true),
                 true,
                 true,
             ),
             (
                 "multi-coin without detail (reserved fallback)",
-                ListRowMetrics {
-                    x: 556.0,
-                    y: 218.0,
-                    width: 360.0,
-                    row_h: 30.0,
-                    scale: 1.0,
-                    has_item_icon: true,
-                    has_coin_icon: true,
-                    detail_col_w: 0.0,
-                    has_detail: false,
-                },
+                standard_row_metrics(Some((146, 116)), Some((146, 116)), 0.0, false),
                 true,
                 false,
             ),
             (
                 "single-coin without coin icon",
-                ListRowMetrics {
-                    x: 556.0,
-                    y: 218.0,
-                    width: 360.0,
-                    row_h: 30.0,
-                    scale: 1.0,
-                    has_item_icon: true,
-                    has_coin_icon: false,
-                    detail_col_w: 48.0,
-                    has_detail: true,
-                },
+                standard_row_metrics(Some((146, 116)), None, 48.0, true),
                 false,
                 true,
             ),
             (
-                "narrow panel width",
-                ListRowMetrics {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 120.0,
-                    row_h: 20.0,
-                    scale: 0.5,
-                    has_item_icon: true,
-                    has_coin_icon: true,
-                    detail_col_w: 40.0,
-                    has_detail: true,
-                },
+                "portrait and square icons",
+                standard_row_metrics(Some((100, 200)), Some((100, 100)), 48.0, true),
                 true,
+                true,
+            ),
+            (
+                "zero-size icons treated as absent",
+                standard_row_metrics(Some((0, 116)), Some((146, 0)), 48.0, true),
+                false,
+                true,
+            ),
+            (
+                "narrow panel width with square icons",
+                narrow((100, 100)),
+                true,
+                true,
+            ),
+            (
+                "narrow panel drops coin icon when wide icons leave insufficient label width",
+                narrow((146, 116)),
+                false,
                 true,
             ),
         ];
@@ -2948,19 +3247,27 @@ mod tests {
         for (label, metrics, expect_coin, expect_detail) in cases {
             assert_row_layout_invariants(label, metrics, expect_coin, expect_detail);
         }
+    }
 
-        // Aspect-ratio fit preserves 146x116 SchaleDB coin proportions centered inside box.
-        let fitted = fit_aspect_rect((100.0, 200.0, 122.8, 221.6), 146, 116);
-        let fitted_w = fitted.2 - fitted.0;
-        let fitted_h = fitted.3 - fitted.1;
-        assert!(
-            ((fitted_w / fitted_h) - (146.0 / 116.0)).abs() < 0.01,
-            "fit_aspect_rect preserves 146:116 coin aspect ratio (got {fitted_w}x{fitted_h})"
-        );
-        assert!(
-            fitted.0 >= 100.0 && fitted.1 >= 200.0 && fitted.2 <= 122.81 && fitted.3 <= 221.61,
-            "fit_aspect_rect stays inside target box"
-        );
+    #[test]
+    fn list_row_layout_preserves_icon_aspect_ratio_for_item_and_coin() {
+        let wide_layout = compute_list_row_layout(standard_row_metrics(
+            Some((146, 116)),
+            Some((146, 116)),
+            54.0,
+            true,
+        ));
+        let item_rect = wide_layout.item_icon.expect("item icon present");
+        let coin_rect = wide_layout.coin_icon.expect("coin icon present");
+        for (name, rect) in [("item_icon", item_rect), ("coin_icon", coin_rect)] {
+            let rect_w = rect.2 - rect.0;
+            let rect_h = rect.3 - rect.1;
+            assert!(
+                (rect_h - 30.0 * 0.72).abs() < 1e-4
+                    && ((rect_w / rect_h) - (146.0 / 116.0)).abs() < 1e-3,
+                "{name} renders at full height with 146:116 aspect ratio (got {rect_w}x{rect_h})"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -3226,12 +3533,77 @@ mod tests {
             oa > 200 && opx > 500,
             "orb plate painted cleanly left of filter button (max_a={oa}, px={opx})"
         );
+        let (gx0, gy0, gx1, gy1) = proj_top_box(&nvp, (1123.0, 106.0, 1129.0, 154.0));
+        let (ga, gpx) = alpha_in_region(&normal_bgra, nw, gx0, gy0, gx1, gy1);
+        assert_eq!(
+            (ga, gpx),
+            (0, 0),
+            "visual gap between credit and orb plates remains completely clear"
+        );
         let (fx0, fy0, fx1, fy1) = proj_top_box(&nvp, (1346.0, 100.0, 1560.0, 165.0));
         let (fa, fpx) = alpha_in_region(&normal_bgra, nw, fx0, fy0, fx1, fy1);
         assert_eq!(
             (fa, fpx),
             (0, 0),
             "filter button region remains completely unobstructed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_plate_preserves_native_aspect_ratio_of_landscape_icon() {
+        // Measure native gold-pixel bounding box ratio of `currency_icon_gold` (146x116).
+        let (bytes, _) = crate::icon("currency_icon_gold").expect("credit icon embedded");
+        let src_rgba = image::load_from_memory(bytes)
+            .expect("credit icon decodes")
+            .to_rgba8();
+        let (mut s_min_x, mut s_max_x, mut s_min_y, mut s_max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for (x, y, px) in src_rgba.enumerate_pixels() {
+            let [r, g, b, a] = px.0;
+            if a > 128 && r > b.saturating_add(40) && g > b.saturating_add(20) {
+                s_min_x = s_min_x.min(x);
+                s_max_x = s_max_x.max(x);
+                s_min_y = s_min_y.min(y);
+                s_max_y = s_max_y.max(y);
+            }
+        }
+        let src_ratio = (s_max_x - s_min_x + 1) as f32 / (s_max_y - s_min_y + 1) as f32;
+
+        // Render a tall plate with `currency_icon_gold` and Neutral (slate-blue) border so only
+        // the icon produces gold pixels.
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let mark = Mark::icon_plate(
+            (200.0, 200.0),
+            100.0,
+            Align::Left,
+            Role::Neutral,
+            "currency_icon_gold",
+            "12.5人分",
+        );
+        let bgra = win::render_offscreen_bgra(&vp, &[mark]).expect("offscreen plate renders");
+
+        let (mut r_min_x, mut r_max_x, mut r_min_y, mut r_max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 140..260u32 {
+            for x in 200..360u32 {
+                let idx = ((y * 1920 + x) * 4) as usize;
+                let (blue, green, red, alpha) =
+                    (bgra[idx], bgra[idx + 1], bgra[idx + 2], bgra[idx + 3]);
+                if alpha > 128 && red > blue.saturating_add(40) && green > blue.saturating_add(20) {
+                    r_min_x = r_min_x.min(x);
+                    r_max_x = r_max_x.max(x);
+                    r_min_y = r_min_y.min(y);
+                    r_max_y = r_max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            r_max_x > r_min_x && r_max_y > r_min_y,
+            "rendered credit icon gold pixels detected"
+        );
+        let rendered_ratio = (r_max_x - r_min_x + 1) as f32 / (r_max_y - r_min_y + 1) as f32;
+        assert!(
+            (rendered_ratio - src_ratio).abs() / src_ratio < 0.06,
+            "rendered plate icon preserves source aspect ratio (src={src_ratio:.3}, rendered={rendered_ratio:.3})"
         );
     }
 
