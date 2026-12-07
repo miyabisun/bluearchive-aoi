@@ -66,11 +66,12 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
         Some("mission") => mission::areas(),
         Some("bounty") => bounty::areas(),
         Some("schedule") => schedule::list_areas(),
+        Some("schedule-rooms") => schedule::rooms_dialog_areas(),
         Some(_) => vec![credit::NUMBER, credit::ICON],
         None => student::areas(),
     };
     let room = match only {
-        Some("place" | "location" | "room") => SCHEDULE_ROOM * u,
+        Some("place" | "location" | "room" | "schedule-rooms") => SCHEDULE_ROOM * u,
         _ => ROOM * u,
     };
     let mut kept: Vec<(f32, f32, f32, f32)> = areas
@@ -151,13 +152,14 @@ fn main() {
                 "mission",
                 "bounty",
                 "schedule",
+                "schedule-rooms",
             ]
             .contains(&only.as_str()) =>
         {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule|schedule-rooms]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -295,6 +297,7 @@ fn verify_with_recognizer(
         }
         Some("bounty") => verify_bounty(&recognizer, from, image, read),
         Some("schedule") => verify_schedule_list(&recognizer, from, image, read),
+        Some("schedule-rooms") => verify_schedule_rooms(&recognizer, from, image, read),
         _ => {
             let (whole, part) = (
                 recognizer.read_student(image),
@@ -366,6 +369,26 @@ fn verify_schedule_list(
         whole.is_some(),
         "{from} is no schedule location select screen"
     );
+    assert_eq!(whole, part, "{from} reads otherwise once masked");
+}
+
+fn verify_schedule_rooms(
+    recognizer: &Recognizer,
+    from: &str,
+    image: &image::RgbImage,
+    read: &image::RgbImage,
+) {
+    let (whole_ink, part_ink) = (schedule::room_ink(image), schedule::room_ink(read));
+    assert!(whole_ink.is_some(), "{from} shows no schedule first room");
+    assert_eq!(
+        whole_ink, part_ink,
+        "{from}'s first room reads otherwise once masked"
+    );
+    let (whole, part) = (
+        recognizer.read_schedule_rooms(image),
+        recognizer.read_schedule_rooms(read),
+    );
+    assert!(whole.is_some(), "{from} is no schedule rooms dialog");
     assert_eq!(whole, part, "{from} reads otherwise once masked");
 }
 

@@ -27,7 +27,7 @@ use crate::{
     mission::MissionSeen,
     overlay::{OverlayHost, OverlayState},
     plan::{BlueprintRow, NeedRow, Target, UnknownRow},
-    schedule::ScheduleSeen,
+    schedule::{ScheduleRoomsSeen, ScheduleSeen},
     scrimmage::ScrimmageSeen,
     shop::ShopRow,
     strategy::{PlanShop, Reserve},
@@ -292,7 +292,8 @@ impl Snapshot {
             | Update::Commission(_)
             | Update::Mission(_)
             | Update::Bounty(_)
-            | Update::Schedule(_) => return,
+            | Update::Schedule(_)
+            | Update::ScheduleRooms(_) => return,
             Update::List(List::Items, rows) => {
                 self.items = rows;
                 self.read_at.items = read;
@@ -378,6 +379,7 @@ pub struct Live {
     pub mission: Option<MissionSeen>,
     pub bounty: Option<BountySeen>,
     pub schedule: Option<ScheduleSeen>,
+    pub schedule_rooms: Option<ScheduleRoomsSeen>,
     pub phone: Link,
     pub cast: Cast,
 }
@@ -393,6 +395,7 @@ impl Live {
             mission: None,
             bounty: None,
             schedule: None,
+            schedule_rooms: None,
             phone: snapshot.phone.clone(),
             cast: snapshot.cast.clone(),
         }
@@ -412,6 +415,7 @@ impl Live {
         self.mission = None;
         self.bounty = None;
         self.schedule = None;
+        self.schedule_rooms = None;
     }
 
     fn retain_overlays_for(&mut self, place: Option<Place>) {
@@ -433,6 +437,13 @@ impl Live {
         }
         if place != Some(Place::Screen(crate::schedule::TITLE)) {
             self.schedule = None;
+        }
+        if self
+            .schedule_rooms
+            .as_ref()
+            .is_some_and(|rooms| place != Some(Place::Schedule(rooms.school)))
+        {
+            self.schedule_rooms = None;
         }
         // Keep `self.mission` when `place == None` (the 任務 screen has no `Place` whenever no
         // campaign is active); clear it only when entering another named screen.
@@ -599,6 +610,13 @@ impl Core {
                 let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.status = status.clone();
                 live.schedule = seen;
+                drop(live);
+                self.refresh_overlay();
+            }
+            Some(Update::ScheduleRooms(seen)) => {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.status = status.clone();
+                live.schedule_rooms = seen;
                 drop(live);
                 self.refresh_overlay();
             }
@@ -887,6 +905,7 @@ impl Core {
                 mission: live.mission.as_ref(),
                 bounty: live.bounty.as_ref(),
                 schedule: live.schedule.as_ref(),
+                schedule_rooms: live.schedule_rooms.as_ref(),
             },
         )
     }
@@ -952,6 +971,17 @@ impl Core {
             return;
         }
         live.schedule = seen;
+        drop(live);
+        self.refresh_overlay();
+    }
+
+    /// Updates the currently observed 「すべてのスケジュール」 (All Schedules) room dialog and refreshes the overlay.
+    pub fn set_schedule_rooms_seen(&self, seen: Option<ScheduleRoomsSeen>) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if live.schedule_rooms == seen {
+            return;
+        }
+        live.schedule_rooms = seen;
         drop(live);
         self.refresh_overlay();
     }
@@ -1968,6 +1998,88 @@ mod tests {
             assert_eq!(core.overlay_marks().len(), 1);
         }
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Schedule(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_schedule_rooms_overlay_tracks_dialog_preserves_credits_and_clears_cleanly() {
+        use crate::schedule::{self, ScheduleRoomsSeen};
+
+        let (core, dir, mut rx) = shop_overlay_test_core("schedule-rooms", &Kept::default());
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("ゲヘナ"))))),
+        );
+        while rx.try_recv().is_ok() {}
+
+        let seen = ScheduleRoomsSeen {
+            location_index: 2,
+            location: "ゲヘナ学園・中央区",
+            school: Some("ゲヘナ"),
+            slots: [true; 8],
+        };
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::ScheduleRooms(Some(seen.clone()))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "ScheduleRooms update must NOT trigger GPUI window repaints"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                core.overlay_marks().len(),
+                10,
+                "8-card Gehenna dialog emits 5 rarity frames + 5 single-tier StockTables"
+            );
+        } else {
+            assert_eq!(core.overlay_marks(), Vec::new());
+        }
+
+        // Periodic credit snapshot update must preserve live.schedule_rooms.
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Credits(987_654)));
+        assert!(core.live().schedule_rooms.is_some());
+        if cfg!(windows) {
+            assert_eq!(core.overlay_marks().len(), 10);
+        }
+
+        // Closing the dialog back to スケジュールを選択 clears marks via Update::ScheduleRooms(None).
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::ScheduleRooms(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Switching to another school's Place::Schedule clears stale rooms immediately.
+        core.set_schedule_rooms_seen(Some(seen.clone()));
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("アビドス"))))),
+        );
+        assert_eq!(core.live().schedule_rooms, None);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Leaving Place::Schedule for another screen clears live.schedule_rooms via retain_overlays_for.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("ゲヘナ"))))),
+        );
+        core.set_schedule_rooms_seen(Some(seen.clone()));
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(schedule::TITLE)))),
+        );
+        assert_eq!(core.live().schedule_rooms, None);
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        // Pausing clears live.schedule_rooms so resuming never flashes stale marks.
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Schedule(Some("ゲヘナ"))))),
+        );
+        core.set_schedule_rooms_seen(Some(seen));
+        core.set_paused(true);
+        assert_eq!(core.live().schedule_rooms, None);
+        core.set_paused(false);
         assert_eq!(core.overlay_marks(), Vec::new());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -11,9 +11,9 @@ use crate::{
     app::Snapshot,
     bounty::{self, BountySeen},
     commission::{CommissionScreen, CommissionSeen},
-    kinds::{Enhancement, SchoolMaterials},
+    kinds::{Enhancement, SchoolMaterials, SkillBoxes},
     mission::{self, MissionSeen, MissionTab},
-    schedule::{self, ScheduleSeen},
+    schedule::{self, ScheduleRoomsSeen, ScheduleSeen},
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
     shop::{ShopRow, VisibleCard},
@@ -51,6 +51,14 @@ pub enum Role {
     Good,
     /// Neutral informational accent (slate blue).
     Neutral,
+    /// Rarity tier 1 / 初級 border accent (tactical grey).
+    TierN,
+    /// Rarity tier 2 / 中級 border accent (rarity blue).
+    TierR,
+    /// Rarity tier 3 / 上級 border accent (rarity yellow/gold).
+    TierSr,
+    /// Rarity tier 4 / 最上級 border accent (rarity purple).
+    TierSsr,
 }
 
 /// Contour shape for framed marks.
@@ -562,6 +570,7 @@ pub struct ScreenViews<'a> {
     pub mission: Option<&'a MissionSeen>,
     pub bounty: Option<&'a BountySeen>,
     pub schedule: Option<&'a ScheduleSeen>,
+    pub schedule_rooms: Option<&'a ScheduleRoomsSeen>,
 }
 
 /// Builds Tactical HUD overlay marks for the currently active game screen.
@@ -584,6 +593,9 @@ pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<
     }
     if let Some(seen) = views.schedule {
         return for_schedule(seen, &snapshot.kinds.schools);
+    }
+    if let Some(seen) = views.schedule_rooms {
+        return for_schedule_rooms(seen, &snapshot.kinds.schools, &snapshot.kinds.skill_boxes);
     }
     let Some(place) = place else {
         return Vec::new();
@@ -1473,6 +1485,125 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
                 width,
                 Role::Recommend,
                 view::SCHEDULE_TIERS.start,
+                rows,
+            )
+            .with_anchor(Anchor::Middle),
+        );
+    }
+    marks
+}
+
+/// Outward expansion of each rarity-tier grouping border around room cards in the
+/// 「すべてのスケジュール」 modal (leaves >= 5 px crisp gap between neighboring borders inside
+/// the 12–14 px inter-card gutters).
+const SCHEDULE_ROOM_FRAME_PAD: f32 = 1.0;
+/// Width and bottom-right insets of the single-tier BD / tech note `Mark::StockTable` tucked
+/// inside each rarity group on the 「すべてのスケジュール」 modal (stays clear of room titles
+/// and up to 3 student portraits).
+const SCHEDULE_ROOM_TABLE_WIDTH: f32 = 114.0;
+const SCHEDULE_ROOM_TABLE_INSET_X: f32 = 8.0;
+const SCHEDULE_ROOM_TABLE_INSET_Y: f32 = 8.0;
+
+/// Builds a 1-column `StockRow` for a single rarity tier (`tier` in `0..4`), using that exact
+/// tier's item icon so the player sees the tier-matched BD or tech note icon beside its count.
+fn schedule_room_tier_row(cell: Option<&HeldCell>) -> StockRow {
+    match cell {
+        Some(item) => StockRow {
+            icon: (!item.icon.is_empty()).then(|| item.icon.clone()),
+            tiers: vec![StockCell::Single(stock_value(item))],
+        },
+        None => StockRow {
+            icon: None,
+            tiers: vec![StockCell::Empty],
+        },
+    }
+}
+
+/// Generates Tactical HUD rarity-tier grouping frames and per-tier BD / tech note stock tables
+/// for the 「すべてのスケジュール」 (All Schedules) room dialog:
+/// - Cards 1–2 (`slots 0..2`): 初級 (`Role::TierN`, grey) grouped in one border
+/// - Card 3 (`slot 2`) & Card 4 (`slot 3`): 中級 (`Role::TierR`, blue) split across the row wrap
+///   into two separate borders and two stock tables
+/// - Cards 5–6 (`slots 4..6`): 上級 (`Role::TierSr`, yellow/gold) grouped in one border
+/// - Cards 7–8 (`slots 6..8`): 最上級 (`Role::TierSsr`, purple) grouped in one border (wrapping
+///   Card 7 alone when Card 8 is absent, such as on シャーレオフィス / シャーレ居住区)
+///
+/// School locations show that school's BD and tech note counts; shared locations (`school == None`)
+/// show the aggregated choice-box totals (`view::box_totals`) for each tier.
+pub fn for_schedule_rooms(
+    seen: &ScheduleRoomsSeen,
+    schools: &[SchoolMaterials],
+    skill_boxes: &[SkillBoxes],
+) -> Vec<Mark> {
+    const GROUPS: [(usize, Role, &[usize]); 5] = [
+        (0, Role::TierN, &[0, 1]),
+        (1, Role::TierR, &[2]),
+        (1, Role::TierR, &[3]),
+        (2, Role::TierSr, &[4, 5]),
+        (3, Role::TierSsr, &[6, 7]),
+    ];
+
+    let school = seen
+        .school
+        .and_then(|name| schools.iter().find(|s| s.name == name));
+    let box_totals = seen
+        .school
+        .is_none()
+        .then(|| view::box_totals(skill_boxes))
+        .flatten();
+
+    let mut marks = Vec::with_capacity(GROUPS.len() * 2);
+    for (tier, role, group_slots) in GROUPS {
+        let mut bounds: Option<Area> = None;
+        for &slot in group_slots {
+            if !seen.slots[slot] {
+                continue;
+            }
+            let Some(card) = schedule::room_card_area(slot) else {
+                continue;
+            };
+            bounds = Some(match bounds {
+                None => card,
+                Some((l, t, r, b)) => (l.min(card.0), t.min(card.1), r.max(card.2), b.max(card.3)),
+            });
+        }
+        let Some((left, top, right, bottom)) = bounds else {
+            continue;
+        };
+
+        let frame_area = (
+            left - SCHEDULE_ROOM_FRAME_PAD,
+            top - SCHEDULE_ROOM_FRAME_PAD,
+            right + SCHEDULE_ROOM_FRAME_PAD,
+            bottom + SCHEDULE_ROOM_FRAME_PAD,
+        );
+        marks.push(Mark::frame(frame_area, Shape::Rounded, role).with_anchor(Anchor::Middle));
+
+        let (bd_cell, note_cell) = if let Some(sc) = school {
+            (sc.bd[tier].as_ref(), sc.notes[tier].as_ref())
+        } else if let Some(totals) = &box_totals {
+            (
+                totals.bd[tier].as_ref().map(|t| &t.cell),
+                totals.notes[tier].as_ref().map(|t| &t.cell),
+            )
+        } else {
+            (None, None)
+        };
+        if bd_cell.is_none() && note_cell.is_none() {
+            continue;
+        }
+        let rows = vec![
+            schedule_room_tier_row(bd_cell),
+            schedule_room_tier_row(note_cell),
+        ];
+        let table_left = right - SCHEDULE_ROOM_TABLE_INSET_X - SCHEDULE_ROOM_TABLE_WIDTH;
+        let table_bottom = bottom - SCHEDULE_ROOM_TABLE_INSET_Y;
+        marks.push(
+            Mark::stock_table_tiers(
+                (table_left, table_bottom),
+                SCHEDULE_ROOM_TABLE_WIDTH,
+                role,
+                tier,
                 rows,
             )
             .with_anchor(Anchor::Middle),
@@ -3609,5 +3740,283 @@ mod tests {
             }],
         };
         assert_eq!(for_schedule(&tight, &schools), Vec::new());
+    }
+
+    fn sample_skill_boxes() -> Vec<SkillBoxes> {
+        use crate::quantity::Count;
+        let mk = |id: i64, icon: &str, held: Option<Count>| {
+            Some(HeldCell {
+                id,
+                name: format!("box-{id}"),
+                icon: icon.to_owned(),
+                held,
+                need: None,
+            })
+        };
+        vec![
+            SkillBoxes {
+                all: true,
+                schools: vec!["トリニティ".to_owned(), "ゲヘナ".to_owned()],
+                bd: [
+                    mk(
+                        100,
+                        "item_icon_exskillcd_selection_0",
+                        Some(Count::Exact(10)),
+                    ),
+                    mk(
+                        101,
+                        "item_icon_exskillcd_selection_1",
+                        Some(Count::Exact(20)),
+                    ),
+                    mk(
+                        102,
+                        "item_icon_exskillcd_selection_2",
+                        Some(Count::Exact(5)),
+                    ),
+                    mk(
+                        103,
+                        "item_icon_exskillcd_selection_3",
+                        Some(Count::Exact(3)),
+                    ),
+                ],
+                notes: [
+                    mk(
+                        200,
+                        "item_icon_skillbook_selection_0",
+                        Some(Count::Exact(40)),
+                    ),
+                    mk(
+                        201,
+                        "item_icon_skillbook_selection_1",
+                        Some(Count::Exact(12)),
+                    ),
+                    mk(
+                        202,
+                        "item_icon_skillbook_selection_2",
+                        Some(Count::Exact(8)),
+                    ),
+                    mk(203, "item_icon_skillbook_selection_3", None),
+                ],
+            },
+            SkillBoxes {
+                all: false,
+                schools: vec!["ゲヘナ".to_owned()],
+                bd: [
+                    mk(
+                        110,
+                        "item_icon_exskillcd_selection_0",
+                        Some(Count::Exact(4)),
+                    ),
+                    mk(
+                        111,
+                        "item_icon_exskillcd_selection_1",
+                        Some(Count::Exact(5)),
+                    ),
+                    mk(
+                        112,
+                        "item_icon_exskillcd_selection_2",
+                        Some(Count::Exact(2)),
+                    ),
+                    mk(
+                        113,
+                        "item_icon_exskillcd_selection_3",
+                        Some(Count::Exact(1)),
+                    ),
+                ],
+                notes: [
+                    mk(
+                        210,
+                        "item_icon_skillbook_selection_0",
+                        Some(Count::Exact(6)),
+                    ),
+                    mk(
+                        211,
+                        "item_icon_skillbook_selection_1",
+                        Some(Count::Exact(3)),
+                    ),
+                    mk(
+                        212,
+                        "item_icon_skillbook_selection_2",
+                        Some(Count::Exact(1)),
+                    ),
+                    mk(213, "item_icon_skillbook_selection_3", None),
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn for_schedule_rooms_groups_eight_school_cards_with_split_mid_tier_and_tier_icons() {
+        let schools = vec![sample_schedule_school("ゲヘナ", "gehenna")];
+        let seen = ScheduleRoomsSeen {
+            location_index: 2,
+            location: "ゲヘナ学園・中央区",
+            school: Some("ゲヘナ"),
+            slots: [true; 8],
+        };
+        let marks = for_schedule_rooms(&seen, &schools, &[]);
+        assert_eq!(
+            marks.len(),
+            10,
+            "5 rarity frames + 5 single-tier stock tables"
+        );
+
+        let frames: Vec<(Area, Role)> = marks
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Frame {
+                    area,
+                    shape: Shape::Rounded,
+                    role,
+                    rank: None,
+                    tag: None,
+                    anchor: Anchor::Middle,
+                } => Some((*area, *role)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                ((193.0, 271.0, 1216.0, 485.0), Role::TierN),
+                ((1226.0, 271.0, 1732.0, 485.0), Role::TierR),
+                ((193.0, 497.0, 699.0, 711.0), Role::TierR),
+                ((710.0, 497.0, 1732.0, 711.0), Role::TierSr),
+                ((193.0, 724.0, 1216.0, 938.0), Role::TierSsr),
+            ]
+        );
+
+        let tables: Vec<(usize, Role, Option<&str>, Option<&str>)> = marks
+            .iter()
+            .filter_map(|m| match m {
+                Mark::StockTable {
+                    tier_start,
+                    role,
+                    rows,
+                    anchor: Anchor::Middle,
+                    ..
+                } => Some((
+                    *tier_start,
+                    *role,
+                    rows.first().and_then(|r| r.icon.as_deref()),
+                    rows.get(1).and_then(|r| r.icon.as_deref()),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                (
+                    0,
+                    Role::TierN,
+                    Some("item_icon_material_exskill_gehenna_0"),
+                    Some("item_icon_skillbook_gehenna_0"),
+                ),
+                (
+                    1,
+                    Role::TierR,
+                    Some("item_icon_material_exskill_gehenna_1"),
+                    Some("item_icon_skillbook_gehenna_1"),
+                ),
+                (
+                    1,
+                    Role::TierR,
+                    Some("item_icon_material_exskill_gehenna_1"),
+                    Some("item_icon_skillbook_gehenna_1"),
+                ),
+                (
+                    2,
+                    Role::TierSr,
+                    Some("item_icon_material_exskill_gehenna_2"),
+                    Some("item_icon_skillbook_gehenna_2"),
+                ),
+                (
+                    3,
+                    Role::TierSsr,
+                    Some("item_icon_material_exskill_gehenna_3"),
+                    Some("item_icon_skillbook_gehenna_3"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn for_schedule_rooms_handles_seven_card_schale_choice_boxes_and_partial_unlocks() {
+        let boxes = sample_skill_boxes();
+        let schale = ScheduleRoomsSeen {
+            location_index: 0,
+            location: "シャーレオフィス",
+            school: None,
+            slots: [true, true, true, true, true, true, true, false],
+        };
+        let marks = for_schedule_rooms(&schale, &[], &boxes);
+        assert_eq!(
+            marks.len(),
+            10,
+            "7-card Schale emits 5 frames + 5 box tables"
+        );
+
+        // Top-tier (最上級) wraps Card 7 alone (right edge 699, not Card 8's 1216).
+        let Some(Mark::Frame { area, role, .. }) = marks.get(8) else {
+            panic!("expected 5th frame for 最上級");
+        };
+        assert_eq!(*role, Role::TierSsr);
+        assert_eq!(*area, (193.0, 724.0, 699.0, 938.0));
+
+        // Choice-box counts sum across sets (最上級 BD = 3 + 1 = 4, notes = unread —).
+        let Some(Mark::StockTable {
+            bottom_left,
+            tier_start,
+            rows,
+            ..
+        }) = marks.get(9)
+        else {
+            panic!("expected 5th stock table for 最上級");
+        };
+        assert_eq!(*tier_start, 3);
+        assert_eq!(
+            *bottom_left,
+            (698.0 - 8.0 - SCHEDULE_ROOM_TABLE_WIDTH, 937.0 - 8.0)
+        );
+        assert_eq!(
+            rows[0].icon.as_deref(),
+            Some("item_icon_exskillcd_selection_3")
+        );
+        assert_eq!(
+            rows[1].icon.as_deref(),
+            Some("item_icon_skillbook_selection_3")
+        );
+        assert_eq!(
+            rows[0].tiers,
+            vec![StockCell::Single(StockValue {
+                text: "4".to_owned(),
+                role: Role::Neutral,
+                unread: false,
+            })]
+        );
+        assert_eq!(
+            rows[1].tiers,
+            vec![StockCell::Single(StockValue {
+                text: "—".to_owned(),
+                role: Role::Neutral,
+                unread: true,
+            })]
+        );
+
+        // Without box data, shared location still emits rarity borders only.
+        let frames_only = for_schedule_rooms(&schale, &[], &[]);
+        assert_eq!(frames_only.len(), 5);
+        assert!(frames_only.iter().all(|m| matches!(m, Mark::Frame { .. })));
+
+        // Partially unlocked (only Cards 1..3 present): emits 初級 (1-2) and 中級 #1 (3) only.
+        let partial = ScheduleRoomsSeen {
+            location_index: 2,
+            location: "ゲヘナ学園・中央区",
+            school: Some("ゲヘナ"),
+            slots: [true, true, true, false, false, false, false, false],
+        };
+        let partial_marks = for_schedule_rooms(&partial, &[], &[]);
+        assert_eq!(partial_marks.len(), 2, "only present groups emit frames");
     }
 }

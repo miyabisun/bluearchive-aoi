@@ -70,6 +70,9 @@ fn main() {
                 Some(aoi::watch::Update::Schedule(seen)) => {
                     println!("{at:6.1}s schedule {seen:?}");
                 }
+                Some(aoi::watch::Update::ScheduleRooms(seen)) => {
+                    println!("{at:6.1}s schedule_rooms {seen:?}");
+                }
                 Some(aoi::watch::Update::Cast(Cast::Waiting { url, problem, .. })) => {
                     println!("{at:6.1}s waiting at {url} {problem:?}");
                 }

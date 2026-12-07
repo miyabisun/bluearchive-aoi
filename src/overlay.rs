@@ -1201,7 +1201,7 @@ mod win {
                 b: 182.0 / 255.0,
                 a: 0.98,
             },
-            Role::Neutral => TEXT_WHITE,
+            Role::Neutral | Role::TierN | Role::TierR | Role::TierSr | Role::TierSsr => TEXT_WHITE,
         }
     }
 
@@ -1213,11 +1213,29 @@ mod win {
             Role::Warn => (1.0, 196.0 / 255.0, 46.0 / 255.0),
             Role::Good => (56.0 / 255.0, 224.0 / 255.0, 123.0 / 255.0),
             Role::Neutral => (127.0 / 255.0, 168.0 / 255.0, 214.0 / 255.0),
+            Role::TierN => (168.0 / 255.0, 178.0 / 255.0, 192.0 / 255.0),
+            Role::TierR => (48.0 / 255.0, 160.0 / 255.0, 1.0),
+            Role::TierSr => (1.0, 200.0 / 255.0, 42.0 / 255.0),
+            Role::TierSsr => (186.0 / 255.0, 110.0 / 255.0, 1.0),
         }
     }
 
     const fn rgba((r, g, b): (f32, f32, f32), a: f32) -> D2D1_COLOR_F {
         D2D1_COLOR_F { r, g, b, a }
+    }
+
+    /// High-contrast text ink for solid role-colored badges and seek rank pills (>= 4.5:1 WCAG AA).
+    const fn badge_ink(role: Role) -> D2D1_COLOR_F {
+        match role {
+            Role::Recommend
+            | Role::Warn
+            | Role::Good
+            | Role::TierN
+            | Role::TierR
+            | Role::TierSr
+            | Role::TierSsr => rgba(CONTRAST_RIM_RGB, 0.96),
+            Role::Pick | Role::Urgent | Role::Neutral => TEXT_WHITE,
+        }
     }
 
     /// Builds a 10-degree forward-leaning horizontal skew matrix centered at `center_y`.
@@ -1780,12 +1798,7 @@ mod win {
 
             // Re-layout centered inside the exact badge width so the text sits dead center.
             if let Ok((centered, _)) = self.create_layout(label, font_size, true, 1, w, h) {
-                // Dark navy text on bright roles (Recommend/Warn/Good), crisp white on Pick/Urgent.
-                let ink = match role {
-                    Role::Recommend | Role::Warn | Role::Good => rgba(CONTRAST_RIM_RGB, 0.96),
-                    Role::Pick | Role::Urgent | Role::Neutral => TEXT_WHITE,
-                };
-                self.set_color(ink);
+                self.set_color(badge_ink(role));
                 // SAFETY: `centered` layout and `self.brush` are valid on `self.d2d_context`.
                 unsafe {
                     self.d2d_context.DrawTextLayout(
@@ -2694,10 +2707,6 @@ mod win {
             self.draw_seek_chevrons(layout, rgb, scale);
 
             if let (Some(text), Some(rect)) = (rank_str.as_deref(), layout.rank_pill) {
-                let ink = match spec.role {
-                    Role::Recommend | Role::Warn | Role::Good => rgba(CONTRAST_RIM_RGB, 0.96),
-                    Role::Pick | Role::Urgent | Role::Neutral => TEXT_WHITE,
-                };
                 self.draw_seek_pill(
                     SeekPillSpec {
                         rect,
@@ -2705,7 +2714,7 @@ mod win {
                         font_size: rank_font,
                         fill: rgba(rgb, 0.96),
                         border: rgba((1.0, 1.0, 1.0), 0.72),
-                        ink,
+                        ink: badge_ink(spec.role),
                     },
                     scale,
                 );

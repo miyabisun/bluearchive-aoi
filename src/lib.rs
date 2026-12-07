@@ -1292,6 +1292,22 @@ impl Recognizer {
         schedule::first_room(image, &self.texts(image).glyphs)
     }
 
+    /// Reads the 「すべてのスケジュール」 (All Schedules) room selection dialog from a normalized
+    /// frame; returns `None` on non-dialog screens or when dimmed by a sub-dialog.
+    pub fn read_schedule_rooms(&self, image: &RgbImage) -> Option<schedule::ScheduleRoomsSeen> {
+        schedule::read_rooms_dialog(image, &self.texts(image).glyphs)
+    }
+
+    /// Reads the 「すべてのスケジュール」 room selection dialog when `location` has already been
+    /// identified from `read_first_room_in_crop`.
+    pub fn read_schedule_rooms_for_location(
+        &self,
+        image: &RgbImage,
+        location: &'static schedule::Location,
+    ) -> Option<schedule::ScheduleRoomsSeen> {
+        schedule::read_rooms_dialog_for_location(image, location)
+    }
+
     pub fn students(&self) -> &[(i64, String)] {
         &self.students
     }

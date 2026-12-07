@@ -287,6 +287,53 @@ pub struct ScheduleCard {
     pub area: RefArea,
 }
 
+/// Observed state of the 「すべてのスケジュール」 (All Schedules) room selection dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRoomsSeen {
+    /// Index into `LOCATIONS` (`0..12`).
+    pub location_index: usize,
+    /// Exact location name (e.g. `"ゲヘナ学園・中央区"`).
+    pub location: &'static str,
+    /// School whose BDs and tech notes this location drops, or `None` for shared areas.
+    pub school: Option<&'static str>,
+    /// Presence of each of the 8 room card slots (`0..8`, left-to-right, top-to-bottom).
+    /// Locations with 7 rooms (such as シャーレオフィス / シャーレ居住区) have `slots[7] == false`.
+    pub slots: [bool; 8],
+}
+
+/// Horizontal `(left, right)` bounds of the 3 room card columns in the 「すべてのスケジュール」
+/// dialog, in 1920x1080 reference coordinates (`Anchor::Middle`). Measured on 2026-12-07 (`2354x1324`).
+pub const ROOM_CARD_COLS: [(f32, f32); 3] = [(194.0, 698.0), (711.0, 1215.0), (1227.0, 1731.0)];
+
+/// Vertical `(top, bottom)` bounds of the 3 room card rows in the 「すべてのスケジュール」
+/// dialog, in 1920x1080 reference coordinates (`Anchor::Middle`). Measured on 2026-12-07 (`2354x1324`).
+pub const ROOM_CARD_ROWS: [(f32, f32); 3] = [(272.0, 484.0), (498.0, 710.0), (725.0, 937.0)];
+
+/// Returns the 1920x1080 reference rectangle `(left, top, right, bottom)` (`Anchor::Middle`)
+/// for room card `slot` (`0..8`, ordered left-to-right, top-to-bottom), or `None` for `slot >= 8`.
+pub const fn room_card_area(slot: usize) -> Option<RefArea> {
+    if slot >= 8 {
+        return None;
+    }
+    let (left, right) = ROOM_CARD_COLS[slot % 3];
+    let (top, bottom) = ROOM_CARD_ROWS[slot / 3];
+    Some((left, top, right, bottom))
+}
+
+/// Bright white top bar of the 「すべてのスケジュール」 modal left of its heading (excludes
+/// the `"保有チケット"` counter band below `y = 200`).
+const DIALOG_TITLE_BG: RefArea = (300.0, 122.0, 650.0, 172.0);
+const DIALOG_TITLE_BG_MIN: f32 = 0.70;
+/// Vivid yellow underline directly beneath the `"すべてのスケジュール"` modal heading.
+const DIALOG_YELLOW_BAR: RefArea = (738.0, 187.0, 1180.0, 192.0);
+const DIALOG_YELLOW_BAR_MIN: f32 = 0.65;
+/// Neutral grey luminance of the empty modal well behind room cards (`RGB ≈ (207, 207, 205)`).
+const DIALOG_WELL_LUMA: f32 = 207.0;
+const DIALOG_HEADER_NON_WELL_DELTA: f32 = 22.0;
+const DIALOG_HEADER_NON_WELL_MIN: f32 = 0.70;
+const DIALOG_SHADOW_LUMA_MAX: f32 = 155.0;
+const DIALOG_SHADOW_DARK_MIN: f32 = 0.45;
+
 /// Right-hand panel region kept by `mask_fixture` for schedule list fixtures (covers the
 /// `Location Select` header band and the full scrollable location list).
 pub const RIGHT_PANEL: Area = Area {
@@ -348,6 +395,121 @@ const LIST_MEAN_MAX: f32 = 34.0;
 /// Screen areas inspected by schedule list recognition (used by fixture masking tools).
 pub fn list_areas() -> Vec<Area> {
     vec![title::AREA, RIGHT_PANEL]
+}
+
+const fn ref_area_to_middle(area: RefArea) -> Area {
+    Area {
+        from_right: false,
+        x: (area.0 / 1080.0, area.2 / 1080.0),
+        y: (area.1 / 1080.0, area.3 / 1080.0),
+        anchor: Anchor::Middle,
+    }
+}
+
+/// Header probe rectangle inside room card `slot` (`dy = 85..98`, `dx = 130..492`): lies below
+/// both one-line and two-line room names and clear of the `Lv.6` circle.
+const fn room_header_probe(card: RefArea) -> RefArea {
+    (card.0 + 130.0, card.1 + 85.0, card.2 - 12.0, card.1 + 98.0)
+}
+
+/// Bottom drop-shadow probe strip directly beneath room card `slot`.
+const fn room_shadow_probe(card: RefArea) -> RefArea {
+    (card.0 + 40.0, card.3, card.2 - 40.0, card.3 + 3.5)
+}
+
+/// Screen areas inspected by 「すべてのスケジュール」 dialog recognition (used by fixture masking
+/// tools; excludes player credits, AP, pyroxenes, ticket counter, room levels, and student bond
+/// ranks).
+pub fn rooms_dialog_areas() -> Vec<Area> {
+    let mut areas = Vec::with_capacity(19);
+    areas.push(ROOM_AREA);
+    areas.push(ref_area_to_middle(DIALOG_TITLE_BG));
+    areas.push(ref_area_to_middle(DIALOG_YELLOW_BAR));
+    for slot in 0..8 {
+        if let Some(card) = room_card_area(slot) {
+            areas.push(ref_area_to_middle(room_header_probe(card)));
+            areas.push(ref_area_to_middle(room_shadow_probe(card)));
+        }
+    }
+    areas
+}
+
+#[inline]
+fn is_dialog_yellow([r, g, b]: [u8; 3]) -> bool {
+    r >= 225 && g >= 205 && b <= 145
+}
+
+#[inline]
+fn is_dialog_non_well(c: [u8; 3]) -> bool {
+    (student::luminance(c) - DIALOG_WELL_LUMA).abs() >= DIALOG_HEADER_NON_WELL_DELTA
+}
+
+#[inline]
+fn is_dialog_shadow_dark(c: [u8; 3]) -> bool {
+    student::luminance(c) < DIALOG_SHADOW_LUMA_MAX
+}
+
+fn has_rooms_dialog_header(image: &RgbImage, vp: &Viewport) -> bool {
+    let Some(bg_px) = ref_to_px(vp, DIALOG_TITLE_BG, Anchor::Middle) else {
+        return false;
+    };
+    let Some(yellow_px) = ref_to_px(vp, DIALOG_YELLOW_BAR, Anchor::Middle) else {
+        return false;
+    };
+    area_share(image, bg_px, is_header_bright) >= DIALOG_TITLE_BG_MIN
+        && area_share(image, yellow_px, is_dialog_yellow) >= DIALOG_YELLOW_BAR_MIN
+}
+
+/// Detects which of the 8 room card slots (`0..8`) are present in the 「すべてのスケジュール」
+/// dialog. Accepts both bright unlocked cards and dimmed visited/locked cards while rejecting
+/// empty modal background slots (such as slot 7 on 7-room locations).
+fn detect_room_slots(image: &RgbImage, vp: &Viewport) -> [bool; 8] {
+    std::array::from_fn(|slot| {
+        let Some(card) = room_card_area(slot) else {
+            return false;
+        };
+        let Some(hdr_px) = ref_to_px(vp, room_header_probe(card), Anchor::Middle) else {
+            return false;
+        };
+        let Some(shadow_px) = ref_to_px(vp, room_shadow_probe(card), Anchor::Middle) else {
+            return false;
+        };
+        area_share(image, hdr_px, is_dialog_non_well) >= DIALOG_HEADER_NON_WELL_MIN
+            && area_share(image, shadow_px, is_dialog_shadow_dark) >= DIALOG_SHADOW_DARK_MIN
+    })
+}
+
+/// Reads the 「すべてのスケジュール」 (All Schedules) room dialog when `location` has already
+/// been identified from the top-left card's room name (`first_room` / `first_room_in_crop`).
+///
+/// Returns `None` when the dialog header is absent or dimmed (for example, by a room confirmation
+/// sub-dialog) or when slot 0 is not detected.
+pub fn read_rooms_dialog_for_location(
+    image: &RgbImage,
+    location: &'static Location,
+) -> Option<ScheduleRoomsSeen> {
+    let location_index = LOCATIONS.iter().position(|loc| loc.name == location.name)?;
+    let vp = Viewport::new(image.width(), image.height())?;
+    if !has_rooms_dialog_header(image, &vp) {
+        return None;
+    }
+    let slots = detect_room_slots(image, &vp);
+    if !slots[0] {
+        return None;
+    }
+    Some(ScheduleRoomsSeen {
+        location_index,
+        location: location.name,
+        school: location.school,
+        slots,
+    })
+}
+
+/// Reads the 「すべてのスケジュール」 (All Schedules) room dialog from a normalized frame,
+/// verifying the top-left room name via OCR and the un-dimmed modal header and card slots.
+pub fn read_rooms_dialog(image: &RgbImage, glyphs: &Bank) -> Option<ScheduleRoomsSeen> {
+    let location = first_room(image, glyphs)?;
+    read_rooms_dialog_for_location(image, location)
 }
 
 /// Reads the スケジュール Location Select screen from a normalized frame, first verifying that
@@ -1003,6 +1165,7 @@ mod tests {
             "titles/schedule-chosen.png",
             "schedule/chosen-abydos.png",
             "schedule/rooms-gehenna.png",
+            "schedule/rooms-dialog-gehenna.png",
             "titles/shimeitehai.png",
             "titles/gakuen-koryukai.png",
             "titles/tokubetsu.png",
@@ -1014,6 +1177,109 @@ mod tests {
                 rec.read_schedule_list(&norm),
                 None,
                 "non-schedule-list fixture {rel} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn real_rooms_dialog_fixture_reads_across_resolutions_aspects_and_card_states() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures_dir().join("schedule/rooms-dialog-gehenna.png"))
+            .expect("rooms dialog fixture opens")
+            .to_rgb8();
+
+        for width in [2354u32, 2222, 2100, 1920, 1760, 1600, 1550, 1500] {
+            let scaled = if width == raw.width() {
+                raw.clone()
+            } else {
+                let h =
+                    ((raw.height() as f32) * (width as f32 / raw.width() as f32)).round() as u32;
+                imageops::resize(&raw, width, h, imageops::FilterType::Triangle)
+            };
+            let norm = screen::normalize(&scaled);
+            let seen = rec
+                .read_schedule_rooms(&norm)
+                .unwrap_or_else(|| panic!("rooms dialog at width {width} must read"));
+            assert_eq!(seen.location, "ゲヘナ学園・中央区");
+            assert_eq!(seen.school, Some("ゲヘナ"));
+            assert_eq!(seen.slots, [true; 8], "width {width} detects all 8 cards");
+        }
+
+        for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
+            let canvas = place_on_canvas(&raw, w, h);
+            let norm = screen::normalize(&canvas);
+            let seen = rec
+                .read_schedule_rooms(&norm)
+                .unwrap_or_else(|| panic!("rooms dialog at {w}x{h} must read"));
+            assert_eq!(seen.school, Some("ゲヘナ"));
+            assert_eq!(seen.slots, [true; 8], "{w}x{h} detects all 8 cards");
+        }
+
+        // Erasing card 8 (slot 7) to the modal well grey simulates 7-room locations (シャーレ等).
+        let mut seven = screen::normalize(&raw).into_owned();
+        let vp = Viewport::new(seven.width(), seven.height()).expect("valid viewport");
+        let card8 = room_card_area(7).expect("slot 7 area");
+        let (x0, y0, x1, y1) = ref_to_px(
+            &vp,
+            (card8.0 - 4.0, card8.1 - 4.0, card8.2 + 4.0, card8.3 + 8.0),
+            Anchor::Middle,
+        )
+        .expect("valid card 8 px");
+        for y in y0..y1 {
+            for x in x0..x1 {
+                seven.put_pixel(x, y, Rgb([207, 207, 205]));
+            }
+        }
+        let seen_seven = rec
+            .read_schedule_rooms(&seven)
+            .expect("7-room dialog reads cleanly");
+        assert_eq!(
+            seen_seven.slots,
+            [true, true, true, true, true, true, true, false],
+            "absent 8th card is marked false"
+        );
+
+        // Dimming a single completed room card (slot 7) still keeps that card detected.
+        let mut completed = screen::normalize(&raw).into_owned();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = completed.get_pixel(x, y).0;
+                completed.put_pixel(x, y, Rgb(p.map(|c| ((f32::from(c) * 0.52).round()) as u8)));
+            }
+        }
+        let seen_completed = rec
+            .read_schedule_rooms(&completed)
+            .expect("dialog with a completed card reads cleanly");
+        assert_eq!(
+            seen_completed.slots, [true; 8],
+            "dimmed completed room card remains detected"
+        );
+
+        // Dimming the whole screen (sub-dialog on top) must return None.
+        let mut dimmed = screen::normalize(&raw).into_owned();
+        for px in dimmed.pixels_mut() {
+            px.0 = px.0.map(|c| ((f32::from(c) * 0.40).round()) as u8);
+        }
+        assert_eq!(
+            rec.read_schedule_rooms(&dimmed),
+            None,
+            "dimmed rooms dialog must be rejected"
+        );
+
+        // Non-dialog screens must never match.
+        for rel in [
+            "titles/schedule.png",
+            "titles/schedule-chosen.png",
+            "schedule/chosen-abydos.png",
+            "titles/shimeitehai.png",
+            "titles/gakuen-koryukai.png",
+            "other/home.png",
+        ] {
+            let norm = open_norm(rel);
+            assert_eq!(
+                rec.read_schedule_rooms(&norm),
+                None,
+                "non-dialog fixture {rel} must be rejected"
             );
         }
     }
@@ -1261,6 +1527,156 @@ mod tests {
         assert!(!comp_chosen.overlay_active);
         assert_eq!(comp_chosen.image, chosen);
         maybe_dump_png(&comp_chosen.image, "schedule_chosen_none.png");
+    }
+
+    #[cfg(windows)]
+    fn realistic_skill_boxes(rec: &Recognizer) -> Vec<crate::kinds::SkillBoxes> {
+        use crate::quantity::Count;
+        let skeleton = rec.kinds(&[], &[]).skill_boxes;
+        let mut rows = Vec::new();
+        for (si, set) in skeleton.iter().enumerate() {
+            for (ti, cell) in set.bd.iter().chain(&set.notes).enumerate() {
+                if let Some(c) = cell {
+                    rows.push(crate::Row {
+                        id: c.id,
+                        name: String::new(),
+                        icon: String::new(),
+                        tier: None,
+                        count: Count::Exact(((si + 1) * 7 + ti * 5) as u32),
+                        rarity: None,
+                        eleph: false,
+                    });
+                }
+            }
+        }
+        rec.kinds(&rows, &[]).skill_boxes
+    }
+
+    #[cfg(windows)]
+    fn assert_room_titles_untouched(base: &RgbImage, comp: &RgbImage, slots: [bool; 8], ctx: &str) {
+        for (slot, present) in slots.into_iter().enumerate() {
+            if !present {
+                continue;
+            }
+            let card = room_card_area(slot).expect("valid slot");
+            // Lv.6 circle + room title band sits inside dy = 14..96, dx = 18..486.
+            let title_band = (card.0 + 18.0, card.1 + 14.0, card.2 - 18.0, card.1 + 96.0);
+            assert_eq!(
+                count_changed_ref(base, comp, title_band),
+                0,
+                "{ctx}: slot {slot} room title and Lv badge must NEVER be overlapped"
+            );
+            // Left portrait zone for up to 3 students (dx = 22..346, dy = 112..196).
+            let portrait_band = (card.0 + 22.0, card.1 + 112.0, card.0 + 346.0, card.3 - 16.0);
+            assert_eq!(
+                count_changed_ref(base, comp, portrait_band),
+                0,
+                "{ctx}: slot {slot} 3-student portrait zone must NEVER be overlapped"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_schedule_rooms_overlay_renders_grouped_tiers_and_seven_card_schale_cleanly() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let base_path = std::env::var_os("AOI_SCHEDULE_ROOMS_LIVE_PNG")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| fixtures_dir().join("schedule/rooms-dialog-gehenna.png"));
+        let raw = image::open(&base_path)
+            .expect("rooms dialog image opens")
+            .to_rgb8();
+        let schools = realistic_schools(&rec);
+        let edge_schools = edge_case_schools(&rec);
+        let skill_boxes = realistic_skill_boxes(&rec);
+
+        let seen = rec
+            .read_schedule_rooms(&screen::normalize(&raw))
+            .expect("8-card Gehenna dialog reads");
+        let marks = crate::guide::for_schedule_rooms(&seen, &schools, &skill_boxes);
+        assert_eq!(
+            marks.len(),
+            10,
+            "5 rarity frames + 5 single-tier StockTables"
+        );
+        let comp_8 = composite_windows(&raw, marks);
+        assert!(comp_8.overlay_active);
+        assert_room_titles_untouched(&raw, &comp_8.image, seen.slots, "gehenna_8");
+        maybe_dump_png(&comp_8.image, "rooms_gehenna_8card_2354x1324.png");
+
+        // 7-card Schale scenario (erase Card 8 to modal grey) at 1920x1080 with choice-box counts.
+        let mut base_1080 = imageops::resize(&raw, 1920, 1080, imageops::FilterType::Triangle);
+        let vp1080 = Viewport::new(1920, 1080).expect("1080p viewport");
+        let card8 = room_card_area(7).expect("slot 7 area");
+        let (erase_left, erase_top, erase_right, erase_bottom) = ref_to_px(
+            &vp1080,
+            (card8.0 - 4.0, card8.1 - 4.0, card8.2 + 4.0, card8.3 + 8.0),
+            Anchor::Middle,
+        )
+        .expect("card 8 px");
+        for y in erase_top..erase_bottom {
+            for x in erase_left..erase_right {
+                base_1080.put_pixel(x, y, Rgb([207, 207, 205]));
+            }
+        }
+        let schale_seen = ScheduleRoomsSeen {
+            location_index: 0,
+            location: "シャーレオフィス",
+            school: None,
+            slots: [true, true, true, true, true, true, true, false],
+        };
+        let schale_marks = crate::guide::for_schedule_rooms(&schale_seen, &schools, &skill_boxes);
+        let comp_schale = composite_windows(&base_1080, schale_marks);
+        assert!(comp_schale.overlay_active);
+        assert_room_titles_untouched(
+            &base_1080,
+            &comp_schale.image,
+            schale_seen.slots,
+            "schale_7",
+        );
+        // Empty Card 8 interior must remain completely untouched when Card 8 is absent.
+        let card8_inner = (
+            card8.0 + 16.0,
+            card8.1 + 16.0,
+            card8.2 - 16.0,
+            card8.3 - 16.0,
+        );
+        assert_eq!(
+            count_changed_ref(&base_1080, &comp_schale.image, card8_inner),
+            0,
+            "absent Card 8 must stay completely untouched on 7-card Schale"
+        );
+        maybe_dump_png(&comp_schale.image, "rooms_schale_7card_1920x1080.png");
+
+        // Edge counts (—, 0, 9,999, 125K) on 8-card 1920x1080.
+        let full_1080 = imageops::resize(&raw, 1920, 1080, imageops::FilterType::Triangle);
+        let comp_edge = composite_windows(
+            &full_1080,
+            crate::guide::for_schedule_rooms(&seen, &edge_schools, &skill_boxes),
+        );
+        assert!(comp_edge.overlay_active);
+        assert_room_titles_untouched(&full_1080, &comp_edge.image, seen.slots, "edge_1080");
+        maybe_dump_png(&comp_edge.image, "rooms_edge_counts_1920x1080.png");
+
+        // 4:3 (1600x1200) and small 1280x720.
+        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200);
+        let aspect_comp = composite_windows(
+            &canvas_4x3,
+            crate::guide::for_schedule_rooms(&seen, &schools, &skill_boxes),
+        );
+        assert!(aspect_comp.overlay_active);
+        assert_room_titles_untouched(&canvas_4x3, &aspect_comp.image, seen.slots, "4x3");
+        maybe_dump_png(&aspect_comp.image, "rooms_aspect_4x3_1600x1200.png");
+
+        let small_720 = imageops::resize(&raw, 1280, 720, imageops::FilterType::Triangle);
+        let hd_comp = composite_windows(
+            &small_720,
+            crate::guide::for_schedule_rooms(&seen, &schools, &skill_boxes),
+        );
+        assert!(hd_comp.overlay_active);
+        assert_room_titles_untouched(&small_720, &hd_comp.image, seen.slots, "720p");
+        maybe_dump_png(&hd_comp.image, "rooms_small_1280x720.png");
     }
 
     #[test]

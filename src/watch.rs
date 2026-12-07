@@ -37,7 +37,7 @@ use crate::{
     },
     mission::{self, MissionSeen},
     quantity::Count,
-    schedule::{self, ScheduleSeen},
+    schedule::{self, ScheduleRoomsSeen, ScheduleSeen},
     screen,
     scrimmage::{self, ScrimmageSeen},
     shop::{Seen as ShopSeen, Shelves, ShopRow},
@@ -142,6 +142,8 @@ pub enum Update {
     Bounty(Option<BountySeen>),
     /// Observed スケジュール (Schedule) Location Select cards for the Windows overlay.
     Schedule(Option<ScheduleSeen>),
+    /// Observed 「すべてのスケジュール」 (All Schedules) room dialog for the Windows overlay.
+    ScheduleRooms(Option<ScheduleRoomsSeen>),
     Phone(Link),
     Cast(Cast),
 }
@@ -1041,6 +1043,7 @@ pub fn start_observing(
                     read.observe_mission(&board, None);
                     read.observe_bounty(&board, None);
                     read.observe_schedule(&board, None);
+                    read.observe_schedule_rooms(&board, None);
                     #[cfg(windows)]
                     read.shrink_idle_buffers(&latest.gpu);
                     latest.mark_resync();
@@ -1155,6 +1158,7 @@ struct LastReading {
     mission: Option<MissionSeen>,
     bounty: Option<BountySeen>,
     schedule: Option<ScheduleSeen>,
+    schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
 /// Overlay and `Place` state observed on a non-target GPU frame.
@@ -1167,6 +1171,7 @@ struct NonTargetReading {
     mission: Option<MissionSeen>,
     bounty: Option<BountySeen>,
     schedule: Option<ScheduleSeen>,
+    schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
 /// What the reader has read so far.
@@ -1190,6 +1195,8 @@ struct Read {
     bounty: Option<BountySeen>,
     /// Last emitted スケジュール (Schedule) Location Select overlay observation.
     schedule: Option<ScheduleSeen>,
+    /// Last emitted 「すべてのスケジュール」 (All Schedules) room dialog overlay observation.
+    schedule_rooms: Option<ScheduleRoomsSeen>,
     /// What tells a training or a purchase from one the lists may show already.
     ledger: Ledger,
     /// Last reading result kept for zero-readback repeat frames settling `CONFIRM`.
@@ -1239,6 +1246,7 @@ impl Read {
             mission: None,
             bounty: None,
             schedule: None,
+            schedule_rooms: None,
             shelves: Shelves::seeded(kept.shops),
             last_reading: None,
             #[cfg(windows)]
@@ -1351,6 +1359,7 @@ impl Read {
             self.observe_mission(board, None);
             self.observe_bounty(board, None);
             self.observe_schedule(board, None);
+            self.observe_schedule_rooms(board, None);
             board.live.record_reading(
                 None,
                 None,
@@ -1381,9 +1390,18 @@ impl Read {
         {
             board.changed(Update::Credits(changed));
         }
-        let (place, scrimmage, commission, mission, bounty, schedule) = match &read {
-            Some(Shown::Shop(seen)) => (Some(Place::Shop(seen.shop)), None, None, None, None, None),
-            Some(_) => (None, None, None, None, None, None),
+        let (place, scrimmage, commission, mission, bounty, schedule, schedule_rooms) = match &read
+        {
+            Some(Shown::Shop(seen)) => (
+                Some(Place::Shop(seen.shop)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Some(_) => (None, None, None, None, None, None, None),
             None => {
                 let raw_title = recognizer.read_title_raw(shot);
                 let place = place_of(recognizer, shot);
@@ -1412,7 +1430,20 @@ impl Read {
                 } else {
                     None
                 };
-                (place, scrimmage, commission, mission, bounty, schedule)
+                let schedule_rooms = if raw_title.is_none() {
+                    recognizer.read_schedule_rooms(shot)
+                } else {
+                    None
+                };
+                (
+                    place,
+                    scrimmage,
+                    commission,
+                    mission,
+                    bounty,
+                    schedule,
+                    schedule_rooms,
+                )
             }
         };
         self.apply_reading(
@@ -1427,6 +1458,7 @@ impl Read {
                 mission,
                 bounty,
                 schedule,
+                schedule_rooms,
             },
         )
     }
@@ -1440,6 +1472,7 @@ impl Read {
             || self.mission.is_some()
             || self.bounty.is_some()
             || self.schedule.is_some()
+            || self.schedule_rooms.is_some()
     }
 
     /// Clears any cached reading so subsequent repeat frames cannot replay stale data.
@@ -1602,6 +1635,7 @@ impl Read {
                 self.observe_mission(board, None);
                 self.observe_bounty(board, None);
                 self.observe_schedule(board, None);
+                self.observe_schedule_rooms(board, None);
                 board.live.record_reading(
                     None,
                     None,
@@ -1706,7 +1740,7 @@ impl Read {
                     | commission::TITLE
                     | bounty::TITLE
             )
-        );
+        ) || non_target.schedule_rooms.is_some();
         self.last_needed_full_frame = needs_full;
         if needs_full {
             self.idle_frames = 0;
@@ -1726,6 +1760,7 @@ impl Read {
                 mission: non_target.mission,
                 bounty: non_target.bounty,
                 schedule: non_target.schedule,
+                schedule_rooms: non_target.schedule_rooms,
             },
         );
         let active = reads
@@ -1823,15 +1858,29 @@ impl Read {
                 place: Some(Place::Screen(name)),
                 ..Default::default()
             },
-            None => NonTargetReading {
-                place: self.gpu_read_schedule_room(
+            None => {
+                let loc = self.gpu_read_schedule_room(
                     recognizer,
                     gpu_slot,
                     (width, height),
                     (norm_w, norm_h, mode),
-                ),
-                ..Default::default()
-            },
+                );
+                let place = loc.map(|l| Place::Schedule(l.school));
+                let schedule_rooms = loc.and_then(|location| {
+                    self.gpu_read_schedule_rooms_dialog(
+                        recognizer,
+                        gpu_slot,
+                        location,
+                        (width, height),
+                        (norm_w, norm_h, mode),
+                    )
+                });
+                NonTargetReading {
+                    place,
+                    schedule_rooms,
+                    ..Default::default()
+                }
+            }
         }
     }
 
@@ -1843,7 +1892,7 @@ impl Read {
         gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
         (width, height): (u32, u32),
         (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
-    ) -> Option<Place> {
+    ) -> Option<&'static schedule::Location> {
         let norm_u = screen::unit(norm_w, norm_h);
         let origin = schedule::ROOM_AREA.anchor.origin(norm_h, norm_u);
         let rx0 = (schedule::ROOM_AREA.x.0 * norm_u) as u32;
@@ -1875,11 +1924,45 @@ impl Read {
             return None;
         }
         let crop = RgbImage::from_raw(rw, rh, room_buf)?;
-        let loc = recognizer
-            .read_first_room_in_crop(&crop, (norm_w, norm_h))
-            .map(|l| Place::Schedule(l.school));
+        let loc = recognizer.read_first_room_in_crop(&crop, (norm_w, norm_h));
         self.room_buf = crop.into_raw();
         loc
+    }
+
+    /// Reads the normalized full frame to verify the 「すべてのスケジュール」 modal header and
+    /// detect present room card slots after `gpu_read_schedule_room` already matched `location`.
+    #[cfg(windows)]
+    fn gpu_read_schedule_rooms_dialog(
+        &mut self,
+        recognizer: &Recognizer,
+        gpu_slot: &Arc<Mutex<Option<gpu::CapturePipeline>>>,
+        location: &'static schedule::Location,
+        (width, height): (u32, u32),
+        (norm_w, norm_h, mode): (u32, u32, gpu::FilterMode),
+    ) -> Option<ScheduleRoomsSeen> {
+        let mut frame_buf = std::mem::take(&mut self.frame_buf);
+        let ok = {
+            let mut guard = gpu_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_mut().is_some_and(|pipe| {
+                pipe.inspected_dimensions() == Some((width, height))
+                    && pipe
+                        .read_roi_into(
+                            (0, 0, width, height),
+                            (norm_w, norm_h),
+                            mode,
+                            &mut frame_buf,
+                        )
+                        .is_ok()
+            })
+        };
+        if !ok {
+            self.frame_buf = frame_buf;
+            return None;
+        }
+        let shot = RgbImage::from_raw(norm_w, norm_h, frame_buf)?;
+        let seen = recognizer.read_schedule_rooms_for_location(&shot, location);
+        self.frame_buf = shot.into_raw();
+        seen
     }
 
     #[cfg(windows)]
@@ -1964,6 +2047,15 @@ impl Read {
         }
     }
 
+    /// Emits `Update::ScheduleRooms` only when the observed 「すべてのスケジュール」 dialog state
+    /// changes, avoiding redundant overlay refreshes on static frames.
+    fn observe_schedule_rooms(&mut self, board: &Board, seen: Option<ScheduleRoomsSeen>) {
+        if self.schedule_rooms != seen {
+            self.schedule_rooms.clone_from(&seen);
+            board.changed(Update::ScheduleRooms(seen));
+        }
+    }
+
     /// Replays the cached reading for an unchanged GPU frame so `CONFIRM` settles without
     /// GPU readback or recognition work.
     #[cfg(windows)]
@@ -1995,6 +2087,7 @@ impl Read {
             mission,
             bounty,
             schedule,
+            schedule_rooms,
         } = reading;
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
@@ -2009,6 +2102,7 @@ impl Read {
         self.observe_mission(board, mission);
         self.observe_bounty(board, bounty);
         self.observe_schedule(board, schedule);
+        self.observe_schedule_rooms(board, schedule_rooms);
         let (screen, diagnostics) = diagnostics_of(read.as_ref());
         board.live.record_reading(screen, place, diagnostics);
         board.update(|seen| {
