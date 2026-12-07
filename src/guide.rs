@@ -87,22 +87,28 @@ pub enum Direction {
 pub struct ListItem {
     /// Optional built-in icon name resolved via `crate::icon`.
     pub icon: Option<String>,
+    /// Optional built-in coin icon name distinguishing currency on multi-coin shops.
+    pub coin_icon: Option<String>,
     /// Primary label (e.g. item or student name).
     pub label: String,
     /// Optional right-aligned detail (e.g. "x5" or "残り3回").
     pub detail: Option<String>,
     /// Accent role for this row's left bar and detail text.
     pub role: Role,
+    /// Whether this row represents a completed/purchased entry (greyed out with strikethrough).
+    pub done: bool,
 }
 
 impl ListItem {
-    /// Creates a row with `label` and `role`, without an icon or detail.
+    /// Creates a row with `label` and `role`, without an icon, coin icon, or detail.
     pub fn new(label: impl Into<String>, role: Role) -> Self {
         Self {
             icon: None,
+            coin_icon: None,
             label: label.into(),
             detail: None,
             role,
+            done: false,
         }
     }
 
@@ -113,10 +119,24 @@ impl ListItem {
         self
     }
 
+    /// Attaches a built-in coin icon name resolved via `crate::icon`.
+    #[must_use]
+    pub fn with_coin_icon(mut self, icon: impl Into<String>) -> Self {
+        self.coin_icon = Some(icon.into());
+        self
+    }
+
     /// Attaches a right-aligned detail string (e.g. count or remaining stock).
     #[must_use]
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Marks this row as completed/purchased so the overlay greys out and strikes through its label.
+    #[must_use]
+    pub fn with_done(mut self, done: bool) -> Self {
+        self.done = done;
         self
     }
 }
@@ -512,9 +532,78 @@ pub fn for_normal_shop(commissions: &CommissionRow, orbs: Option<&Enhancement>) 
     ]
 }
 
+/// Resolves the built-in coin icon name (`crate::icon`) for a reservation row on a multi-coin
+/// month-end shop from `PlanShop::coins` or `ShopRow::coins`.
+fn resolve_coin_icon(
+    coin_name: &str,
+    plan_coin: Option<&strategy::PlanCoin>,
+    plan_shop: Option<&PlanShop>,
+    raw_shop: Option<&ShopRow>,
+) -> Option<String> {
+    plan_coin
+        .map(|c| c.icon.as_str())
+        .filter(|icon| !icon.is_empty())
+        .or_else(|| {
+            plan_shop
+                .and_then(|s| s.coins.iter().find(|c| c.name == coin_name))
+                .map(|c| c.icon.as_str())
+                .filter(|icon| !icon.is_empty())
+        })
+        .or_else(|| {
+            raw_shop
+                .and_then(|s| s.coins.iter().find(|c| c.name == coin_name))
+                .map(|c| c.icon.as_str())
+                .filter(|icon| !icon.is_empty())
+        })
+        .map(str::to_owned)
+}
+
+/// Builds a reservation list row for an entry stored in `reserved` that was not present in
+/// `plan_shop.cards`, resolving item name, stock, item icon, and coin icon from `shop_rows`.
+fn month_end_fallback_item(
+    entry: &Reserve,
+    plan_shop: Option<&PlanShop>,
+    raw_shop: Option<&ShopRow>,
+    visible_cards: &[VisibleCard],
+    multi_coin: bool,
+) -> ListItem {
+    let visible = visible_cards
+        .iter()
+        .find(|v| v.id == entry.id && v.coin == entry.coin);
+    let good = raw_shop.and_then(|s| s.goods.iter().find(|g| g.id == entry.id));
+    let label = good.map_or_else(|| entry.coin.clone(), |g| g.name.clone());
+    let raw_left = raw_shop.and_then(|s| {
+        let coin_idx = s.coins.iter().position(|c| c.name == entry.coin)?;
+        good?.offers.get(coin_idx)?.as_ref().map(|o| o.left)
+    });
+    let left = visible.map(|v| v.left).or(raw_left);
+    let done = left == Some(0);
+    let (role, detail) = match (visible.is_some(), left) {
+        (_, Some(0)) => (Role::Good, Some("済".to_owned())),
+        (true, Some(n)) => (Role::Urgent, Some(format!("あと{n}回"))),
+        (false, Some(n)) => (Role::Recommend, Some(format!("あと{n}回"))),
+        (_, None) => (Role::Recommend, None),
+    };
+    let mut item = ListItem::new(label, role).with_done(done);
+    if let Some(g) = good
+        && !g.icon.is_empty()
+    {
+        item = item.with_icon(g.icon.clone());
+    }
+    if multi_coin && let Some(coin_icon) = resolve_coin_icon(&entry.coin, None, plan_shop, raw_shop)
+    {
+        item = item.with_coin_icon(coin_icon);
+    }
+    if let Some(detail) = detail {
+        item = item.with_detail(detail);
+    }
+    item
+}
+
 /// Builds Tactical HUD marks for a month-end shop (`strategy::SHOPS`):
 /// - A vertical `Mark::List` to the left of the product grid listing the shop's reserved items
-///   (no list indices or off-screen scroll arrows).
+///   (no list indices or off-screen scroll arrows), with purchased ("済") rows moved to the tail
+///   and multi-coin shops (`総力戦`, `大決戦`) distinguished via built-in coin icons.
 /// - A prominent `Mark::Frame` (`Role::Urgent`, `Shape::Rounded`) around the clickable purchase
 ///   button of every reserved item currently visible on screen with remaining stock (`left > 0`).
 ///
@@ -540,74 +629,58 @@ pub fn for_month_end_shop(
 
     if let Some(plan) = plan_shop {
         for card in plan.cards.iter().filter(|c| c.reserved) {
-            let coin_name = plan
-                .coins
-                .get(card.coin)
-                .map_or("", |coin| coin.name.as_str());
+            let plan_coin = plan.coins.get(card.coin);
+            let coin_name = plan_coin.map_or("", |coin| coin.name.as_str());
             listed_keys.insert((card.id, coin_name.to_owned()));
 
             let visible = visible_cards
                 .iter()
                 .find(|v| v.id == card.id && v.coin == coin_name);
             let left = visible.map_or(card.left, |v| v.left);
-            let prefix = if multi_coin && coin_name.contains("レア") {
-                "レア "
-            } else {
-                ""
-            };
-            let (role, detail) = if left == 0 {
-                (Role::Good, format!("{prefix}済"))
+            let done = left == 0;
+            let (role, detail) = if done {
+                (Role::Good, "済".to_owned())
             } else if visible.is_some() {
-                (Role::Urgent, format!("{prefix}あと{left}回"))
+                (Role::Urgent, format!("あと{left}回"))
             } else {
-                (Role::Recommend, format!("{prefix}あと{left}回"))
+                (Role::Recommend, format!("あと{left}回"))
             };
 
-            let mut item = ListItem::new(card.name.clone(), role).with_detail(detail);
+            let mut item = ListItem::new(card.name.clone(), role)
+                .with_detail(detail)
+                .with_done(done);
             if !card.icon.is_empty() {
                 item = item.with_icon(card.icon.clone());
+            }
+            if multi_coin
+                && let Some(coin_icon) =
+                    resolve_coin_icon(coin_name, plan_coin, plan_shop, raw_shop)
+            {
+                item = item.with_coin_icon(coin_icon);
             }
             list_items.push(item);
         }
     }
 
-    // Include any reservations stored in `reserved` not listed in `plan_shop.cards`, resolving
-    // their actual item name and icon from `shop_rows` when available.
     for entry in reserved.iter().filter(|r| r.shop == shop) {
-        if listed_keys.contains(&(entry.id, entry.coin.clone())) {
-            continue;
+        if listed_keys.insert((entry.id, entry.coin.clone())) {
+            list_items.push(month_end_fallback_item(
+                entry,
+                plan_shop,
+                raw_shop,
+                visible_cards,
+                multi_coin,
+            ));
         }
-        listed_keys.insert((entry.id, entry.coin.clone()));
-        let visible = visible_cards
-            .iter()
-            .find(|v| v.id == entry.id && v.coin == entry.coin);
-        let good = raw_shop.and_then(|s| s.goods.iter().find(|g| g.id == entry.id));
-        let label = good.map_or_else(|| entry.coin.clone(), |g| g.name.clone());
-        let prefix = if multi_coin && entry.coin.contains("レア") {
-            "レア "
-        } else {
-            ""
-        };
-        let (role, detail) = match visible {
-            Some(v) if v.left == 0 => (Role::Good, Some(format!("{prefix}済"))),
-            Some(v) => (Role::Urgent, Some(format!("{prefix}あと{}回", v.left))),
-            None => (Role::Recommend, None),
-        };
-        let mut item = ListItem::new(label, role);
-        if let Some(g) = good
-            && !g.icon.is_empty()
-        {
-            item = item.with_icon(g.icon.clone());
-        }
-        if let Some(detail) = detail {
-            item = item.with_detail(detail);
-        }
-        list_items.push(item);
     }
 
     if list_items.is_empty() {
         return Vec::new();
     }
+
+    // Move purchased ("済") rows to the tail while keeping relative order within unpurchased and
+    // within purchased rows. Sorting before truncation keeps unpurchased rows first on overflow.
+    list_items.sort_by_key(|item| item.done);
 
     if list_items.len() > MONTH_END_MAX_ROWS {
         let omitted = list_items.len() - (MONTH_END_MAX_ROWS - 1);
@@ -1258,14 +1331,14 @@ mod tests {
             coins: vec![
                 PlanCoin {
                     name: "総力戦コイン".to_owned(),
-                    icon: "item_icon_coin_raid".to_owned(),
+                    icon: "item_icon_raidcoin".to_owned(),
                     held: None,
                     need: 0,
                     short: false,
                 },
                 PlanCoin {
                     name: "総力戦レアコイン".to_owned(),
-                    icon: "item_icon_coin_raid_rare".to_owned(),
+                    icon: "item_icon_raidcoin_high".to_owned(),
                     held: None,
                     need: 0,
                     short: false,
@@ -1273,11 +1346,27 @@ mod tests {
             ],
             cards: vec![
                 sample_plan_card(
+                    303,
+                    "ミドリの神名文字",
+                    "item_icon_secretstone_10016",
+                    0,
+                    0,
+                    true,
+                ),
+                sample_plan_card(
                     101,
                     "最上級戦術教育BD（百鬼夜行）",
                     "item_icon_material_exskill_hyakkiyako_3",
                     0,
                     6,
+                    true,
+                ),
+                sample_plan_card(
+                    304,
+                    "アズサの神名文字",
+                    "item_icon_secretstone_10019",
+                    1,
+                    0,
                     true,
                 ),
                 sample_plan_card(
@@ -1290,14 +1379,6 @@ mod tests {
                 ),
                 sample_plan_card(202, "秘伝ノート", "item_icon_secrettech", 0, 3, true),
                 sample_plan_card(
-                    303,
-                    "ミドリの神名文字",
-                    "item_icon_secretstone_10016",
-                    0,
-                    0,
-                    true,
-                ),
-                sample_plan_card(
                     404,
                     "初級戦術教育BD（百鬼夜行）",
                     "item_icon_material_exskill_hyakkiyako_0",
@@ -1309,10 +1390,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn month_end_shop_renders_left_list_and_visible_purchasable_buy_frames_without_indices_or_arrows()
-     {
-        let plan_shop = sample_month_end_plan_shop();
+    type RowSummary<'a> = (&'a str, Role, Option<&'a str>, Option<&'a str>, bool);
+
+    fn summarize_rows(items: &[ListItem]) -> Vec<RowSummary<'_>> {
+        items
+            .iter()
+            .map(|i| {
+                (
+                    i.label.as_str(),
+                    i.role,
+                    i.detail.as_deref(),
+                    i.coin_icon.as_deref(),
+                    i.done,
+                )
+            })
+            .collect()
+    }
+
+    fn sample_month_end_inputs() -> (PlanShop, BTreeSet<Reserve>, Vec<VisibleCard>) {
         let res = |id: i64, coin: &str| Reserve {
             shop: "総力戦".to_owned(),
             id,
@@ -1323,6 +1418,7 @@ mod tests {
             res(101, "総力戦レアコイン"),
             res(202, "総力戦コイン"),
             res(303, "総力戦コイン"),
+            res(304, "総力戦レアコイン"),
         ]);
         let vis = |id: i64, coin: &str, left: u32, buy_area: Area| VisibleCard {
             id,
@@ -1336,14 +1432,19 @@ mod tests {
             vis(303, "総力戦コイン", 0, (950.0, 780.0, 1142.0, 870.0)),
             vis(404, "総力戦コイン", 40, (950.0, 457.0, 1142.0, 547.0)),
         ];
+        (sample_month_end_plan_shop(), reserved, visible)
+    }
 
+    #[test]
+    fn month_end_shop_renders_left_list_and_visible_purchasable_buy_frames_without_indices_or_arrows()
+     {
+        let (plan_shop, reserved, visible) = sample_month_end_inputs();
         let marks = for_month_end_shop("総力戦", &[plan_shop], &[], &reserved, &visible);
         assert_eq!(
             marks.len(),
             3,
             "expects 1 reservation list + 2 frames for visible purchasable reserved cards"
         );
-
         let Mark::List {
             at,
             width,
@@ -1364,25 +1465,55 @@ mod tests {
             at.0,
             at.0 + width
         );
-        let summary: Vec<(Role, Option<&str>)> = items
-            .iter()
-            .map(|i| (i.role, i.detail.as_deref()))
-            .collect();
+        let expected = [
+            (
+                "最上級戦術教育BD（百鬼夜行）",
+                Role::Urgent,
+                Some("あと6回"),
+                Some("item_icon_raidcoin"),
+                false,
+            ),
+            (
+                "最上級戦術教育BD（百鬼夜行）",
+                Role::Urgent,
+                Some("あと2回"),
+                Some("item_icon_raidcoin_high"),
+                false,
+            ),
+            (
+                "秘伝ノート",
+                Role::Recommend,
+                Some("あと3回"),
+                Some("item_icon_raidcoin"),
+                false,
+            ),
+            (
+                "ミドリの神名文字",
+                Role::Good,
+                Some("済"),
+                Some("item_icon_raidcoin"),
+                true,
+            ),
+            (
+                "アズサの神名文字",
+                Role::Good,
+                Some("済"),
+                Some("item_icon_raidcoin_high"),
+                true,
+            ),
+        ];
         assert_eq!(
-            summary,
-            [
-                (Role::Urgent, Some("あと6回")),
-                (Role::Urgent, Some("レア あと2回")),
-                (Role::Recommend, Some("あと3回")),
-                (Role::Good, Some("済")),
-            ],
-            "list rows distinguish visible, rare-coin, off-screen, and sold-out reservations"
+            summarize_rows(items),
+            expected,
+            "unpurchased rows precede done rows in relative order, using coin icons without レア prefix"
         );
         for item in items {
             assert!(
-                !item.label.contains("番目") && !item.label.starts_with('#'),
-                "list rows must not include list indices: {}",
-                item.label
+                !item.label.contains("番目")
+                    && !item.label.starts_with('#')
+                    && !item.detail.as_deref().is_some_and(|d| d.contains("レア")),
+                "list rows omit indices and レア text prefix: {:?}",
+                (item.label.as_str(), item.detail.as_deref())
             );
         }
 
@@ -1405,6 +1536,335 @@ mod tests {
         assert!(
             !marks.iter().any(|m| matches!(m, Mark::Arrow { .. })),
             "month-end shop must NEVER emit scroll arrows"
+        );
+    }
+
+    #[test]
+    fn month_end_shop_daikessen_uses_eliminate_raid_coin_icons_and_moves_done_last() {
+        use crate::strategy::PlanCoin;
+        let plan_shop = PlanShop {
+            name: "大決戦".to_owned(),
+            read_at: Some("2026-12-06 10:00:00".to_owned()),
+            coins: vec![
+                PlanCoin {
+                    name: "大決戦コイン".to_owned(),
+                    icon: "item_icon_eliminateraidcoin".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+                PlanCoin {
+                    name: "大決戦レアコイン".to_owned(),
+                    icon: "item_icon_eliminateraidcoin_high".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+            ],
+            cards: vec![
+                sample_plan_card(1, "ユズの神名文字", "icon_1", 1, 0, true),
+                sample_plan_card(2, "秘伝ノート", "icon_2", 0, 1, true),
+                sample_plan_card(3, "最上級BD", "icon_3", 1, 4, true),
+                sample_plan_card(4, "セリナの神名文字", "icon_4", 0, 0, true),
+            ],
+        };
+        let marks = for_month_end_shop("大決戦", &[plan_shop], &[], &BTreeSet::new(), &[]);
+        let Some(Mark::List { items, .. }) = marks.first() else {
+            panic!("大決戦 must emit Mark::List");
+        };
+        let summary: Vec<(&str, Option<&str>, Option<&str>, bool)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i.label.as_str(),
+                    i.detail.as_deref(),
+                    i.coin_icon.as_deref(),
+                    i.done,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "秘伝ノート",
+                    Some("あと1回"),
+                    Some("item_icon_eliminateraidcoin"),
+                    false
+                ),
+                (
+                    "最上級BD",
+                    Some("あと4回"),
+                    Some("item_icon_eliminateraidcoin_high"),
+                    false
+                ),
+                (
+                    "ユズの神名文字",
+                    Some("済"),
+                    Some("item_icon_eliminateraidcoin_high"),
+                    true
+                ),
+                (
+                    "セリナの神名文字",
+                    Some("済"),
+                    Some("item_icon_eliminateraidcoin"),
+                    true
+                ),
+            ],
+            "大決戦 attaches normal/rare coin icons to both unpurchased and done rows without レア prefix"
+        );
+    }
+
+    #[test]
+    fn month_end_shop_single_coin_shops_omit_coin_icons_and_move_done_last() {
+        use crate::strategy::PlanCoin;
+        for (shop_name, coin_name, coin_icon) in [
+            (
+                "合同火力演習",
+                "合同火力演習コイン",
+                "item_icon_timeattackcoin",
+            ),
+            ("指名手配", "指名手配コイン", "item_icon_chasercoin"),
+            ("熟達証書", "熟達証書", "currency_icon_mastercoin"),
+        ] {
+            let plan_shop = PlanShop {
+                name: shop_name.to_owned(),
+                read_at: Some("2026-12-06 10:00:00".to_owned()),
+                coins: vec![PlanCoin {
+                    name: coin_name.to_owned(),
+                    icon: coin_icon.to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                }],
+                cards: vec![
+                    sample_plan_card(1, "済アイテムA", "icon_1", 0, 0, true),
+                    sample_plan_card(2, "未購入アイテムB", "icon_2", 0, 5, true),
+                    sample_plan_card(3, "済アイテムC", "icon_3", 0, 0, true),
+                    sample_plan_card(4, "未購入アイテムD", "icon_4", 0, 2, true),
+                ],
+            };
+            let marks = for_month_end_shop(shop_name, &[plan_shop], &[], &BTreeSet::new(), &[]);
+            let Some(Mark::List { items, .. }) = marks.first() else {
+                panic!("{shop_name} must emit Mark::List");
+            };
+            let summary: Vec<(&str, Option<&str>, Option<&str>, bool)> = items
+                .iter()
+                .map(|i| {
+                    (
+                        i.label.as_str(),
+                        i.detail.as_deref(),
+                        i.coin_icon.as_deref(),
+                        i.done,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    ("未購入アイテムB", Some("あと5回"), None, false),
+                    ("未購入アイテムD", Some("あと2回"), None, false),
+                    ("済アイテムA", Some("済"), None, true),
+                    ("済アイテムC", Some("済"), None, true),
+                ],
+                "{shop_name}: single-coin shop omits coin_icon and moves done items to tail"
+            );
+        }
+    }
+
+    #[test]
+    fn month_end_shop_overflow_prioritizes_unpurchased_rows_before_truncating() {
+        use crate::strategy::PlanCoin;
+        let mut cards = Vec::new();
+        // Put 10 done cards BEFORE 15 unpurchased cards (25 total > MONTH_END_MAX_ROWS = 22).
+        for i in 0..10 {
+            cards.push(sample_plan_card(i, &format!("済{i}"), "icon", 0, 0, true));
+        }
+        for i in 0..15 {
+            cards.push(sample_plan_card(
+                100 + i,
+                &format!("未{i}"),
+                "icon",
+                1,
+                3,
+                true,
+            ));
+        }
+        let plan_shop = PlanShop {
+            name: "総力戦".to_owned(),
+            read_at: Some("2026-12-06 10:00:00".to_owned()),
+            coins: vec![
+                PlanCoin {
+                    name: "総力戦コイン".to_owned(),
+                    icon: "item_icon_raidcoin".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+                PlanCoin {
+                    name: "総力戦レアコイン".to_owned(),
+                    icon: "item_icon_raidcoin_high".to_owned(),
+                    held: None,
+                    need: 0,
+                    short: false,
+                },
+            ],
+            cards,
+        };
+        let marks = for_month_end_shop("総力戦", &[plan_shop], &[], &BTreeSet::new(), &[]);
+        let Some(Mark::List { items, .. }) = marks.first() else {
+            panic!("overflow test must emit Mark::List");
+        };
+        assert_eq!(
+            items.len(),
+            MONTH_END_MAX_ROWS,
+            "list is capped at MONTH_END_MAX_ROWS"
+        );
+        for (i, item) in items.iter().enumerate().take(15) {
+            assert_eq!(
+                item.label,
+                format!("未{i}"),
+                "all 15 unpurchased rows kept first in original relative order"
+            );
+            assert!(!item.done, "unpurchased row has done=false");
+        }
+        for (i, item) in items[15..21].iter().enumerate() {
+            assert_eq!(
+                item.label,
+                format!("済{i}"),
+                "remaining slots filled by earliest done rows in original relative order"
+            );
+            assert!(item.done, "done row has done=true");
+        }
+        let overflow_row = items.last().expect("overflow summary row present");
+        assert_eq!(
+            overflow_row.label, "ほか 4 件",
+            "overflow summary reports exact omitted count"
+        );
+        assert_eq!(
+            overflow_row.role,
+            Role::Neutral,
+            "overflow row uses Neutral"
+        );
+        assert!(!overflow_row.done, "overflow row is not struck through");
+        assert_eq!(
+            overflow_row.coin_icon, None,
+            "overflow row has no coin icon"
+        );
+    }
+
+    fn sample_fallback_shop_row() -> ShopRow {
+        use crate::shop::{CoinRow, GoodRow, OfferRow};
+        let offer = |left, coin| {
+            Some(OfferRow {
+                left,
+                price: None,
+                shown: None,
+                coin,
+            })
+        };
+        ShopRow {
+            name: "総力戦".to_owned(),
+            read_at: "2026-12-06 10:00:00".to_owned(),
+            resets: true,
+            coins: vec![
+                CoinRow {
+                    name: "総力戦コイン".to_owned(),
+                    icon: "item_icon_raidcoin".to_owned(),
+                    held: None,
+                    at: 0,
+                },
+                CoinRow {
+                    name: "総力戦レアコイン".to_owned(),
+                    icon: "item_icon_raidcoin_high".to_owned(),
+                    held: None,
+                    at: 1,
+                },
+            ],
+            goods: vec![
+                GoodRow {
+                    id: 10,
+                    name: "最上級レポート".to_owned(),
+                    icon: "item_icon_expitem_3".to_owned(),
+                    offers: vec![offer(0, 0), None],
+                    sold: true,
+                    rarity: None,
+                    eleph: false,
+                },
+                GoodRow {
+                    id: 20,
+                    name: "上級レポート".to_owned(),
+                    icon: "item_icon_expitem_2".to_owned(),
+                    offers: vec![None, offer(4, 1)],
+                    sold: false,
+                    rarity: None,
+                    eleph: false,
+                },
+                GoodRow {
+                    id: 30,
+                    name: "クレジット".to_owned(),
+                    icon: "currency_icon_gold".to_owned(),
+                    offers: vec![None, None],
+                    sold: false,
+                    rarity: None,
+                    eleph: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn month_end_shop_reserved_fallback_resolves_coin_icons_and_sorts_done_last() {
+        let shop_row = sample_fallback_shop_row();
+        let reserved = BTreeSet::from([
+            Reserve {
+                shop: "総力戦".to_owned(),
+                id: 10,
+                coin: "総力戦コイン".to_owned(),
+            },
+            Reserve {
+                shop: "総力戦".to_owned(),
+                id: 20,
+                coin: "総力戦レアコイン".to_owned(),
+            },
+            Reserve {
+                shop: "総力戦".to_owned(),
+                id: 30,
+                coin: "未知コイン".to_owned(),
+            },
+        ]);
+        let visible = vec![VisibleCard {
+            id: 10,
+            coin: "総力戦コイン".to_owned(),
+            left: 0,
+            buy_area: (950.0, 457.0, 1142.0, 547.0),
+        }];
+
+        // Empty `plan_shops` forces all entries through the `reserved` fallback path.
+        let marks = for_month_end_shop("総力戦", &[], &[shop_row], &reserved, &visible);
+        let Some(Mark::List { items, .. }) = marks.first() else {
+            panic!("reserved fallback must emit Mark::List");
+        };
+        assert_eq!(
+            summarize_rows(items),
+            [
+                (
+                    "上級レポート",
+                    Role::Recommend,
+                    Some("あと4回"),
+                    Some("item_icon_raidcoin_high"),
+                    false
+                ),
+                ("クレジット", Role::Recommend, None, None, false),
+                (
+                    "最上級レポート",
+                    Role::Good,
+                    Some("済"),
+                    Some("item_icon_raidcoin"),
+                    true
+                ),
+            ],
+            "reserved fallback resolves coin icon from ShopRow::coins, handles unknown coin cleanly, and moves done last"
         );
     }
 

@@ -462,6 +462,138 @@ impl Drop for OverlayHost {
     }
 }
 
+/// Horizontal slot coordinates computed for a single `Mark::List` row so item icon, label,
+/// optional coin icon, and right-aligned detail never overlap at any panel width or scale.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ListRowLayout {
+    bar: (f32, f32, f32, f32),
+    item_icon: Option<(f32, f32, f32, f32)>,
+    label_x: f32,
+    label_w: f32,
+    coin_icon: Option<(f32, f32, f32, f32)>,
+    detail: Option<(f32, f32)>,
+}
+
+/// Inputs describing a single `Mark::List` row for pure horizontal layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct ListRowMetrics {
+    x: f32,
+    y: f32,
+    width: f32,
+    row_h: f32,
+    scale: f32,
+    has_item_icon: bool,
+    has_coin_icon: bool,
+    /// Shared detail column width across the list when aligning a coin icon column, or this row's
+    /// own measured detail width when no row in the list displays a coin icon.
+    detail_col_w: f32,
+    has_detail: bool,
+}
+
+#[cfg(any(windows, test))]
+fn compute_list_row_layout(m: ListRowMetrics) -> ListRowLayout {
+    let bar_x = m.x + (8.0 * m.scale).max(5.0);
+    let bar_w = (3.2 * m.scale).max(2.0);
+    let bar_inset = (5.0 * m.scale).max(3.0);
+    let bar = (
+        bar_x,
+        m.y + bar_inset,
+        bar_x + bar_w,
+        m.y + m.row_h - bar_inset,
+    );
+    let mut cursor_x = bar_x + bar_w + (7.0 * m.scale).max(4.0);
+
+    let item_icon = if m.has_item_icon {
+        let icon_size = m.row_h * 0.72;
+        let iy = m.y + (m.row_h - icon_size) * 0.5;
+        let rect = (cursor_x, iy, cursor_x + icon_size, iy + icon_size);
+        cursor_x += icon_size + (6.0 * m.scale).max(4.0);
+        Some(rect)
+    } else {
+        None
+    };
+
+    let right_pad = (10.0 * m.scale).max(6.0);
+    let right_edge = (m.x + m.width - right_pad).max(cursor_x);
+    let max_detail_w = (m.width * 0.42).max(24.0 * m.scale);
+    let reserved_detail_w = if m.detail_col_w > 0.0 {
+        m.detail_col_w
+            .min(max_detail_w)
+            .min((right_edge - cursor_x).max(0.0))
+    } else {
+        0.0
+    };
+    let detail_x = right_edge - reserved_detail_w;
+    let detail = (m.has_detail && reserved_detail_w > 0.0).then_some((detail_x, reserved_detail_w));
+
+    let coin_gap_right = (5.0 * m.scale).max(3.0);
+    let coin_gap_left = (6.0 * m.scale).max(4.0);
+    let detail_gap = (6.0 * m.scale).max(4.0);
+    let min_label_w = (16.0 * m.scale).max(16.0);
+
+    let (coin_icon, label_right) = if m.has_coin_icon {
+        let coin_w = m.row_h * 0.76;
+        let coin_h = m.row_h * 0.72;
+        let coin_right = if reserved_detail_w > 0.0 {
+            detail_x - coin_gap_right
+        } else {
+            right_edge
+        };
+        let coin_left = coin_right - coin_w;
+        if coin_left >= cursor_x + min_label_w + coin_gap_left {
+            let cy = m.y + (m.row_h - coin_h) * 0.5;
+            (
+                Some((coin_left, cy, coin_right, cy + coin_h)),
+                coin_left - coin_gap_left,
+            )
+        } else {
+            let fallback_right = if reserved_detail_w > 0.0 {
+                detail_x - detail_gap
+            } else {
+                right_edge
+            };
+            (None, fallback_right)
+        }
+    } else if m.has_detail && reserved_detail_w > 0.0 {
+        (None, detail_x - detail_gap)
+    } else {
+        (None, right_edge)
+    };
+
+    let label_w = (label_right - cursor_x).max(0.0);
+    ListRowLayout {
+        bar,
+        item_icon,
+        label_x: cursor_x,
+        label_w,
+        coin_icon,
+        detail,
+    }
+}
+
+/// Fits a `(bmp_w, bmp_h)` image into `(left, top, right, bottom)` preserving aspect ratio and
+/// centering along the shorter axis.
+#[cfg(any(windows, test))]
+fn fit_aspect_rect(
+    (left, top, right, bottom): (f32, f32, f32, f32),
+    bmp_w: u32,
+    bmp_h: u32,
+) -> (f32, f32, f32, f32) {
+    let box_w = (right - left).max(0.0);
+    let box_h = (bottom - top).max(0.0);
+    if bmp_w == 0 || bmp_h == 0 || box_w <= 0.0 || box_h <= 0.0 {
+        return (left, top, right, bottom);
+    }
+    let scale = (box_w / bmp_w as f32).min(box_h / bmp_h as f32);
+    let draw_w = bmp_w as f32 * scale;
+    let draw_h = bmp_h as f32 * scale;
+    let dx = left + (box_w - draw_w) * 0.5;
+    let dy = top + (box_h - draw_h) * 0.5;
+    (dx, dy, dx + draw_w, dy + draw_h)
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -514,9 +646,10 @@ mod win {
                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-                    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-                    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+                    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+                    IDWriteTextFormat, IDWriteTextLayout,
                 },
                 Dxgi::{
                     Common::{
@@ -550,8 +683,9 @@ mod win {
     };
 
     use super::{
-        BufferAction, BufferLifecycle, OverlayPlacement, OverlayState, TargetPlatform,
-        VisibilityInput, WindowPresence, host_poll_delay,
+        BufferAction, BufferLifecycle, ListRowMetrics, OverlayPlacement, OverlayState,
+        TargetPlatform, VisibilityInput, WindowPresence, compute_list_row_layout, fit_aspect_rect,
+        host_poll_delay,
     };
     use crate::{
         guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
@@ -615,6 +749,15 @@ mod win {
         g: 248.0 / 255.0,
         b: 1.0,
         a: 0.98,
+    };
+    /// Muted cool-grey text color for purchased ("済") reservation rows on dark glass.
+    /// Keeps >= 4.5:1 WCAG AA contrast against `DARK_GLASS_RGB` while visually receding behind
+    /// unpurchased `TEXT_WHITE` rows.
+    const TEXT_MUTED: D2D1_COLOR_F = D2D1_COLOR_F {
+        r: 142.0 / 255.0,
+        g: 152.0 / 255.0,
+        b: 166.0 / 255.0,
+        a: 0.92,
     };
 
     const fn role_rgb(role: Role) -> (f32, f32, f32) {
@@ -696,6 +839,16 @@ mod win {
         direction: Direction,
         role: Role,
         label: Option<&'a str>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ListRowDraw {
+        x: f32,
+        y: f32,
+        width: f32,
+        row_h: f32,
+        scale: f32,
+        detail_col_w: f32,
     }
 
     /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
@@ -1328,29 +1481,131 @@ mod win {
                 self.draw_text_with_shadow(&title_layout, title_x, y, TEXT_WHITE, scale);
             }
 
-            for (idx, item) in items.iter().enumerate() {
+            let (any_coin_icon, max_detail_w, measured_details) =
+                self.measure_list_details(items, w, row_h, scale);
+
+            for (idx, (item, row_detail_w)) in items.iter().zip(measured_details).enumerate() {
                 let row_y = y + header_h + (idx as f32) * row_h;
-                self.draw_list_row(x, row_y, w, row_h, item, scale);
+                let detail_col_w = if any_coin_icon {
+                    max_detail_w
+                } else {
+                    row_detail_w
+                };
+                self.draw_list_row(
+                    ListRowDraw {
+                        x,
+                        y: row_y,
+                        width: w,
+                        row_h,
+                        scale,
+                        detail_col_w,
+                    },
+                    item,
+                );
             }
         }
 
-        fn draw_list_row(
+        fn measure_list_details(
             &mut self,
-            x: f32,
-            y: f32,
-            width: f32,
+            items: &[ListItem],
+            w: f32,
             row_h: f32,
-            item: &ListItem,
             scale: f32,
-        ) {
+        ) -> (bool, f32, Vec<f32>) {
+            let font_size = (14.0 * scale).max(10.0);
+            let max_detail_budget = (w * 0.42).max(24.0 * scale);
+            let mut any_coin_icon = false;
+            let mut max_detail_w = 0.0f32;
+            let mut measured_details = Vec::with_capacity(items.len());
+
+            for item in items {
+                if item
+                    .coin_icon
+                    .as_deref()
+                    .is_some_and(|name| self.icon_bitmap(name).is_some())
+                {
+                    any_coin_icon = true;
+                }
+                let detail_w = if let Some(detail) = item.detail.as_deref()
+                    && !detail.is_empty()
+                    && let Ok((_, metrics)) =
+                        self.create_layout(detail, font_size, true, 2, max_detail_budget, row_h)
+                {
+                    (metrics.widthIncludingTrailingWhitespace + 4.0 * scale).min(max_detail_budget)
+                } else {
+                    0.0
+                };
+                max_detail_w = max_detail_w.max(detail_w);
+                measured_details.push(detail_w);
+            }
+            (any_coin_icon, max_detail_w, measured_details)
+        }
+
+        fn apply_strikethrough(layout: &IDWriteTextLayout, text: &str) {
+            let utf16_len = text.encode_utf16().count();
+            if utf16_len == 0 {
+                return;
+            }
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: utf16_len as u32,
+            };
+            // SAFETY: `layout` is a valid DirectWrite text layout covering `utf16_len` UTF-16 code units.
+            unsafe {
+                let _ = layout.SetStrikethrough(true, range);
+            }
+        }
+
+        fn draw_bitmap_fit(&self, bmp: &ID2D1Bitmap1, target: (f32, f32, f32, f32), opacity: f32) {
+            // SAFETY: `bmp` is a valid D2D1 bitmap created on `self.d2d_context`.
+            let px = unsafe { bmp.GetPixelSize() };
+            let (left, top, right, bottom) = fit_aspect_rect(target, px.width, px.height);
+            let dst = D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            // SAFETY: `bmp` was created on `self.d2d_context` and `dst` is valid for this draw call.
+            unsafe {
+                self.d2d_context.DrawBitmap(
+                    bmp,
+                    Some(&raw const dst),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+
+        fn draw_list_row(&mut self, row: ListRowDraw, item: &ListItem) {
+            let item_bmp = item.icon.as_deref().and_then(|name| self.icon_bitmap(name));
+            let coin_bmp = item
+                .coin_icon
+                .as_deref()
+                .and_then(|name| self.icon_bitmap(name));
+            let has_detail = item.detail.as_deref().is_some_and(|d| !d.is_empty());
+
+            let layout = compute_list_row_layout(ListRowMetrics {
+                x: row.x,
+                y: row.y,
+                width: row.width,
+                row_h: row.row_h,
+                scale: row.scale,
+                has_item_icon: item_bmp.is_some(),
+                has_coin_icon: coin_bmp.is_some(),
+                detail_col_w: row.detail_col_w,
+                has_detail,
+            });
+
             let item_rgb = role_rgb(item.role);
-            let bar_x = x + (8.0 * scale).max(5.0);
-            let bar_w = (3.2 * scale).max(2.0);
+            let (bl, bt, br, bb) = layout.bar;
             let bar = D2D_RECT_F {
-                left: bar_x,
-                top: y + (5.0 * scale).max(3.0),
-                right: bar_x + bar_w,
-                bottom: y + row_h - (5.0 * scale).max(3.0),
+                left: bl,
+                top: bt,
+                right: br,
+                bottom: bb,
             };
             self.set_color(rgba(item_rgb, 0.94));
             // SAFETY: Drawing row accent bar on active D2D1 context.
@@ -1358,52 +1613,49 @@ mod win {
                 self.d2d_context.FillRectangle(&raw const bar, &self.brush);
             }
 
-            let mut cursor_x = bar_x + bar_w + (7.0 * scale).max(4.0);
-            if let Some(icon_name) = item.icon.as_deref()
-                && let Some(bmp) = self.icon_bitmap(icon_name)
-            {
-                let icon_size = row_h * 0.72;
-                let iy = y + (row_h - icon_size) * 0.5;
-                let dst = D2D_RECT_F {
-                    left: cursor_x,
-                    top: iy,
-                    right: cursor_x + icon_size,
-                    bottom: iy + icon_size,
-                };
-                // SAFETY: `bmp` was created on `self.d2d_context`.
-                unsafe {
-                    self.d2d_context.DrawBitmap(
-                        &bmp,
-                        Some(&raw const dst),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
-                cursor_x += icon_size + (6.0 * scale).max(4.0);
+            if let (Some(bmp), Some(rect)) = (item_bmp, layout.item_icon) {
+                let opacity = if item.done { 0.55 } else { 1.0 };
+                self.draw_bitmap_fit(&bmp, rect, opacity);
             }
 
-            let right_pad = (10.0 * scale).max(6.0);
-            let font_size = (14.0 * scale).max(10.0);
-            let mut detail_w = 0.0f32;
-            if let Some(detail) = item.detail.as_deref()
+            if let (Some(bmp), Some(rect)) = (coin_bmp, layout.coin_icon) {
+                let opacity = if item.done { 0.80 } else { 1.0 };
+                self.draw_bitmap_fit(&bmp, rect, opacity);
+            }
+
+            let font_size = (14.0 * row.scale).max(10.0);
+            if let (Some(detail), Some((detail_x, detail_w))) =
+                (item.detail.as_deref(), layout.detail)
                 && !detail.is_empty()
-                && let Ok((detail_layout, metrics)) =
-                    self.create_layout(detail, font_size, true, 2, width * 0.45, row_h)
+                && let Ok((detail_layout, _)) =
+                    self.create_layout(detail, font_size, true, 2, detail_w, row.row_h)
             {
-                let max_detail_w =
-                    (metrics.widthIncludingTrailingWhitespace + 4.0 * scale).min(width * 0.45);
-                detail_w = max_detail_w + (6.0 * scale).max(4.0);
-                let dx = x + width - right_pad - width * 0.45;
-                self.draw_text_with_shadow(&detail_layout, dx, y, rgba(item_rgb, 0.98), scale);
+                self.draw_text_with_shadow(
+                    &detail_layout,
+                    detail_x,
+                    row.y,
+                    rgba(item_rgb, 0.98),
+                    row.scale,
+                );
             }
 
-            let label_w = (x + width - right_pad - detail_w - cursor_x).max(16.0);
-            if let Ok((label_layout, _)) =
-                self.create_layout(&item.label, font_size, false, 0, label_w, row_h)
+            if layout.label_w >= 8.0
+                && let Ok((label_layout, _)) =
+                    self.create_layout(&item.label, font_size, false, 0, layout.label_w, row.row_h)
             {
-                self.draw_text_with_shadow(&label_layout, cursor_x, y, TEXT_WHITE, scale);
+                let label_color = if item.done {
+                    Self::apply_strikethrough(&label_layout, &item.label);
+                    TEXT_MUTED
+                } else {
+                    TEXT_WHITE
+                };
+                self.draw_text_with_shadow(
+                    &label_layout,
+                    layout.label_x,
+                    row.y,
+                    label_color,
+                    row.scale,
+                );
             }
         }
 
@@ -2557,6 +2809,160 @@ mod tests {
         );
     }
 
+    fn assert_row_layout_invariants(
+        label: &str,
+        metrics: ListRowMetrics,
+        expect_coin: bool,
+        expect_detail: bool,
+    ) {
+        let layout = compute_list_row_layout(metrics);
+        assert!(
+            layout.bar.0 >= metrics.x && layout.bar.2 > layout.bar.0,
+            "{label}: accent bar stays inside panel"
+        );
+        if let Some(item_rect) = layout.item_icon {
+            assert!(
+                item_rect.0 > layout.bar.2 && item_rect.2 < layout.label_x,
+                "{label}: item icon sits strictly between accent bar and label"
+            );
+        }
+        assert!(
+            layout.label_w >= 0.0 && layout.label_w.is_finite(),
+            "{label}: label width is non-negative and finite"
+        );
+        assert_eq!(
+            layout.coin_icon.is_some(),
+            expect_coin,
+            "{label}: coin icon slot presence matches expectation"
+        );
+        assert_eq!(
+            layout.detail.is_some(),
+            expect_detail,
+            "{label}: detail slot presence matches expectation"
+        );
+        if let Some(coin_rect) = layout.coin_icon {
+            assert!(
+                layout.label_x + layout.label_w < coin_rect.0,
+                "{label}: label ends strictly left of coin icon ({} < {})",
+                layout.label_x + layout.label_w,
+                coin_rect.0
+            );
+            if let Some((detail_x, detail_w)) = layout.detail {
+                assert!(
+                    coin_rect.2 < detail_x,
+                    "{label}: coin icon ends strictly left of detail ({} < {})",
+                    coin_rect.2,
+                    detail_x
+                );
+                assert!(
+                    detail_x + detail_w <= metrics.x + metrics.width + 0.01,
+                    "{label}: detail stays inside panel right edge"
+                );
+            } else {
+                assert!(
+                    coin_rect.2 <= metrics.x + metrics.width + 0.01,
+                    "{label}: coin icon stays inside panel right edge"
+                );
+            }
+        } else if let Some((detail_x, detail_w)) = layout.detail {
+            assert!(
+                layout.label_x + layout.label_w < detail_x,
+                "{label}: label ends strictly left of detail"
+            );
+            assert!(
+                detail_x + detail_w <= metrics.x + metrics.width + 0.01,
+                "{label}: detail stays inside panel right edge"
+            );
+        }
+    }
+
+    #[test]
+    fn list_row_layout_prevents_overlap_across_coin_icon_detail_and_narrow_widths() {
+        let cases = [
+            (
+                "multi-coin with detail",
+                ListRowMetrics {
+                    x: 556.0,
+                    y: 218.0,
+                    width: 360.0,
+                    row_h: 30.0,
+                    scale: 1.0,
+                    has_item_icon: true,
+                    has_coin_icon: true,
+                    detail_col_w: 54.0,
+                    has_detail: true,
+                },
+                true,
+                true,
+            ),
+            (
+                "multi-coin without detail (reserved fallback)",
+                ListRowMetrics {
+                    x: 556.0,
+                    y: 218.0,
+                    width: 360.0,
+                    row_h: 30.0,
+                    scale: 1.0,
+                    has_item_icon: true,
+                    has_coin_icon: true,
+                    detail_col_w: 0.0,
+                    has_detail: false,
+                },
+                true,
+                false,
+            ),
+            (
+                "single-coin without coin icon",
+                ListRowMetrics {
+                    x: 556.0,
+                    y: 218.0,
+                    width: 360.0,
+                    row_h: 30.0,
+                    scale: 1.0,
+                    has_item_icon: true,
+                    has_coin_icon: false,
+                    detail_col_w: 48.0,
+                    has_detail: true,
+                },
+                false,
+                true,
+            ),
+            (
+                "narrow panel width",
+                ListRowMetrics {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 120.0,
+                    row_h: 20.0,
+                    scale: 0.5,
+                    has_item_icon: true,
+                    has_coin_icon: true,
+                    detail_col_w: 40.0,
+                    has_detail: true,
+                },
+                true,
+                true,
+            ),
+        ];
+
+        for (label, metrics, expect_coin, expect_detail) in cases {
+            assert_row_layout_invariants(label, metrics, expect_coin, expect_detail);
+        }
+
+        // Aspect-ratio fit preserves 146x116 SchaleDB coin proportions centered inside box.
+        let fitted = fit_aspect_rect((100.0, 200.0, 122.8, 221.6), 146, 116);
+        let fitted_w = fitted.2 - fitted.0;
+        let fitted_h = fitted.3 - fitted.1;
+        assert!(
+            ((fitted_w / fitted_h) - (146.0 / 116.0)).abs() < 0.01,
+            "fit_aspect_rect preserves 146:116 coin aspect ratio (got {fitted_w}x{fitted_h})"
+        );
+        assert!(
+            fitted.0 >= 100.0 && fitted.1 >= 200.0 && fitted.2 <= 122.81 && fitted.3 <= 221.61,
+            "fit_aspect_rect stays inside target box"
+        );
+    }
+
     #[cfg(windows)]
     fn sample_eight_marks() -> Vec<Mark> {
         vec![
@@ -2598,7 +3004,9 @@ mod tests {
                         .with_icon("item_icon_secrettech")
                         .with_detail("x1"),
                     ListItem::new("最上級レポート", Role::Urgent).with_detail("残り5回"),
-                    ListItem::new("クレジット", Role::Good).with_detail("済"),
+                    ListItem::new("クレジット", Role::Good)
+                        .with_detail("済")
+                        .with_done(true),
                 ],
             ),
             Mark::arrow(
@@ -2871,12 +3279,22 @@ mod tests {
         let marks =
             guide::for_month_end_shop(seen.shop, &plan_shops, &shop_rows, &reserved, &seen.cards);
         assert_eq!(marks.len(), 3, "{fixture_rel}: 1 list + 2 buy frames");
+        let expected_multi_coin = matches!(expected_shop, "総力戦" | "大決戦");
         if let Mark::List { items, .. } = &marks[0] {
             for item in items {
                 assert!(
                     item.icon.is_some() && !item.label.ends_with("コイン"),
                     "{fixture_rel}: list row '{}' has resolved icon and item name",
                     item.label
+                );
+                assert_eq!(
+                    item.coin_icon.is_some(),
+                    expected_multi_coin,
+                    "{fixture_rel}: coin_icon presence matches multi-coin shop ({expected_shop})"
+                );
+                assert!(
+                    !item.detail.as_deref().is_some_and(|d| d.contains("レア")),
+                    "{fixture_rel}: detail must not contain レア text prefix"
                 );
             }
         }
@@ -2931,10 +3349,146 @@ mod tests {
             "tests/fixtures/shops/souryokusen-2-eval.png",
             "総力戦",
         );
+        verify_month_end_fixture(&recognizer, "tests/fixtures/shops/daikessen.png", "大決戦");
         verify_month_end_fixture(
             &recognizer,
             "tests/fixtures/shops/shimeitehai.png",
             "指名手配",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_renders_done_row_greyout_and_strikethrough() {
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let render_one = |item: ListItem| {
+            win::render_offscreen_bgra(
+                &vp,
+                &[Mark::list(
+                    (556.0, 184.0),
+                    360.0,
+                    "予約リスト",
+                    Role::Recommend,
+                    vec![item],
+                )
+                .with_anchor(crate::screen::Anchor::Top)],
+            )
+            .expect("single-row list renders")
+        };
+
+        let bgra_active = render_one(
+            ListItem::new("ミドリの神名文字", Role::Recommend)
+                .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                .with_coin_icon("item_icon_raidcoin")
+                .with_detail("あと5回"),
+        );
+        let bgra_done = render_one(
+            ListItem::new("ミドリの神名文字", Role::Good)
+                .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                .with_coin_icon("item_icon_raidcoin")
+                .with_detail("済")
+                .with_done(true),
+        );
+
+        let max_luma = |buf: &[u8]| -> u8 {
+            let mut max_v = 0u8;
+            for y in 222..244 {
+                for x in 605..740 {
+                    let i = ((y * 1920 + x) * 4) as usize;
+                    max_v = max_v.max(buf[i]).max(buf[i + 1]).max(buf[i + 2]);
+                }
+            }
+            max_v
+        };
+        let active_max = max_luma(&bgra_active);
+        let done_max = max_luma(&bgra_done);
+        assert!(
+            active_max > 220 && done_max < 175 && done_max > 90,
+            "done label is visibly greyed out while remaining legible (active_max={active_max}, done_max={done_max})"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_renders_multi_coin_icons_and_handles_unresolved_cleanly() {
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let list_mark = Mark::list(
+            (556.0, 184.0),
+            360.0,
+            "予約リスト",
+            Role::Recommend,
+            vec![
+                ListItem::new(
+                    "最上級戦術教育BD（ヴァルキューレ警察学校・非常に長い名前テスト）",
+                    Role::Urgent,
+                )
+                .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                .with_coin_icon("item_icon_raidcoin")
+                .with_detail("あと10回"),
+                ListItem::new("最上級戦術教育BD（百鬼夜行）", Role::Urgent)
+                    .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                    .with_coin_icon("item_icon_raidcoin_high")
+                    .with_detail("あと2回"),
+                ListItem::new("未解決コインテスト", Role::Recommend)
+                    .with_coin_icon("nonexistent_coin_icon_name")
+                    .with_detail("あと1回"),
+                ListItem::new("ミドリの神名文字", Role::Good)
+                    .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                    .with_coin_icon("item_icon_raidcoin")
+                    .with_detail("済")
+                    .with_done(true),
+                ListItem::new("アズサの神名文字", Role::Good)
+                    .with_icon("item_icon_material_exskill_hyakkiyako_3")
+                    .with_coin_icon("item_icon_raidcoin_high")
+                    .with_detail("済")
+                    .with_done(true),
+            ],
+        )
+        .with_anchor(crate::screen::Anchor::Top);
+
+        let bgra = win::render_offscreen_bgra(&vp, &[list_mark])
+            .expect("multi-coin + unresolved + done list renders without panic");
+
+        let count_colored = |y0: u32, y1: u32| -> (usize, usize) {
+            let (mut gold, mut purple) = (0usize, 0usize);
+            for y in y0..y1 {
+                for x in 818..852 {
+                    let i = ((y * 1920 + x) * 4) as usize;
+                    let (b, g, r) = (bgra[i], bgra[i + 1], bgra[i + 2]);
+                    if r > b.saturating_add(40) && g > b.saturating_add(20) {
+                        gold += 1;
+                    }
+                    if b > g.saturating_add(25) && r > g.saturating_add(10) {
+                        purple += 1;
+                    }
+                }
+            }
+            (gold, purple)
+        };
+        let (row0_gold, row0_purple) = count_colored(220, 246);
+        let (row1_gold, row1_purple) = count_colored(250, 276);
+        let (row2_gold, row2_purple) = count_colored(280, 306);
+        let (row3_gold, row3_purple) = count_colored(310, 336);
+        let (row4_gold, row4_purple) = count_colored(340, 366);
+        assert!(
+            row0_gold > 60 && row0_purple < 10,
+            "row 0 renders normal gold raid coin (gold={row0_gold}, purple={row0_purple})"
+        );
+        assert!(
+            row1_purple > 60 && row1_gold < 20,
+            "row 1 renders rare purple raid coin (gold={row1_gold}, purple={row1_purple})"
+        );
+        assert!(
+            row2_gold == 0 && row2_purple == 0,
+            "row 2 unresolved coin icon draws no bogus coin pixels (gold={row2_gold}, purple={row2_purple})"
+        );
+        assert!(
+            row3_gold > 40 && row3_purple < 10,
+            "row 3 done item still shows normal gold raid coin (gold={row3_gold}, purple={row3_purple})"
+        );
+        assert!(
+            row4_purple > 40 && row4_gold < 20,
+            "row 4 done item still shows rare purple raid coin (gold={row4_gold}, purple={row4_purple})"
         );
     }
 
