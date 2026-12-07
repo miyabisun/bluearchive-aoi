@@ -711,20 +711,31 @@ pub fn for_month_end_shop(
     marks
 }
 
-/// Horizontal offset from an Academy Select card's left edge to the center of its school
-/// illustration (`card.0 .. card.0 + 440` in 1920x1080), clear of the school name on the right.
-const SCRIMMAGE_PLATE_OFFSET_X: f32 = 215.0;
-/// Reference height of the `n人分` Tactical HUD plate on each Academy Select school card.
-const SCRIMMAGE_PLATE_HEIGHT: f32 = 46.0;
+/// Reference height of the bottom-left `n人分` plate placed on select-screen cards
+/// (Scrimmage Academy Select and Special Commission Request Select).
+const CARD_PLATE_HEIGHT: f32 = 44.0;
+/// Horizontal inset from a select-screen card's left edge to the plate's left edge.
+const CARD_PLATE_INSET_X: f32 = 12.0;
+/// Vertical inset from a select-screen card's bottom edge to the plate's bottom edge.
+const CARD_PLATE_INSET_Y: f32 = 10.0;
+
+/// Computes the `(x, y)` anchor for an `Align::Left` bottom-left plate inside `area`.
+const fn card_bottom_left_plate_at(area: Area) -> (f32, f32) {
+    (
+        area.0 + CARD_PLATE_INSET_X,
+        area.3 - CARD_PLATE_INSET_Y - CARD_PLATE_HEIGHT * 0.5,
+    )
+}
 
 /// Generates Tactical HUD overlay marks for a 学園交流会 (Scrimmage) screen.
 ///
-/// - On Academy Select, draws one `n人分` plate (`Mark::Plate`) over each of the 3 school
-///   illustrations (トリニティ, ゲヘナ, ミレニアム) matching the Work tab's number formatting
-///   (`view::school_cells`) and priority colour coding (`Role::Urgent` for `SchoolRow::first`,
-///   `Role::Neutral` for the others). When remaining tickets are confirmed greater than 0,
-///   also surrounds the top recommended school card (`SchoolRow::first`) with an urgent red
-///   `Mark::Frame`.
+/// - On Academy Select, places one `n人分` plate (`Mark::Plate`, `Align::Left`) at the
+///   bottom-left of each of the 3 school cards (トリニティ, ゲヘナ, ミレニアム) using the
+///   same inset and height convention as Special Commission Request Select, matching the Work
+///   tab's number formatting (`view::school_cells`) and priority colour coding (`Role::Urgent`
+///   for `SchoolRow::first`, `Role::Neutral` for the others). When remaining tickets are
+///   confirmed greater than 0, also surrounds the top recommended school card
+///   (`SchoolRow::first`) with an urgent red `Mark::Frame`.
 /// - On Stage List, surrounds the highest-difficulty stage (Stage D)'s `入場` button with an
 ///   urgent red slanted `Mark::Frame` only when remaining tickets are confirmed greater than 0.
 pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
@@ -745,13 +756,11 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                             .with_anchor(Anchor::Middle),
                     );
                 }
-                let plate_x = card.0 + SCRIMMAGE_PLATE_OFFSET_X;
-                let plate_y = f32::midpoint(card.1, card.3);
                 marks.push(
                     Mark::plate(
-                        (plate_x, plate_y),
-                        SCRIMMAGE_PLATE_HEIGHT,
-                        Align::Center,
+                        card_bottom_left_plate_at(*card),
+                        CARD_PLATE_HEIGHT,
+                        Align::Left,
                         role,
                         cells.students,
                     )
@@ -772,14 +781,6 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
         }
     }
 }
-
-/// Reference height of the icon + `n人分` plate placed at the bottom-left of each Special
-/// Commission Request Select illustration.
-const COMMISSION_PLATE_HEIGHT: f32 = 44.0;
-/// Horizontal inset from a Request Select card's left illustration edge to the plate's left edge.
-const COMMISSION_PLATE_INSET_X: f32 = 12.0;
-/// Vertical inset from a Request Select card's bottom illustration edge to the plate's bottom edge.
-const COMMISSION_PLATE_INSET_Y: f32 = 10.0;
 
 /// Maps `view::commission_rows` tone (`fewer_red = false` on the Work tab) to overlay `Role`:
 /// higher stock is green (`Role::Good`), lower stock is gold (`Role::Warn`), tie or unknown is
@@ -821,13 +822,9 @@ pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec
             entries
                 .into_iter()
                 .map(|(illust, row, icon)| {
-                    let at = (
-                        illust.0 + COMMISSION_PLATE_INSET_X,
-                        illust.3 - COMMISSION_PLATE_INSET_Y - COMMISSION_PLATE_HEIGHT * 0.5,
-                    );
                     Mark::icon_plate(
-                        at,
-                        COMMISSION_PLATE_HEIGHT,
+                        card_bottom_left_plate_at(illust),
+                        CARD_PLATE_HEIGHT,
                         Align::Left,
                         commission_role(row.tone),
                         icon,
@@ -1891,9 +1888,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn for_scrimmage_academy_select_formats_like_work_tab_and_gates_urgent_frame() {
-        let schools = vec![
+    fn sample_schools() -> Vec<SchoolRow> {
+        vec![
             SchoolRow {
                 exp: 10_000,
                 about: false,
@@ -1921,7 +1917,12 @@ mod tests {
                 share: 0.33,
                 first: false,
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn for_scrimmage_academy_select_formats_like_work_tab_and_gates_urgent_frame() {
+        let schools = sample_schools();
         let cards = crate::scrimmage::ACADEMY_CARDS;
 
         // Tickets > 0: 3 plates + 1 urgent frame on SchoolRow::first (Trinity).
@@ -1974,6 +1975,87 @@ mod tests {
                 marks.iter().all(|m| matches!(m, Mark::Plate { .. })),
                 "tickets={tickets:?} must not emit urgent red frame"
             );
+        }
+    }
+
+    #[test]
+    fn for_scrimmage_academy_select_aligns_plates_to_bottom_left_like_commission() {
+        let schools = sample_schools();
+        let cards = crate::scrimmage::ACADEMY_CARDS;
+        let scrimmage_marks = for_scrimmage(
+            &ScrimmageSeen {
+                screen: ScrimmageScreen::AcademySelect { cards },
+                tickets: Some(3),
+            },
+            &schools,
+        );
+        let commission_marks = for_commission(
+            &CommissionSeen {
+                screen: CommissionScreen::RequestSelect {
+                    cards: [cards[0], cards[1]],
+                    illustrations: [cards[0], cards[1]],
+                },
+            },
+            &sample_commission(Some(5.0)),
+        );
+        let Mark::Plate {
+            at: comm_at,
+            height: comm_h,
+            align: comm_align,
+            anchor: comm_anchor,
+            ..
+        } = commission_marks[0]
+        else {
+            panic!("commission RequestSelect must emit Mark::Plate");
+        };
+        let comm_dx = comm_at.0 - cards[0].0;
+        let comm_dy_from_bottom = cards[0].3 - comm_at.1;
+
+        let scrimmage_plates: Vec<_> = scrimmage_marks
+            .iter()
+            .filter(|m| matches!(m, Mark::Plate { .. }))
+            .collect();
+        assert_eq!(scrimmage_plates.len(), 3, "expects 3 school plates");
+        for (idx, (mark, card)) in scrimmage_plates.iter().zip(cards.iter()).enumerate() {
+            let Mark::Plate {
+                at,
+                height,
+                align,
+                icon,
+                anchor,
+                ..
+            } = mark
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                *align,
+                Align::Left,
+                "school {idx} plate must be Align::Left"
+            );
+            assert_eq!(
+                *align, comm_align,
+                "school {idx} plate align matches commission"
+            );
+            assert_eq!(
+                *anchor, comm_anchor,
+                "school {idx} plate anchor matches commission"
+            );
+            assert!(
+                approx(*height, comm_h),
+                "school {idx} plate height {height} matches commission {comm_h}"
+            );
+            assert!(
+                approx(at.0 - card.0, comm_dx),
+                "school {idx} plate left inset {} matches commission {comm_dx}",
+                at.0 - card.0
+            );
+            assert!(
+                approx(card.3 - at.1, comm_dy_from_bottom),
+                "school {idx} plate bottom offset {} matches commission {comm_dy_from_bottom}",
+                card.3 - at.1
+            );
+            assert_eq!(*icon, None, "school {idx} plate keeps text-only layout");
         }
     }
 

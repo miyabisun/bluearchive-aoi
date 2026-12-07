@@ -848,6 +848,96 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn count_changed_pixels(
+        a: &RgbImage,
+        b: &RgbImage,
+        (left, top, right, bottom): (u32, u32, u32, u32),
+    ) -> usize {
+        (top..=bottom)
+            .flat_map(|y| (left..=right).map(move |x| (x, y)))
+            .filter(|&(x, y)| a.get_pixel(x, y) != b.get_pixel(x, y))
+            .count()
+    }
+
+    #[cfg(windows)]
+    fn assert_academy_select_composited(
+        with_six: &RgbImage,
+        comp: &crate::live::OverlayComposition,
+        cards: &[RefArea; 3],
+    ) {
+        assert!(comp.overlay_active, "Direct2D overlay compositing active");
+        assert_eq!(
+            comp.overlay_meta
+                .as_ref()
+                .and_then(|m| m.get("renderer"))
+                .and_then(|v| v.as_str()),
+            Some("direct2d")
+        );
+        for (idx, card) in cards.iter().enumerate() {
+            let plate_box = (
+                (card.0 + 12.0).round() as u32,
+                (card.3 - 54.0).round() as u32,
+                (card.0 + 135.0).round() as u32,
+                (card.3 - 10.0).round() as u32,
+            );
+            let changed_bl = count_changed_pixels(&comp.image, with_six, plate_box);
+            assert!(
+                changed_bl > 400,
+                "school {idx} card bottom-left should show Direct2D plate pixels, changed={changed_bl}"
+            );
+
+            let mid_x = (card.0 + 215.0).round() as u32;
+            let mid_y = f32::midpoint(card.1, card.3).round() as u32;
+            let changed_mid = count_changed_pixels(
+                &comp.image,
+                with_six,
+                (mid_x - 20, mid_y - 10, mid_x + 20, mid_y + 10),
+            );
+            assert_eq!(
+                changed_mid, 0,
+                "school {idx} center-left illustration must stay clean, changed={changed_mid}"
+            );
+
+            let name_box = (
+                1560u32,
+                (card.1 + 18.0).round() as u32,
+                1835u32,
+                (card.3 - 18.0).round() as u32,
+            );
+            assert_eq!(
+                count_changed_pixels(&comp.image, with_six, name_box),
+                0,
+                "school {idx} right-hand school name region must remain unobstructed"
+            );
+        }
+        let red_on_right_border = |card: RefArea| -> usize {
+            let bx = card.2.round() as u32;
+            let top = (card.1 + 12.0) as u32;
+            let bottom = (card.3 - 12.0) as u32;
+            (top..bottom)
+                .filter(|&y| {
+                    let [r, g, b] = comp.image.get_pixel(bx, y).0;
+                    r > 180 && r > g.saturating_add(60) && r > b.saturating_add(60)
+                })
+                .count()
+        };
+        assert!(
+            red_on_right_border(cards[1]) > 50,
+            "recommended school card 1 must have urgent red frame pixels"
+        );
+        assert_eq!(
+            red_on_right_border(cards[0]),
+            0,
+            "non-recommended card 0 must not have urgent red frame"
+        );
+        assert_eq!(
+            red_on_right_border(cards[2]),
+            0,
+            "non-recommended card 2 must not have urgent red frame"
+        );
+    }
+
     #[test]
     fn academy_select_with_tickets_reads_six_and_emits_three_plates_plus_urgent_frame() {
         let rec = Recognizer::embedded().expect("embedded recognizer loads");
@@ -903,57 +993,10 @@ mod tests {
         #[cfg(windows)]
         {
             let comp = composite_windows(&with_six, marks);
-            assert!(comp.overlay_active, "Direct2D overlay compositing active");
-            assert_eq!(
-                comp.overlay_meta
-                    .as_ref()
-                    .and_then(|m| m.get("renderer"))
-                    .and_then(|v| v.as_str()),
-                Some("direct2d")
-            );
             let ScrimmageScreen::AcademySelect { cards } = seen.screen else {
                 unreachable!()
             };
-            // Verify pixels changed over all 3 school illustrations (where the plates sit).
-            for (idx, card) in cards.iter().enumerate() {
-                let cx = (card.0 + 215.0) as u32;
-                let cy = f32::midpoint(card.1, card.3) as u32;
-                let changed = ((cy - 20)..=(cy + 20))
-                    .flat_map(|y| ((cx - 50)..=(cx + 50)).map(move |x| (x, y)))
-                    .filter(|&(x, y)| comp.image.get_pixel(x, y) != with_six.get_pixel(x, y))
-                    .count();
-                assert!(
-                    changed > 200,
-                    "school {idx} illustration should show Direct2D plate pixels, changed={changed}"
-                );
-            }
-            // Verify vivid red urgent frame pixels appear along Card 1 (recommended) right border,
-            // and NOT along Card 0 or Card 2 right borders.
-            let red_on_right_border = |card: RefArea| -> usize {
-                let bx = card.2.round() as u32;
-                let y0 = (card.1 + 12.0) as u32;
-                let y1 = (card.3 - 12.0) as u32;
-                (y0..y1)
-                    .filter(|&y| {
-                        let [r, g, b] = comp.image.get_pixel(bx, y).0;
-                        r > 180 && r > g.saturating_add(60) && r > b.saturating_add(60)
-                    })
-                    .count()
-            };
-            assert!(
-                red_on_right_border(cards[1]) > 50,
-                "recommended school card 1 must have urgent red frame pixels"
-            );
-            assert_eq!(
-                red_on_right_border(cards[0]),
-                0,
-                "non-recommended card 0 must not have urgent red frame"
-            );
-            assert_eq!(
-                red_on_right_border(cards[2]),
-                0,
-                "non-recommended card 2 must not have urgent red frame"
-            );
+            assert_academy_select_composited(&with_six, &comp, &cards);
         }
     }
 

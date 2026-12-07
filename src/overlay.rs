@@ -3167,6 +3167,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scrimmage_bottom_left_plate_clears_card_frame_corner_and_school_name_across_scales() {
+        use crate::{
+            guide::{self, Mark},
+            scrimmage::{ACADEMY_CARDS, ScrimmageScreen, ScrimmageSeen},
+            work::SchoolRow,
+        };
+
+        let schools = vec![
+            SchoolRow {
+                exp: 10_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 1.5,
+                share: 0.34,
+                first: true,
+            },
+            SchoolRow {
+                exp: 20_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 12.4,
+                share: 0.33,
+                first: false,
+            },
+            SchoolRow {
+                exp: 80_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 123.4,
+                share: 0.33,
+                first: false,
+            },
+        ];
+        let marks = guide::for_scrimmage(
+            &ScrimmageSeen {
+                screen: ScrimmageScreen::AcademySelect {
+                    cards: ACADEMY_CARDS,
+                },
+                tickets: Some(6),
+            },
+            &schools,
+        );
+        let plates: Vec<_> = marks
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Plate {
+                    at, height, align, ..
+                } => Some((*at, *height, *align)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plates.len(), 3, "AcademySelect emits 3 school plates");
+
+        for scale in [1500.0 / 1920.0, 1.0, 2370.0 / 1920.0] {
+            for (idx, (&(at, height, align), card)) in
+                plates.iter().zip(ACADEMY_CARDS.iter()).enumerate()
+            {
+                let ax = at.0 * scale;
+                let ay = at.1 * scale;
+                let h = height * scale;
+                let layout = compute_plate_layout(PlateMetrics {
+                    ax,
+                    ay,
+                    height: h,
+                    align,
+                    scale,
+                    text_w: 112.0 * scale,
+                    icon_px: None,
+                });
+                let overhang = layout.height * 0.5 * TAN_10_DEG;
+                let slanted_left = layout.left - overhang;
+                let slanted_right = layout.left + layout.width + overhang;
+                let plate_bottom = layout.top + layout.height;
+
+                // Frame solid contrast rim extends 2.8 * scale inward; plate rim extends 0.9 * scale outward.
+                let frame_rim_in = 2.8 * scale;
+                let plate_rim_out = 0.9 * scale;
+                let card_left = card.0 * scale;
+                let card_bottom = card.3 * scale;
+                let school_name_left = 1525.0 * scale;
+
+                assert!(
+                    (slanted_left - ax).abs() < 1e-2,
+                    "scale {scale} school {idx}: Align::Left overhang aligns bottom-left corner at anchor x"
+                );
+                assert!(
+                    slanted_left - plate_rim_out > card_left + frame_rim_in + 6.0 * scale,
+                    "scale {scale} school {idx}: plate left edge clears urgent frame left rim"
+                );
+                assert!(
+                    plate_bottom + plate_rim_out < card_bottom - frame_rim_in - 5.0 * scale,
+                    "scale {scale} school {idx}: plate bottom edge clears urgent frame bottom rim"
+                );
+                assert!(
+                    slanted_right + 4.0 * scale < school_name_left,
+                    "scale {scale} school {idx}: plate right edge stays far left of school name"
+                );
+            }
+        }
+    }
+
     fn standard_row_metrics(
         item_icon_px: Option<(u32, u32)>,
         coin_icon_px: Option<(u32, u32)>,
@@ -3547,6 +3652,105 @@ mod tests {
             (0, 0),
             "filter button region remains completely unobstructed"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_composites_scrimmage_academy_select_bottom_left_plates() {
+        use std::path::Path;
+
+        use crate::{
+            guide,
+            screen::Anchor,
+            scrimmage::{ACADEMY_CARDS, ScrimmageScreen, ScrimmageSeen},
+            work::SchoolRow,
+        };
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let img = image::open(root.join("tests/fixtures/titles/gakuen-koryukai.png"))
+            .expect("gakuen-koryukai fixture loads")
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        let vp = Viewport::new(w, h).expect("scrimmage viewport valid");
+        let schools = vec![
+            SchoolRow {
+                exp: 50_000,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 7.5,
+                share: 0.35,
+                first: false,
+            },
+            SchoolRow {
+                exp: 19_900,
+                about: false,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 2.985,
+                share: 0.35,
+                first: true,
+            },
+            SchoolRow {
+                exp: 80_000,
+                about: true,
+                rate: 1.5,
+                exp_each: 10_000,
+                students: 12.0,
+                share: 0.30,
+                first: false,
+            },
+        ];
+        let marks = guide::for_scrimmage(
+            &ScrimmageSeen {
+                screen: ScrimmageScreen::AcademySelect {
+                    cards: ACADEMY_CARDS,
+                },
+                tickets: Some(6),
+            },
+            &schools,
+        );
+        let bgra = win::render_offscreen_bgra(&vp, &marks)
+            .expect("offscreen render on gakuen-koryukai succeeds");
+
+        let proj_mid_box = |area: (f32, f32, f32, f32)| -> (u32, u32, u32, u32) {
+            let (px0, py0) = vp.point((area.0, area.1), Anchor::Middle);
+            let (px1, py1) = vp.point((area.2, area.3), Anchor::Middle);
+            (
+                (px0.floor().max(0.0) as u32).min(w),
+                (py0.floor().max(0.0) as u32).min(h),
+                (px1.ceil().max(0.0) as u32).min(w),
+                (py1.ceil().max(0.0) as u32).min(h),
+            )
+        };
+
+        for (idx, card) in ACADEMY_CARDS.iter().enumerate() {
+            let (px0, py0, px1, py1) =
+                proj_mid_box((card.0 + 14.0, card.3 - 52.0, card.0 + 128.0, card.3 - 12.0));
+            let (pa, ppx) = alpha_in_region(&bgra, w, px0, py0, px1, py1);
+            assert!(
+                pa > 200 && ppx > 1000,
+                "school {idx} bottom-left plate rendered solidly (max_a={pa}, px={ppx})"
+            );
+
+            // Clear gap between card left/bottom edge and the plate body stays free of dark-glass fill.
+            let (gx0, gy0, gx1, gy1) =
+                proj_mid_box((card.0 + 18.0, card.3 - 7.5, card.0 + 115.0, card.3 - 5.0));
+            let (ga, _) = alpha_in_region(&bgra, w, gx0, gy0, gx1, gy1);
+            assert!(
+                ga < 140,
+                "school {idx} gap below bottom-left plate stays clear of opaque plate body (max_a={ga})"
+            );
+
+            // School name area stays completely transparent.
+            let (nx0, ny0, nx1, ny1) = proj_mid_box((1550.0, card.1 + 16.0, 1840.0, card.3 - 16.0));
+            let (na, npx) = alpha_in_region(&bgra, w, nx0, ny0, nx1, ny1);
+            assert_eq!(
+                (na, npx),
+                (0, 0),
+                "school {idx} name region must have zero overlay alpha"
+            );
+        }
     }
 
     #[cfg(windows)]
