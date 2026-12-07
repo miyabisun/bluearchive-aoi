@@ -184,6 +184,17 @@ pub enum Mark {
         label: Option<String>,
         anchor: Anchor,
     },
+    /// Dark-glass slanted Tactical HUD scroll-seek panel with glowing double chevron and target
+    /// summary indicating off-screen targets above or below a scrollable list.
+    Seek {
+        at: (f32, f32),
+        direction: Direction,
+        role: Role,
+        rank: Option<u8>,
+        label: String,
+        detail: Option<String>,
+        anchor: Anchor,
+    },
 }
 
 impl Mark {
@@ -286,6 +297,26 @@ impl Mark {
         }
     }
 
+    /// Creates a vertical scroll-seek `Mark::Seek` panel anchored to `Anchor::Middle`.
+    pub fn seek(
+        at: (f32, f32),
+        direction: Direction,
+        role: Role,
+        rank: Option<u8>,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self::Seek {
+            at,
+            direction,
+            role,
+            rank,
+            label: label.into(),
+            detail,
+            anchor: Anchor::Middle,
+        }
+    }
+
     /// Sets the vertical aspect-ratio anchor (`Top`, `Middle`, or `Bottom`) on this mark.
     #[must_use]
     pub fn with_anchor(mut self, target: Anchor) -> Self {
@@ -293,7 +324,8 @@ impl Mark {
             Self::Frame { anchor, .. }
             | Self::Plate { anchor, .. }
             | Self::List { anchor, .. }
-            | Self::Arrow { anchor, .. } => *anchor = target,
+            | Self::Arrow { anchor, .. }
+            | Self::Seek { anchor, .. } => *anchor = target,
         }
         self
     }
@@ -305,6 +337,7 @@ impl Mark {
             Self::Plate { .. } => "plate",
             Self::List { .. } => "list",
             Self::Arrow { .. } => "arrow",
+            Self::Seek { .. } => "seek",
         }
     }
 }
@@ -847,9 +880,22 @@ pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec
 /// Reference size of the `<` and `>` tactical navigation chevrons on the 任務 Normal screen.
 const MISSION_ARROW_SIZE: f32 = 64.0;
 
-/// Extracts the area number from a stage name such as `"28-1"` -> `Some(28)`.
-fn parse_stage_area(name: &str) -> Option<u32> {
-    name.split_once('-')?.0.parse().ok()
+/// Extracts `(area, stage)` from a stage name such as `"28-1"` -> `Some((28, 1))`.
+fn parse_stage_id(name: &str) -> Option<(u32, u32)> {
+    let (area, stage) = name.split_once('-')?;
+    Some((area.parse().ok()?, stage.parse().ok()?))
+}
+
+/// Returns `(min_stage, max_stage)` among currently visible stage rows belonging to `seen.area`,
+/// or `None` when no rows are visible.
+fn visible_stage_range(seen: &MissionSeen) -> Option<(u32, u32)> {
+    let mut stages = seen
+        .stages
+        .iter()
+        .filter(|s| s.area == seen.area)
+        .map(|s| s.stage);
+    let first = stages.next()?;
+    Some(stages.fold((first, first), |(lo, hi), s| (lo.min(s), hi.max(s))))
 }
 
 /// Semantic accent role for Top 3 Normal mission recommendations after the golden ratio is
@@ -872,6 +918,12 @@ fn mission_arrow_label(rank: Option<u8>, area: u32, stage: &str, count: usize) -
     }
 }
 
+/// Formats the optional secondary pill text for a vertical scroll-seek panel when multiple
+/// same-area targets are clipped in the same direction.
+fn mission_seek_detail(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("他{}件", count - 1))
+}
+
 /// Generates Tactical HUD overlay marks for a 任務 (Mission) screen.
 ///
 /// - Only emits marks when `MissionTab::Normal` is selected; returns an empty vector on
@@ -880,6 +932,9 @@ fn mission_arrow_label(rank: Option<u8>, area: u32, stage: &str, count: usize) -
 ///   needed stage currently visible in the displayed area with an urgent slanted `Mark::Frame`.
 /// - **Golden ratio reached** (`farm.stages` empty): highlights the `入場` button of any
 ///   currently visible Top 3 stage (`farm.next[..3]`) with a ranked slanted frame (`#1..#3`).
+/// - **Same-area vertical scroll guidance**: when target/recommended stages in `seen.area` fall
+///   above (`< min_visible`) and/or below (`> max_visible`) the visible stage range, emits
+///   upward and/or downward `Mark::Seek` panels above/below the stage list.
 /// - **Other-area guidance**: when target/recommended stages exist in earlier areas
 ///   (`< seen.area`) and/or later areas (`> seen.area`), emits a glowing `<` and/or `>`
 ///   `Mark::Arrow` with concise area/mission guidance.
@@ -897,8 +952,9 @@ pub fn for_mission(seen: &MissionSeen, farm: Option<&Farm>) -> Vec<Mark> {
     }
 }
 
-/// Overlay marks while the golden ratio is unmet: highlight all visible needed stages and
-/// point `<` / `>` arrows toward needed stages in earlier/later areas.
+/// Overlay marks while the golden ratio is unmet: highlight all visible needed stages, guide
+/// vertical scroll for same-area off-screen targets, and point `<` / `>` arrows toward needed
+/// stages in earlier/later areas.
 fn for_mission_unmet(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
     let mut marks = Vec::new();
     for stage in &seen.stages {
@@ -909,6 +965,12 @@ fn for_mission_unmet(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
             );
         }
     }
+    if let Some(seek) = mission_unmet_seek(seen, farm, Direction::Up) {
+        marks.push(seek);
+    }
+    if let Some(seek) = mission_unmet_seek(seen, farm, Direction::Down) {
+        marks.push(seek);
+    }
     if let Some(arrow) = mission_unmet_arrow(seen.area, farm, Direction::Left) {
         marks.push(arrow);
     }
@@ -918,12 +980,55 @@ fn for_mission_unmet(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
     marks
 }
 
+fn mission_unmet_seek(seen: &MissionSeen, farm: &Farm, direction: Direction) -> Option<Mark> {
+    let (min_vis, max_vis) = visible_stage_range(seen)?;
+    let mut matching: Vec<(u32, &str)> = farm
+        .stages
+        .iter()
+        .filter_map(|s| {
+            let (area, stage) = parse_stage_id(&s.name)?;
+            if area != seen.area {
+                return None;
+            }
+            let in_dir = match direction {
+                Direction::Up => stage < min_vis,
+                Direction::Down => stage > max_vis,
+                _ => false,
+            };
+            in_dir.then_some((stage, s.name.as_str()))
+        })
+        .collect();
+    matching.sort_by_key(|&(stage, _)| stage);
+    matching.dedup_by_key(|entry| entry.0);
+    let &(_, featured) = match direction {
+        Direction::Up => matching.last()?,
+        Direction::Down => matching.first()?,
+        _ => return None,
+    };
+    let at = if direction == Direction::Up {
+        mission::UP_SEEK_AT
+    } else {
+        mission::DOWN_SEEK_AT
+    };
+    Some(
+        Mark::seek(
+            at,
+            direction,
+            Role::Urgent,
+            None,
+            featured,
+            mission_seek_detail(matching.len()),
+        )
+        .with_anchor(Anchor::Middle),
+    )
+}
+
 fn mission_unmet_arrow(current_area: u32, farm: &Farm, direction: Direction) -> Option<Mark> {
     let matching: Vec<(u32, &str)> = farm
         .stages
         .iter()
         .filter_map(|s| {
-            let area = parse_stage_area(&s.name)?;
+            let (area, _) = parse_stage_id(&s.name)?;
             let in_dir = match direction {
                 Direction::Left => area < current_area,
                 Direction::Right => area > current_area,
@@ -951,14 +1056,18 @@ fn mission_unmet_arrow(current_area: u32, farm: &Farm, direction: Direction) -> 
 }
 
 /// Overlay marks once the golden ratio is reached: highlight visible Top 3 stages with rank
-/// badges `#1..#3` and point `<` / `>` arrows toward Top 3 stages in earlier/later areas.
+/// badges `#1..#3`, guide vertical scroll for same-area off-screen Top 3 stages, and point
+/// `<` / `>` arrows toward Top 3 stages in earlier/later areas.
 fn for_mission_reached(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
-    let top3: Vec<(u8, &str, u32)> = farm
+    let top3: Vec<(u8, &str, u32, u32)> = farm
         .next
         .iter()
         .take(3)
         .enumerate()
-        .filter_map(|(idx, s)| Some(((idx + 1) as u8, s.name.as_str(), parse_stage_area(&s.name)?)))
+        .filter_map(|(idx, s)| {
+            let (area, stage) = parse_stage_id(&s.name)?;
+            Some(((idx + 1) as u8, s.name.as_str(), area, stage))
+        })
         .collect();
     if top3.is_empty() {
         return Vec::new();
@@ -966,7 +1075,7 @@ fn for_mission_reached(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
 
     let mut marks = Vec::new();
     for stage in &seen.stages {
-        if let Some(&(rank, _, _)) = top3.iter().find(|&&(_, name, _)| name == stage.name) {
+        if let Some(&(rank, _, _, _)) = top3.iter().find(|&&(_, name, _, _)| name == stage.name) {
             marks.push(
                 Mark::ranked_frame(
                     stage.enter_button,
@@ -978,6 +1087,12 @@ fn for_mission_reached(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
             );
         }
     }
+    if let Some(seek) = mission_reached_seek(seen, &top3, Direction::Up) {
+        marks.push(seek);
+    }
+    if let Some(seek) = mission_reached_seek(seen, &top3, Direction::Down) {
+        marks.push(seek);
+    }
     if let Some(arrow) = mission_reached_arrow(seen.area, &top3, Direction::Left) {
         marks.push(arrow);
     }
@@ -987,18 +1102,60 @@ fn for_mission_reached(seen: &MissionSeen, farm: &Farm) -> Vec<Mark> {
     marks
 }
 
+fn mission_reached_seek(
+    seen: &MissionSeen,
+    top3: &[(u8, &str, u32, u32)],
+    direction: Direction,
+) -> Option<Mark> {
+    let (min_vis, max_vis) = visible_stage_range(seen)?;
+    let mut matching: Vec<(u8, &str, u32)> = Vec::new();
+    for &(rank, name, area, stage) in top3 {
+        if area != seen.area {
+            continue;
+        }
+        let in_dir = match direction {
+            Direction::Up => stage < min_vis,
+            Direction::Down => stage > max_vis,
+            _ => false,
+        };
+        if in_dir && !matching.iter().any(|&(_, _, s)| s == stage) {
+            matching.push((rank, name, stage));
+        }
+    }
+    let &(best_rank, best_stage, _) = matching.first()?;
+    let at = if direction == Direction::Up {
+        mission::UP_SEEK_AT
+    } else {
+        mission::DOWN_SEEK_AT
+    };
+    Some(
+        Mark::seek(
+            at,
+            direction,
+            mission_rank_role(best_rank),
+            Some(best_rank),
+            best_stage,
+            mission_seek_detail(matching.len()),
+        )
+        .with_anchor(Anchor::Middle),
+    )
+}
+
 fn mission_reached_arrow(
     current_area: u32,
-    top3: &[(u8, &str, u32)],
+    top3: &[(u8, &str, u32, u32)],
     direction: Direction,
 ) -> Option<Mark> {
     let matching: Vec<(u8, &str, u32)> = top3
         .iter()
         .copied()
-        .filter(|&(_, _, area)| match direction {
-            Direction::Left => area < current_area,
-            Direction::Right => area > current_area,
-            _ => false,
+        .filter_map(|(rank, name, area, _)| {
+            let in_dir = match direction {
+                Direction::Left => area < current_area,
+                Direction::Right => area > current_area,
+                _ => false,
+            };
+            in_dir.then_some((rank, name, area))
         })
         .collect();
     let &(best_rank, best_stage, best_area) = matching.first()?;
@@ -1146,6 +1303,29 @@ mod tests {
             Some("Area 24 (2件)".to_owned()),
         );
         assert_eq!(arrow.kind_name(), "arrow", "arrow kind name");
+
+        let seek = Mark::seek(
+            mission::UP_SEEK_AT,
+            Direction::Up,
+            Role::Pick,
+            Some(1),
+            "14-1",
+            Some("他1件".to_owned()),
+        )
+        .with_anchor(Anchor::Top);
+        assert_eq!(seek.kind_name(), "seek", "seek kind name");
+        assert!(
+            matches!(
+                seek,
+                Mark::Seek {
+                    direction: Direction::Up,
+                    rank: Some(1),
+                    anchor: Anchor::Top,
+                    ..
+                }
+            ),
+            "seek builder preserves direction, rank, and anchor"
+        );
     }
 
     fn sample_commission(credits_students: Option<f64>) -> CommissionRow {
@@ -2418,6 +2598,295 @@ mod tests {
         assert!(
             for_mission(&normal_seen, None).is_empty(),
             "missing farm plan produces empty marks"
+        );
+    }
+
+    fn sample_unmet_farm(names: &[&str]) -> Farm {
+        use crate::work::FarmStage;
+        Farm {
+            multiplier: 2,
+            runs: 10,
+            ap: 100,
+            stages: names
+                .iter()
+                .map(|&name| FarmStage {
+                    name: name.to_owned(),
+                    runs: 5,
+                    ap: 50,
+                    slots: vec!["帽子".to_owned()],
+                })
+                .collect(),
+            next: Vec::new(),
+        }
+    }
+
+    fn sample_reached_farm(names: &[&str]) -> Farm {
+        use crate::work::NextStage;
+        Farm {
+            multiplier: 2,
+            runs: 0,
+            ap: 0,
+            stages: Vec::new(),
+            next: names
+                .iter()
+                .map(|&name| NextStage {
+                    name: name.to_owned(),
+                    slots: vec!["靴".to_owned()],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn for_mission_unmet_emits_up_or_down_scroll_seek() {
+        let seen_mid = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[2, 3, 4]),
+        };
+        let up_only = for_mission(&seen_mid, Some(&sample_unmet_farm(&["14-1", "14-3"])));
+        assert_eq!(
+            up_only,
+            vec![
+                Mark::frame(
+                    seen_mid.stages[1].enter_button,
+                    Shape::Slanted,
+                    Role::Urgent,
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::seek(
+                    mission::UP_SEEK_AT,
+                    Direction::Up,
+                    Role::Urgent,
+                    None,
+                    "14-1",
+                    None,
+                )
+                .with_anchor(Anchor::Middle),
+            ],
+            "unmet single stage above emits Up seek without detail pill"
+        );
+
+        let down_only = for_mission(&seen_mid, Some(&sample_unmet_farm(&["14-5"])));
+        assert_eq!(
+            down_only,
+            vec![
+                Mark::seek(
+                    mission::DOWN_SEEK_AT,
+                    Direction::Down,
+                    Role::Urgent,
+                    None,
+                    "14-5",
+                    None,
+                )
+                .with_anchor(Anchor::Middle),
+            ],
+            "unmet single stage below emits Down seek"
+        );
+    }
+
+    #[test]
+    fn for_mission_unmet_emits_both_scroll_seeks_with_area_arrows() {
+        let seen_narrow = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[3, 4]),
+        };
+        let both = for_mission(
+            &seen_narrow,
+            Some(&sample_unmet_farm(&[
+                "12-2", "14-1", "14-2", "14-3", "14-5", "14-6", "16-1",
+            ])),
+        );
+        assert_eq!(
+            both,
+            vec![
+                Mark::frame(
+                    seen_narrow.stages[0].enter_button,
+                    Shape::Slanted,
+                    Role::Urgent,
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::seek(
+                    mission::UP_SEEK_AT,
+                    Direction::Up,
+                    Role::Urgent,
+                    None,
+                    "14-2",
+                    Some("他1件".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::seek(
+                    mission::DOWN_SEEK_AT,
+                    Direction::Down,
+                    Role::Urgent,
+                    None,
+                    "14-5",
+                    Some("他1件".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::arrow(
+                    mission::LEFT_ARROW_AT,
+                    MISSION_ARROW_SIZE,
+                    Direction::Left,
+                    Role::Urgent,
+                    Some("Area 12 (12-2)".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::arrow(
+                    mission::RIGHT_ARROW_AT,
+                    MISSION_ARROW_SIZE,
+                    Direction::Right,
+                    Role::Urgent,
+                    Some("Area 16 (16-1)".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+            ],
+            "unmet multiple off-screen targets emit nearest stage + count in both directions alongside area arrows"
+        );
+    }
+
+    #[test]
+    fn for_mission_reached_emits_ranked_scroll_seeks_and_ignores_fourth_entry() {
+        // Visible 14-3..14-4: #1 14-1 (above), #2 14-5 (below), #3 14-2 (above), #4 14-6 (ignored).
+        let seen = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[3, 4]),
+        };
+        let marks = for_mission(
+            &seen,
+            Some(&sample_reached_farm(&["14-1", "14-5", "14-2", "14-6"])),
+        );
+        assert_eq!(
+            marks,
+            vec![
+                Mark::seek(
+                    mission::UP_SEEK_AT,
+                    Direction::Up,
+                    Role::Pick,
+                    Some(1),
+                    "14-1",
+                    Some("他1件".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::seek(
+                    mission::DOWN_SEEK_AT,
+                    Direction::Down,
+                    Role::Warn,
+                    Some(2),
+                    "14-5",
+                    None,
+                )
+                .with_anchor(Anchor::Middle),
+            ],
+            "reached Top 3 picks highest rank per direction, carries rank role, and ignores 4th entry"
+        );
+
+        let seen_mid = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[2, 3, 4]),
+        };
+        let mixed = for_mission(
+            &seen_mid,
+            Some(&sample_reached_farm(&["11-2", "14-3", "14-5"])),
+        );
+        assert_eq!(
+            mixed,
+            vec![
+                Mark::ranked_frame(
+                    seen_mid.stages[1].enter_button,
+                    Shape::Slanted,
+                    Role::Warn,
+                    2,
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::seek(
+                    mission::DOWN_SEEK_AT,
+                    Direction::Down,
+                    Role::Good,
+                    Some(3),
+                    "14-5",
+                    None,
+                )
+                .with_anchor(Anchor::Middle),
+                Mark::arrow(
+                    mission::LEFT_ARROW_AT,
+                    MISSION_ARROW_SIZE,
+                    Direction::Left,
+                    Role::Pick,
+                    Some("#1 11-2".to_owned()),
+                )
+                .with_anchor(Anchor::Middle),
+            ],
+            "reached Top 3 combines visible ranked frame, Down seek (#3 Good), and Left arrow (#1 Pick)"
+        );
+    }
+
+    #[test]
+    fn for_mission_omits_scroll_seeks_when_empty_visible_all_visible_other_area_or_hard_tab() {
+        let unmet_farm = sample_unmet_farm(&["14-1", "15-1"]);
+        let reached_farm = sample_reached_farm(&["14-1", "15-1"]);
+
+        let empty_seen = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: Vec::new(),
+        };
+        for farm in [&unmet_farm, &reached_farm] {
+            let marks = for_mission(&empty_seen, Some(farm));
+            assert!(
+                !marks.iter().any(|m| matches!(m, Mark::Seek { .. })),
+                "empty visible stages must never emit vertical seek marks"
+            );
+            assert!(
+                marks.iter().any(|m| matches!(
+                    m,
+                    Mark::Arrow {
+                        direction: Direction::Right,
+                        ..
+                    }
+                )),
+                "empty visible stages still keeps other-area arrow"
+            );
+        }
+
+        let normal_seen = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[2, 3, 4]),
+        };
+        let other_marks = for_mission(&normal_seen, Some(&sample_unmet_farm(&["12-1"])));
+        assert!(
+            !other_marks.iter().any(|m| matches!(m, Mark::Seek { .. })),
+            "other-area-only targets must not emit vertical seeks"
+        );
+
+        let hard_seen = MissionSeen {
+            area: 14,
+            tab: MissionTab::Hard,
+            stages: sample_mission_stages(14, &[2, 3, 4]),
+        };
+        assert!(
+            for_mission(&hard_seen, Some(&unmet_farm)).is_empty(),
+            "Hard tab unmet emits nothing"
+        );
+        assert!(
+            for_mission(&hard_seen, Some(&reached_farm)).is_empty(),
+            "Hard tab reached emits nothing"
+        );
+
+        let gapped_seen = MissionSeen {
+            area: 14,
+            tab: MissionTab::Normal,
+            stages: sample_mission_stages(14, &[2, 4]),
+        };
+        assert!(
+            !for_mission(&gapped_seen, Some(&sample_unmet_farm(&["14-3"])))
+                .iter()
+                .any(|m| matches!(m, Mark::Seek { .. })),
+            "target stage within [min_visible, max_visible] must not emit vertical seek"
         );
     }
 }

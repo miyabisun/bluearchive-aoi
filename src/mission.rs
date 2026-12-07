@@ -70,6 +70,17 @@ pub const LEFT_ARROW_AT: (f32, f32) = (66.0, 537.6);
 /// raw `(2270, 626)-(2318, 700)` -> ref `(1839.0, 507.2)-(1878.7, 568.0)`, center `(1858.8, 537.6)`.
 pub const RIGHT_ARROW_AT: (f32, f32) = (1858.8, 537.6);
 
+/// Center of the upward scroll-seek panel above the right-hand mission stage list in 1920x1080
+/// reference coordinates (`Anchor::Middle`), horizontally centered over `RIGHT_PANEL_REGION`
+/// (`x ≈ 1001..1799`), below the top resource bar (`y <= 85`), and above the `Normal`/`Hard`
+/// tab bar (`y >= 196`).
+pub const UP_SEEK_AT: (f32, f32) = (1400.0, 138.0);
+
+/// Center of the downward scroll-seek panel below the right-hand mission stage list in 1920x1080
+/// reference coordinates (`Anchor::Middle`), horizontally centered over `RIGHT_PANEL_REGION`
+/// (`x ≈ 1001..1799`), below the stage list viewport (`y <= 942`), and clear of the bottom edge.
+pub const DOWN_SEEK_AT: (f32, f32) = (1400.0, 1004.0);
+
 /// Left-panel `Area N` white rounded badge region kept by `mask_fixture`, measured on
 /// `title-ninmu-normal-2370.png`: raw `(195, 270)-(334, 409)` -> units
 /// `x: (0.1463, 0.2513), y: (0.2026, 0.3076)`.
@@ -906,6 +917,109 @@ mod tests {
             ),
             0,
             "unmarked stage 14-3 button remains unpainted"
+        );
+    }
+
+    #[cfg(windows)]
+    fn composite_overlay(base: &RgbImage, marks: Vec<Mark>) -> RgbImage {
+        use crate::live::{CaptureSource, GameWindowState, LiveObservation};
+        use crate::overlay::OverlayState;
+
+        let state = OverlayState::new(true);
+        state.set_marks(marks);
+        let obs = LiveObservation {
+            window: GameWindowState {
+                found: true,
+                source: Some(CaptureSource::Window),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let comp = state.compositor().composite(base, &obs);
+        assert!(comp.overlay_active, "Direct2D overlay compositing active");
+        comp.image
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_composites_mission_vertical_scroll_seeks_without_overlap() {
+        let rec = Recognizer::embedded().expect("embedded recognizer loads");
+        let base = open_norm("titles/ninmu-normal.png");
+        let scrolled = shift_stage_list(&base, 75.0);
+        let seen = rec.read_mission(&scrolled).expect("scrolled mission reads");
+        let names: Vec<&str> = seen.stages.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["14-2", "14-3", "14-4"], "visible 14-2..14-4");
+
+        let farm = Farm {
+            multiplier: 2,
+            runs: 30,
+            ap: 300,
+            stages: ["12-2", "14-1", "14-3", "14-5", "16-1"]
+                .into_iter()
+                .map(|name| FarmStage {
+                    name: name.to_owned(),
+                    runs: 6,
+                    ap: 60,
+                    slots: vec!["帽子".to_owned()],
+                })
+                .collect(),
+            next: Vec::new(),
+        };
+        let marks = guide::for_mission(&seen, Some(&farm));
+        assert_eq!(marks.len(), 5, "frame + Up/Down seeks + < / > arrows");
+        let has_up = marks.iter().any(|m| {
+            matches!(
+                m,
+                Mark::Seek {
+                    direction: Direction::Up,
+                    ..
+                }
+            )
+        });
+        let has_down = marks.iter().any(|m| {
+            matches!(
+                m,
+                Mark::Seek {
+                    direction: Direction::Down,
+                    ..
+                }
+            )
+        });
+        assert!(has_up && has_down, "both Up and Down Mark::Seek emitted");
+
+        let img = composite_overlay(&scrolled, marks);
+        assert!(
+            count_changed_ref(&scrolled, &img, (1280.0, 95.0, 1520.0, 185.0)) > 1500,
+            "Up seek panel painted above Normal/Hard tab bar"
+        );
+        assert!(
+            count_changed_ref(&scrolled, &img, (1280.0, 955.0, 1520.0, 1050.0)) > 1500,
+            "Down seek panel painted below stage list"
+        );
+        assert_eq!(
+            count_changed_ref(&scrolled, &img, (1010.0, 200.0, 1790.0, 274.0)),
+            0,
+            "Normal/Hard tab bar remains free of seek overlap"
+        );
+        let b3 = seen.stages[1].enter_button;
+        assert_eq!(
+            count_changed_ref(
+                &scrolled,
+                &img,
+                (b3.0 + 25.0, b3.1 + 25.0, b3.2 - 25.0, b3.3 - 25.0)
+            ),
+            0,
+            "framed 14-3 button interior remains transparent"
+        );
+        let b2 = seen.stages[0].enter_button;
+        assert_eq!(
+            count_changed_ref(
+                &scrolled,
+                &img,
+                (b2.0 + 10.0, b2.1 + 10.0, b2.2 - 10.0, b2.3 - 10.0)
+            ),
+            0,
+            "unmarked 14-2 button remains untouched"
         );
     }
 

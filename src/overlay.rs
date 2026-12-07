@@ -21,7 +21,7 @@ use image::RgbImage;
 use serde_json::json;
 
 #[cfg(any(windows, test))]
-use crate::guide::Align;
+use crate::guide::{Align, Direction};
 use crate::{
     guide::{Mark, Viewport},
     live::{CaptureSource, LiveObservation, LiveState, OverlayComposition, OverlayCompositor},
@@ -712,6 +712,133 @@ fn compute_list_row_layout(m: ListRowMetrics) -> ListRowLayout {
     }
 }
 
+/// Inputs describing a single `Mark::Seek` scroll-guidance panel for pure layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct SeekMetrics {
+    cx: f32,
+    cy: f32,
+    direction: Direction,
+    scale: f32,
+    vp_width: f32,
+    vp_height: f32,
+    rank_text_w: Option<f32>,
+    label_text_w: f32,
+    detail_text_w: Option<f32>,
+}
+
+/// Computed geometry for a single `Mark::Seek` dark-glass slanted scroll-seek panel so its
+/// glowing double chevron, optional rank pill, stage label, and optional detail pill never
+/// overlap or bleed outside the viewport.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SeekLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    chevron_cx: f32,
+    primary_chevron_y: f32,
+    secondary_chevron_y: f32,
+    chevron_half_w: f32,
+    chevron_drop: f32,
+    /// `-1.0` for `Direction::Up` (tips point upward), `+1.0` for `Direction::Down`.
+    chevron_dir: f32,
+    row_top: f32,
+    row_h: f32,
+    rank_pill: Option<(f32, f32, f32, f32)>,
+    label_x: f32,
+    label_w: f32,
+    detail_pill: Option<(f32, f32, f32, f32)>,
+}
+
+#[cfg(any(windows, test))]
+fn compute_seek_layout(m: SeekMetrics) -> SeekLayout {
+    let scale = m.scale.max(0.25);
+    let height = (78.0 * scale).max(48.0);
+    let row_h = (30.0 * scale).max(20.0);
+    let rank_pill_h = (26.0 * scale).max(17.0);
+    let rank_pad_x = (8.0 * scale).max(5.0);
+    let detail_pill_h = (24.0 * scale).max(16.0);
+    let detail_pad_x = (9.0 * scale).max(5.0);
+    let gap = (9.0 * scale).max(5.0);
+
+    let rank_w = m
+        .rank_text_w
+        .map(|tw| (tw.max(0.0) + rank_pad_x * 2.0).max(rank_pill_h * 1.25));
+    let label_w = m.label_text_w.max(12.0 * scale);
+    let detail_w = m
+        .detail_text_w
+        .map(|tw| (tw.max(0.0) + detail_pad_x * 2.0).max(detail_pill_h * 1.5));
+
+    let content_w = rank_w.map_or(0.0, |w| w + gap) + label_w + detail_w.map_or(0.0, |w| gap + w);
+    let pad_x = (22.0 * scale).max(14.0);
+    let min_w = (156.0 * scale).max(98.0);
+    let width = (content_w + pad_x * 2.0).max(min_w);
+
+    let overhang = height * 0.5 * TAN_10_DEG;
+    let edge = (10.0 * scale).max(4.0);
+    let min_left = edge + overhang;
+    let max_left = (m.vp_width - edge - overhang - width).max(min_left);
+    let left = (m.cx - width * 0.5).clamp(min_left, max_left);
+
+    let max_top = (m.vp_height - edge - height).max(edge);
+    let top = (m.cy - height * 0.5).clamp(edge, max_top);
+    let panel_cx = left + width * 0.5;
+
+    let chevron_half_w = (24.0 * scale).max(13.0);
+    let chevron_drop = (8.5 * scale).max(5.0);
+    let chevron_step = (10.0 * scale).max(6.0);
+    let row_pad_y = (9.0 * scale).max(5.0);
+    let is_up = m.direction == Direction::Up;
+    let (chevron_dir, primary_chevron_y, secondary_chevron_y, row_top) = if is_up {
+        let primary = top + height * 0.33;
+        (
+            -1.0,
+            primary,
+            primary - chevron_step,
+            top + height - row_h - row_pad_y,
+        )
+    } else {
+        let primary = top + height * 0.67;
+        (1.0, primary, primary + chevron_step, top + row_pad_y)
+    };
+
+    let mut cursor = panel_cx - content_w * 0.5;
+    let rank_pill = rank_w.map(|rw| {
+        let py = row_top + (row_h - rank_pill_h) * 0.5;
+        let rect = (cursor, py, cursor + rw, py + rank_pill_h);
+        cursor += rw + gap;
+        rect
+    });
+    let label_x = cursor;
+    cursor += label_w;
+    let detail_pill = detail_w.map(|dw| {
+        cursor += gap;
+        let py = row_top + (row_h - detail_pill_h) * 0.5;
+        (cursor, py, cursor + dw, py + detail_pill_h)
+    });
+
+    SeekLayout {
+        left,
+        top,
+        width,
+        height,
+        chevron_cx: panel_cx,
+        primary_chevron_y,
+        secondary_chevron_y,
+        chevron_half_w,
+        chevron_drop,
+        chevron_dir,
+        row_top,
+        row_h,
+        rank_pill,
+        label_x,
+        label_w,
+        detail_pill,
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -733,15 +860,17 @@ mod win {
                 Direct2D::{
                     Common::{
                         D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                        D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                        D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+                        D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
                     },
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-                    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-                    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-                    ID2D1PathGeometry1, ID2D1SolidColorBrush,
+                    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+                    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
+                    ID2D1Factory1, ID2D1PathGeometry1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
                 },
                 Direct3D::{
                     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -802,8 +931,9 @@ mod win {
 
     use super::{
         BufferAction, BufferLifecycle, ListRowMetrics, OverlayPlacement, OverlayState,
-        PlateMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput, WindowPresence,
-        compute_list_row_layout, compute_plate_layout, fit_aspect_rect, host_poll_delay,
+        PlateMetrics, SeekMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput, WindowPresence,
+        compute_list_row_layout, compute_plate_layout, compute_seek_layout, fit_aspect_rect,
+        host_poll_delay,
     };
     use crate::{
         guide::{Align, Direction, ListItem, Mark, Role, Shape, Viewport},
@@ -957,6 +1087,26 @@ mod win {
     }
 
     #[derive(Clone, Copy)]
+    struct SeekSpec<'a> {
+        pos: (f32, f32),
+        direction: Direction,
+        role: Role,
+        rank: Option<u8>,
+        label: &'a str,
+        detail: Option<&'a str>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SeekPillSpec<'a> {
+        rect: (f32, f32, f32, f32),
+        text: &'a str,
+        font_size: f32,
+        fill: D2D1_COLOR_F,
+        border: D2D1_COLOR_F,
+        ink: D2D1_COLOR_F,
+    }
+
+    #[derive(Clone, Copy)]
     struct ListRowDraw {
         x: f32,
         y: f32,
@@ -974,6 +1124,7 @@ mod win {
         d2d_context: ID2D1DeviceContext,
         dwrite_factory: IDWriteFactory,
         brush: ID2D1SolidColorBrush,
+        round_stroke: ID2D1StrokeStyle,
         format_cache: HashMap<(u32, bool, u8), IDWriteTextFormat>,
         icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     }
@@ -1005,6 +1156,19 @@ mod win {
             // SAFETY: Creating one reusable solid-color brush on `d2d_context`.
             let brush = unsafe { d2d_context.CreateSolidColorBrush(&TEXT_WHITE, None) }
                 .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                ..Default::default()
+            };
+            // SAFETY: `stroke_props` is a valid stack descriptor for rounded caps and joins.
+            let round_stroke: ID2D1StrokeStyle =
+                unsafe { d2d_factory.CreateStrokeStyle(&raw const stroke_props, None) }
+                    .map_err(|e| format!("CreateStrokeStyle failed: {e}"))?
+                    .into();
 
             Ok(Self {
                 d2d_factory,
@@ -1012,6 +1176,7 @@ mod win {
                 d2d_context,
                 dwrite_factory,
                 brush,
+                round_stroke,
                 format_cache: HashMap::new(),
                 icon_cache: HashMap::new(),
             })
@@ -1246,6 +1411,28 @@ mod win {
                                 direction: *direction,
                                 role: *role,
                                 label: label.as_deref(),
+                            },
+                            vp,
+                        );
+                    }
+                    Mark::Seek {
+                        at,
+                        direction,
+                        role,
+                        rank,
+                        label,
+                        detail,
+                        anchor,
+                    } => {
+                        let pos = vp.point(*at, *anchor);
+                        self.draw_seek(
+                            SeekSpec {
+                                pos,
+                                direction: *direction,
+                                role: *role,
+                                rank: *rank,
+                                label,
+                                detail: detail.as_deref(),
                             },
                             vp,
                         );
@@ -1870,6 +2057,284 @@ mod win {
                         role,
                         icon_name: None,
                         text,
+                    },
+                    scale,
+                );
+            }
+        }
+
+        fn create_open_chevron(
+            &self,
+            cx: f32,
+            cy: f32,
+            half_w: f32,
+            drop: f32,
+            dir: f32,
+        ) -> Result<ID2D1PathGeometry1, String> {
+            let wing_y = cy - drop * dir;
+            let tip_y = cy + drop * 0.45 * dir;
+            // SAFETY: Creating a local D2D1 path geometry and populating an open two-segment V.
+            unsafe {
+                let geom = self
+                    .d2d_factory
+                    .CreatePathGeometry()
+                    .map_err(|e| format!("CreatePathGeometry failed: {e}"))?;
+                let sink = geom
+                    .Open()
+                    .map_err(|e| format!("ID2D1PathGeometry::Open failed: {e}"))?;
+                sink.BeginFigure(Vector2::new(cx - half_w, wing_y), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(Vector2::new(cx, tip_y));
+                sink.AddLine(Vector2::new(cx + half_w, wing_y));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()
+                    .map_err(|e| format!("ID2D1GeometrySink::Close failed: {e}"))?;
+                Ok(geom)
+            }
+        }
+
+        fn draw_seek_chevrons(&self, layout: super::SeekLayout, rgb: (f32, f32, f32), scale: f32) {
+            // Primary bold chevron with soft outer glow, dark contrast rim, role core, and white highlight.
+            if let Ok(primary) = self.create_open_chevron(
+                layout.chevron_cx,
+                layout.primary_chevron_y,
+                layout.chevron_half_w,
+                layout.chevron_drop,
+                layout.chevron_dir,
+            ) {
+                let passes = [
+                    (rgba(rgb, 0.30), (9.0 * scale).max(3.0)),
+                    (rgba(CONTRAST_RIM_RGB, 0.78), (5.0 * scale).max(2.0)),
+                    (rgba(rgb, 0.98), (3.2 * scale).max(1.6)),
+                    (rgba((1.0, 1.0, 1.0), 0.78), (1.1 * scale).max(0.8)),
+                ];
+                // SAFETY: Drawing layered rounded chevron path on active D2D1 context.
+                unsafe {
+                    self.d2d_context.SetTransform(&Matrix3x2::identity());
+                    for (color, width) in passes {
+                        self.brush.SetColor(&raw const color);
+                        self.d2d_context.DrawGeometry(
+                            &primary,
+                            &self.brush,
+                            width,
+                            &self.round_stroke,
+                        );
+                    }
+                }
+            }
+
+            // Secondary slightly smaller chevron offset further in the scroll direction (Rio DNA).
+            if let Ok(secondary) = self.create_open_chevron(
+                layout.chevron_cx,
+                layout.secondary_chevron_y,
+                layout.chevron_half_w * 0.68,
+                layout.chevron_drop * 0.68,
+                layout.chevron_dir,
+            ) {
+                let passes = [
+                    (rgba(rgb, 0.22), (6.0 * scale).max(2.0)),
+                    (rgba(rgb, 0.74), (2.4 * scale).max(1.2)),
+                ];
+                // SAFETY: Drawing secondary rounded chevron path on active D2D1 context.
+                unsafe {
+                    self.d2d_context.SetTransform(&Matrix3x2::identity());
+                    for (color, width) in passes {
+                        self.brush.SetColor(&raw const color);
+                        self.d2d_context.DrawGeometry(
+                            &secondary,
+                            &self.brush,
+                            width,
+                            &self.round_stroke,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn draw_seek_panel_body(
+            &self,
+            layout: super::SeekLayout,
+            rgb: (f32, f32, f32),
+            scale: f32,
+        ) {
+            let radius = (8.0 * scale).max(4.0);
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.left,
+                    top: layout.top,
+                    right: layout.left + layout.width,
+                    bottom: layout.top + layout.height,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let skew = skew_10_deg(layout.top + layout.height * 0.5);
+            // SAFETY: Drawing slanted dark-glass seek panel with Tactical HUD outer glow and rim.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const skew);
+                self.brush.SetColor(&rgba(rgb, 0.16));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (12.0 * scale).max(3.5),
+                    None,
+                );
+                self.brush.SetColor(&rgba(rgb, 0.34));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (7.0 * scale).max(2.5),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.92));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const body, &self.brush);
+                self.brush.SetColor(&rgba(CONTRAST_RIM_RGB, 0.86));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (4.4 * scale).max(1.8),
+                    None,
+                );
+                self.brush.SetColor(&rgba(rgb, 0.96));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (2.4 * scale).max(1.2),
+                    None,
+                );
+                self.brush.SetColor(&rgba((1.0, 1.0, 1.0), 0.55));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const body,
+                    &self.brush,
+                    (0.9 * scale).max(0.7),
+                    None,
+                );
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+            }
+        }
+
+        fn draw_seek_pill(&mut self, pill: SeekPillSpec<'_>, scale: f32) {
+            let (x0, y0, x1, y1) = pill.rect;
+            let h = (y1 - y0).max(1.0);
+            let w = (x1 - x0).max(1.0);
+            let radius = (5.0 * scale).max(2.5);
+            let rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x0,
+                    top: y0,
+                    right: x1,
+                    bottom: y1,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let skew = skew_10_deg(f32::midpoint(y0, y1));
+            // SAFETY: Drawing slanted inner pill on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&raw const skew);
+                self.brush.SetColor(&raw const pill.fill);
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const rect, &self.brush);
+                self.brush.SetColor(&raw const pill.border);
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const rect,
+                    &self.brush,
+                    (1.4 * scale).max(1.0),
+                    None,
+                );
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+            }
+            if let Ok((centered, _)) = self.create_layout(pill.text, pill.font_size, true, 1, w, h)
+            {
+                self.set_color(pill.ink);
+                // SAFETY: `centered` layout and `self.brush` are valid on `self.d2d_context`.
+                unsafe {
+                    self.d2d_context.DrawTextLayout(
+                        Vector2::new(x0, y0),
+                        &centered,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+        }
+
+        fn draw_seek(&mut self, spec: SeekSpec<'_>, vp: &Viewport) {
+            let scale = vp.scale;
+            let row_h = (30.0 * scale).max(20.0);
+            let rank_font = (16.0 * scale).max(10.5);
+            let label_font = (24.0 * scale).max(13.0);
+            let detail_font = (15.0 * scale).max(10.0);
+
+            let rank_str = spec.rank.map(|r| format!("#{r}"));
+            let rank_text_w = rank_str.as_deref().and_then(|s| {
+                self.create_layout(s, rank_font, true, 1, 200.0, row_h)
+                    .ok()
+                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
+            });
+            let Ok((label_layout, label_metrics)) =
+                self.create_layout(spec.label, label_font, true, 0, 480.0, row_h)
+            else {
+                return;
+            };
+            let detail_text = spec.detail.filter(|d| !d.is_empty());
+            let detail_text_w = detail_text.and_then(|s| {
+                self.create_layout(s, detail_font, true, 1, 240.0, row_h)
+                    .ok()
+                    .map(|(_, m)| m.widthIncludingTrailingWhitespace)
+            });
+
+            let layout = compute_seek_layout(SeekMetrics {
+                cx: spec.pos.0,
+                cy: spec.pos.1,
+                direction: spec.direction,
+                scale,
+                vp_width: vp.width as f32,
+                vp_height: vp.height as f32,
+                rank_text_w,
+                label_text_w: label_metrics.widthIncludingTrailingWhitespace,
+                detail_text_w,
+            });
+            let rgb = role_rgb(spec.role);
+
+            self.draw_seek_panel_body(layout, rgb, scale);
+            self.draw_seek_chevrons(layout, rgb, scale);
+
+            if let (Some(text), Some(rect)) = (rank_str.as_deref(), layout.rank_pill) {
+                let ink = match spec.role {
+                    Role::Recommend | Role::Warn | Role::Good => rgba(CONTRAST_RIM_RGB, 0.96),
+                    Role::Pick | Role::Urgent | Role::Neutral => TEXT_WHITE,
+                };
+                self.draw_seek_pill(
+                    SeekPillSpec {
+                        rect,
+                        text,
+                        font_size: rank_font,
+                        fill: rgba(rgb, 0.96),
+                        border: rgba((1.0, 1.0, 1.0), 0.72),
+                        ink,
+                    },
+                    scale,
+                );
+            }
+
+            self.draw_text_with_shadow(
+                &label_layout,
+                layout.label_x,
+                layout.row_top,
+                TEXT_WHITE,
+                scale,
+            );
+
+            if let (Some(text), Some(rect)) = (detail_text, layout.detail_pill) {
+                self.draw_seek_pill(
+                    SeekPillSpec {
+                        rect,
+                        text,
+                        font_size: detail_font,
+                        fill: rgba((20.0 / 255.0, 26.0 / 255.0, 46.0 / 255.0), 0.96),
+                        border: rgba(rgb, 0.92),
+                        ink: TEXT_WHITE,
                     },
                     scale,
                 );
@@ -3375,6 +3840,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seek_layout_mirrors_up_and_down_and_keeps_pills_non_overlapping() {
+        let up = compute_seek_layout(SeekMetrics {
+            cx: 1400.0,
+            cy: 138.0,
+            direction: Direction::Up,
+            scale: 1.0,
+            vp_width: 1920.0,
+            vp_height: 1080.0,
+            rank_text_w: Some(22.0),
+            label_text_w: 48.0,
+            detail_text_w: Some(36.0),
+        });
+        assert!(
+            up.height >= 74.0 && up.width >= 156.0,
+            "up seek panel has legible dimensions: {}x{}",
+            up.width,
+            up.height
+        );
+        assert!(
+            up.top >= 92.0 && up.top + up.height <= 185.0,
+            "up seek sits cleanly between top bar (85) and tabs (196): y={}..{}",
+            up.top,
+            up.top + up.height
+        );
+        assert!(
+            up.chevron_dir < 0.0
+                && up.secondary_chevron_y < up.primary_chevron_y
+                && up.primary_chevron_y + up.chevron_drop < up.row_top,
+            "up seek places secondary chevron above primary chevron and both above info row"
+        );
+        let rank = up.rank_pill.expect("rank pill present");
+        let detail = up.detail_pill.expect("detail pill present");
+        assert!(
+            rank.0 >= up.left
+                && rank.2 < up.label_x
+                && up.label_x + up.label_w < detail.0
+                && detail.2 <= up.left + up.width,
+            "rank pill, label, and detail pill sit strictly left-to-right inside panel"
+        );
+
+        let down = compute_seek_layout(SeekMetrics {
+            cx: 1400.0,
+            cy: 1004.0,
+            direction: Direction::Down,
+            scale: 1.0,
+            vp_width: 1920.0,
+            vp_height: 1080.0,
+            rank_text_w: None,
+            label_text_w: 48.0,
+            detail_text_w: None,
+        });
+        assert!(
+            down.top >= 956.0 && down.top + down.height <= 1070.0,
+            "down seek sits cleanly below stage list (942) and inside 1080p bottom: y={}..{}",
+            down.top,
+            down.top + down.height
+        );
+        assert!(
+            down.chevron_dir > 0.0
+                && down.row_top + down.row_h < down.primary_chevron_y - down.chevron_drop
+                && down.primary_chevron_y < down.secondary_chevron_y,
+            "down seek places info row above primary chevron and secondary chevron below primary"
+        );
+        assert!(
+            down.rank_pill.is_none() && down.detail_pill.is_none(),
+            "optional rank and detail pills omitted when absent"
+        );
+
+        // Edge clamping keeps slanted panel inside narrow viewport bounds.
+        let clamped = compute_seek_layout(SeekMetrics {
+            cx: 20.0,
+            cy: 10.0,
+            direction: Direction::Up,
+            scale: 1.0,
+            vp_width: 640.0,
+            vp_height: 360.0,
+            rank_text_w: None,
+            label_text_w: 60.0,
+            detail_text_w: None,
+        });
+        let overhang = clamped.height * 0.5 * TAN_10_DEG;
+        assert!(
+            clamped.left - overhang >= 4.0 && clamped.top >= 4.0,
+            "slanted seek panel clamps cleanly inside viewport edges: left={}, top={}",
+            clamped.left,
+            clamped.top
+        );
+    }
+
     #[cfg(windows)]
     fn sample_eight_marks() -> Vec<Mark> {
         vec![
@@ -3427,6 +3982,22 @@ mod tests {
                 Direction::Right,
                 Role::Recommend,
                 Some("Area 24 (2件)".to_owned()),
+            ),
+            Mark::seek(
+                (1400.0, 138.0),
+                Direction::Up,
+                Role::Pick,
+                Some(1),
+                "14-1",
+                Some("他1件".to_owned()),
+            ),
+            Mark::seek(
+                (1400.0, 1004.0),
+                Direction::Down,
+                Role::Urgent,
+                None,
+                "14-5",
+                None,
             ),
         ]
     }
