@@ -67,6 +67,11 @@ impl Roster {
         true
     }
 
+    /// Clears any in-progress confirmation streak upon leaving the student screen.
+    pub fn clear_streak(&mut self) {
+        self.streak = None;
+    }
+
     /// What is known of each student seen, by id.
     pub fn students(&self) -> &BTreeMap<i64, Training> {
         &self.students
@@ -122,5 +127,15 @@ mod tests {
             roster.students().get(&7),
             Some(&training(Some(90), Some(35)))
         );
+    }
+
+    #[test]
+    fn clear_streak_resets_an_unfinished_run() {
+        let mut roster = Roster::default();
+        let t = training(Some(90), Some(34));
+        frames(&mut roster, 7, &t, CONFIRM - 1);
+        roster.clear_streak();
+        frames(&mut roster, 7, &t, CONFIRM - 1);
+        assert!(roster.students().is_empty());
     }
 }

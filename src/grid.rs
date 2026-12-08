@@ -24,6 +24,12 @@ const WIDEST_CARD: f32 = 1.5;
 /// height (11 and 13 px over 165 px cards); a gap between rows is lower (7 px
 /// at most).
 const START_PADDING: f32 = 0.055;
+/// Bounds on where the list viewport's top edge lies, as shares of the panel's
+/// width (0.258 to 0.267 across 16:9, 4:3, 16:10, and 20:9): rows above
+/// `VIEWPORT_TOP_MIN` belong to the top bar and sort header, and a gap starting
+/// below `VIEWPORT_TOP_MAX` is an inter-row gap mid-scroll, never the list start.
+const VIEWPORT_TOP_MIN: f32 = 0.20;
+const VIEWPORT_TOP_MAX: f32 = 0.28;
 
 /// A card, measured at its vertical centre where the shear has no effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,7 +225,8 @@ fn layout(image: &RgbImage) -> Option<(Panel, Vec<(u32, u32)>)> {
     let right_byte = panel_right as usize * 3;
 
     let mut gap_rows = vec![false; height as usize];
-    for (y, flag) in gap_rows.iter_mut().enumerate() {
+    let first_y = ((panel_width as f32 * VIEWPORT_TOP_MIN) as usize).min(height as usize);
+    for (y, flag) in gap_rows.iter_mut().enumerate().skip(first_y) {
         let slice = &raw[y * stride + left_byte..y * stride + right_byte];
         let mut non_bg = 0usize;
         let mut is_gap = true;
@@ -259,8 +266,10 @@ fn layout(image: &RgbImage) -> Option<(Panel, Vec<(u32, u32)>)> {
         right: panel_right,
         top: gaps[0].0,
         card_height,
-        // The viewport's top gap lies right over the first row and is the padding.
+        // The viewport's top gap lies at the viewport's top edge right over the first row
+        // and is taller than any inter-row gap.
         shows_start: gaps[0].1 == first.0
+            && (gaps[0].0 as f32) <= VIEWPORT_TOP_MAX * panel_width as f32
             && (gaps[0].1 - gaps[0].0) as f32 > START_PADDING * card_height as f32,
     };
     Some((panel, rows))
@@ -299,7 +308,9 @@ pub fn follows(panel: &Panel, cards: &[Card]) -> Vec<bool> {
         .enumerate()
         .map(|(i, card)| {
             let Some(before) = i.checked_sub(1).map(|i| &cards[i]) else {
-                return first(card);
+                let at_start_row = !panel.shows_start
+                    || card.top.saturating_sub(panel.top) as f32 <= ROW_END * height;
+                return at_start_row && first(card);
             };
             if before.top == card.top {
                 card.left - before.left <= NEXT * height
@@ -315,10 +326,15 @@ pub fn follows(panel: &Panel, cards: &[Card]) -> Vec<bool> {
 pub fn find(image: &RgbImage) -> Option<(Panel, Vec<Card>)> {
     let (panel, rows) = layout(image)?;
     let height = panel.card_height;
+    let panel_width = (panel.right - panel.left) as f32;
     let mut cards = Vec::new();
     for (i, &(top, bottom)) in rows.iter().enumerate() {
-        let edge = i == 0 || i == rows.len() - 1;
-        if edge && bottom - top + CUT_OFF_SLACK < height {
+        // The first row can only be clipped by the viewport's top edge when its
+        // upper gap lies at the viewport top (not at an interior inter-row gap).
+        let top_edge =
+            i == 0 && !panel.shows_start && (panel.top as f32) <= VIEWPORT_TOP_MAX * panel_width;
+        let bottom_edge = i == rows.len() - 1;
+        if (top_edge || bottom_edge) && bottom - top + CUT_OFF_SLACK < height {
             continue;
         }
         let top = (top + bottom).saturating_sub(height) / 2;
@@ -536,6 +552,14 @@ mod tests {
             card.top += 148;
         }
         assert_eq!(follows(&panel, &apart), all_but_ten(5));
+        // The first row of all not cut while the list's start shows: the second row's
+        // first card does not follow the list's start.
+        let start_panel = Panel {
+            shows_start: true,
+            ..panel
+        };
+        assert_eq!(follows(&start_panel, &cards), [true; 10]);
+        assert!(!follows(&start_panel, &cards[5..])[0]);
     }
 
     fn all_but_ten(at: usize) -> Vec<bool> {
@@ -593,18 +617,37 @@ mod tests {
         let mut wrong = Vec::new();
         for fixture in fixtures {
             let image = fixture_image(&dir, &fixture.image);
-            let height = image.height() * 1500 / image.width();
-            let small = resize(&image, 1500, height, FilterType::Triangle);
-            let found = find_cards(&small).len();
-            if found != fixture.cells.len() {
-                wrong.push(format!(
-                    "{}: {found} of {}",
-                    fixture.image,
-                    fixture.cells.len()
-                ));
+            for height in [
+                image.height() * 1500 / image.width(),
+                (image.height() as f32 * 1500.0 / image.width() as f32).round() as u32,
+            ] {
+                let small = resize(&image, 1500, height, FilterType::Triangle);
+                let found = find_cards(&small).len();
+                if found != fixture.cells.len() {
+                    wrong.push(format!(
+                        "{} (1500x{height}): {found} of {}",
+                        fixture.image,
+                        fixture.cells.len()
+                    ));
+                }
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_tall_gap_below_the_viewport_top_is_not_the_list_start() {
+        use image::Rgb;
+        let mut img = RgbImage::from_pixel(1920, 1080, Rgb([240, 244, 248]));
+        // Mid-scroll panel starting at y = 340 (well below the ~225 px viewport top)
+        // with a 15 px gap over two whole 142 px card rows.
+        for y in (340..355).chain(497..503).chain(645..651) {
+            for x in 1000..1850 {
+                img.put_pixel(x, y, Rgb(BACKGROUND));
+            }
+        }
+        let panel = find_panel(&img).unwrap();
+        assert!(!panel.shows_start, "{panel:?}");
     }
 
     #[test]

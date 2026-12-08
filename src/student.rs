@@ -278,7 +278,7 @@ pub const STYLES: &[(&str, Style)] = &[
         "bond",
         // Its digits touch where a stream thickens them ("34" one part):
         // cut by width.
-        style(DARK, 0.5, 0.62, 1.3, false, Ground::Free, 0.0),
+        style(DARK, 0.5, 0.62, 2.0, false, Ground::Free, 0.0),
     ),
     (
         "skill",
@@ -357,37 +357,54 @@ fn after_prefix(fonts: &Fonts, style: &str, shapes: &[Vec<f32>], prefix: &str) -
 /// How many pixels of `ink` `area` holds.
 fn count(image: &RgbImage, area: Area, ink: Ink) -> Option<usize> {
     let (x0, y0, x1, y1) = rect(image, area)?;
-    Some(
-        (y0..y1)
-            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-            .filter(|&(x, y)| ink(image.get_pixel(x, y).0))
-            .count(),
-    )
+    let raw = image.as_raw();
+    let stride = image.width() as usize * 3;
+    let (b0, b1) = (x0 as usize * 3, x1 as usize * 3);
+    let mut hits = 0usize;
+    for y in y0 as usize..y1 as usize {
+        for &px in raw[y * stride + b0..y * stride + b1].as_chunks::<3>().0 {
+            if ink(px) {
+                hits += 1;
+            }
+        }
+    }
+    Some(hits)
 }
 
-/// The brightness of `rect`'s pixels, the darkest first.
-fn levels(image: &RgbImage, (x0, y0, x1, y1): Rect) -> Vec<f32> {
-    let mut levels: Vec<f32> = (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .map(|(x, y)| luminance(image.get_pixel(x, y).0))
-        .collect();
-    levels.sort_by(f32::total_cmp);
-    levels
+/// The brightness of `rect`'s pixels (unsorted), for `O(N)` quantile selection.
+fn levels_unsorted(image: &RgbImage, (x0, y0, x1, y1): Rect) -> Vec<f32> {
+    let raw = image.as_raw();
+    let stride = image.width() as usize * 3;
+    let (b0, b1) = (x0 as usize * 3, x1 as usize * 3);
+    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in y0 as usize..y1 as usize {
+        for &px in raw[y * stride + b0..y * stride + b1].as_chunks::<3>().0 {
+            out.push(luminance(px));
+        }
+    }
+    out
 }
 
-/// The level `share` of the way up `levels` (sorted), 0 for none.
-fn level_at(levels: &[f32], share: f32) -> f32 {
-    let at = (levels.len().saturating_sub(1) as f32 * share) as usize;
-    levels.get(at).copied().unwrap_or(0.0)
+/// The level `share` of the way up `levels`, selected in linear time; 0 for none.
+fn level_at(levels: &mut [f32], share: f32) -> f32 {
+    if levels.is_empty() {
+        return 0.0;
+    }
+    let at = ((levels.len() - 1) as f32 * share) as usize;
+    *levels.select_nth_unstable_by(at, f32::total_cmp).1
 }
 
-/// Whether `rect` holds its ground alone, nothing drawn on it: all but a twentieth of its
+/// Whether `levels` holds its ground alone, nothing drawn on it: all but a twentieth of its
 /// pixels at either end lie within `PLAIN` of `bright` (the brightness of what is drawn
 /// around it) of each other. A badge or a star whose colour came off (a stream dimmer or
 /// paler than the game) is still drawn there: where it may be, nothing is read for "none".
+fn plain_levels(levels: &mut [f32], bright: f32) -> bool {
+    level_at(levels, 0.95) - level_at(levels, 0.05) <= PLAIN * bright
+}
+
 fn plain(image: &RgbImage, rect: Rect, bright: f32) -> bool {
-    let levels = levels(image, rect);
-    level_at(&levels, 0.95) - level_at(&levels, 0.05) <= PLAIN * bright
+    let mut levels = levels_unsorted(image, rect);
+    plain_levels(&mut levels, bright)
 }
 
 /// How far apart a plain ground's pixels lie, as a share of the brightness around.
@@ -412,7 +429,8 @@ fn stars(
     most: u8,
 ) -> Option<u8> {
     let (x0, y0, x1, y1) = rect(image, area)?;
-    let bright = level_at(&levels(image, (x0, y0, x1, y1)), 0.95);
+    let mut area_levels = levels_unsorted(image, (x0, y0, x1, y1));
+    let bright = level_at(&mut area_levels, 0.95);
     let inked = |x: u32| (y0..y1).filter(|&y| ink(image.get_pixel(x, y).0)).count();
     let step = pitch * screen::unit(image.width(), image.height());
     let Some(right) = (x0..x1).rev().find(|&x| inked(x) > 0) else {
@@ -511,9 +529,10 @@ pub fn read(image: &RgbImage, fonts: &Fonts) -> Training {
         let (x0, y0, x1, y1) = rect(image, ABILITY[i])?;
         let slate = count(image, ABILITY[i], SLATE)?;
         if (slate as f32) < ABILITY_BADGE * ((x1 - x0) * (y1 - y0)) as f32 {
-            let levels = levels(image, (x0, y0, x1, y1));
-            let dark = DARKER * level_at(&levels, 0.9);
-            let share = levels.partition_point(|&level| level < dark) as f32 / levels.len() as f32;
+            let mut levels = levels_unsorted(image, (x0, y0, x1, y1));
+            let dark = DARKER * level_at(&mut levels, 0.9);
+            let share =
+                levels.iter().filter(|&&level| level < dark).count() as f32 / levels.len() as f32;
             return (share < NO_BADGE).then_some(0);
         }
         text(image, fonts, "ability", ABILITY[i])?
@@ -529,8 +548,9 @@ pub fn read(image: &RgbImage, fonts: &Fonts) -> Training {
         Some(((x0, y0, x1, y1), blue))
             if (blue as f32) < GEAR_BADGE * ((x1 - x0) * (y1 - y0)) as f32 =>
         {
-            let slot = (x0, y0, x1, y1);
-            plain(image, slot, level_at(&levels(image, slot), 0.95)).then_some(0)
+            let mut slot_levels = levels_unsorted(image, (x0, y0, x1, y1));
+            let bright = level_at(&mut slot_levels, 0.95);
+            plain_levels(&mut slot_levels, bright).then_some(0)
         }
         Some(_) => {
             text(image, fonts, "tier", GEAR_TIER).and_then(|t| t.strip_prefix('T')?.parse().ok())
@@ -702,5 +722,17 @@ mod tests {
         );
         assert_eq!(read(&[v.clone(), seven.clone(), zero.clone()]), None);
         assert_eq!(read(&[l, v, blurred(8), zero]), None);
+    }
+
+    #[test]
+    fn touching_bond_digits_on_a_tablet_stream_are_split_and_read() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let recognizer = crate::Recognizer::load(&root.join("data")).unwrap();
+        let raw = image::open(root.join("tests/fixtures/android/tablet-hoshino.png"))
+            .unwrap()
+            .to_rgb8();
+        let image = screen::normalize(&raw).into_owned();
+        let read = super::read(&image, recognizer.references(&image).1);
+        assert_eq!(read.bond, Some(34));
     }
 }

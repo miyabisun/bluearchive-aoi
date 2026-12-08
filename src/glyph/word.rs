@@ -167,9 +167,20 @@ impl Ink {
 /// How far apart two tiles are: the squared differences of their pixels (ink
 /// counted 0 to 1), the second moved up to a pixel either way to meet the first.
 pub fn distance(a: &Tile, b: &Tile) -> f32 {
+    const SHIFTS: [(i32, i32); 9] = [
+        (0, 0),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ];
     let side = TILE as i32;
     let mut nearest = u32::MAX;
-    for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+    for (dx, dy) in SHIFTS {
         let mut sum = 0u32;
         for y in 0..side {
             for x in 0..side {

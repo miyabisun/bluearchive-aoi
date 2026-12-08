@@ -59,7 +59,11 @@ impl Tally {
             .iter()
             .filter(|c| !c.ignored)
             .filter_map(|c| Some((c.id?, Some(c.quantity?))));
-        let lacking = gone.iter().map(|&id| (id, None));
+        let lacking = gone
+            .iter()
+            .copied()
+            .filter(|&id| !cells.iter().any(|c| c.id == Some(id)))
+            .map(|id| (id, None));
         let seen: Vec<(i64, Option<Count>)> = shown.chain(lacking).collect();
         // A run is of frames in a row: one that tells nothing of an item ends it.
         self.streaks
@@ -168,6 +172,7 @@ mod tests {
             id: Some(id),
             quantity: Some(Count::Exact(quantity)),
             ignored: false,
+            badged: false,
         }
     }
 
@@ -357,20 +362,42 @@ mod tests {
                 id: None,
                 quantity: Some(Count::Exact(3)),
                 ignored: false,
+                badged: false,
             },
             Cell {
                 id: Some(5),
                 quantity: None,
                 ignored: false,
+                badged: false,
             },
             Cell {
                 id: Some(80660),
                 quantity: Some(Count::Exact(1480)),
                 ignored: true,
+                badged: false,
             },
         ];
         frames(&mut tally, &cells, CONFIRM);
         assert!(tally.counts().is_empty());
+    }
+
+    #[test]
+    fn a_visible_cell_is_never_dropped_by_gone() {
+        let mut tally = Tally::seeded(HashMap::from([
+            (110, Count::Exact(5)),
+            (120, Count::Exact(9)),
+        ]));
+        let unread_qty = Cell {
+            id: Some(110),
+            quantity: None,
+            ignored: false,
+            badged: false,
+        };
+        for _ in 0..CONFIRM {
+            tally.observe(&[unread_qty, cell(120, 9)], &[110, 120]);
+        }
+        assert_eq!(tally.counts().get(&110), Some(&Count::Exact(5)));
+        assert_eq!(tally.counts().get(&120), Some(&Count::Exact(9)));
     }
 
     #[test]
@@ -387,6 +414,7 @@ mod tests {
                 id: Some(80660),
                 quantity: Some(Count::Exact(999)),
                 ignored: true,
+                badged: false,
             },
         ];
         let gone = [130, 999]; // 130 was held -> drops to 0 (updated); 999 never held -> ignored

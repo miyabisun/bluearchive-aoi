@@ -1063,8 +1063,7 @@ pub fn start_observing(
                     continue;
                 }
                 if overlay_resync {
-                    read.leave_list(&board);
-                    read.clear_overlay_dedup();
+                    read.handle_resync(&board);
                 }
                 let activity = match item {
                     WorkItem::Cpu(shot) => {
@@ -1197,8 +1196,7 @@ struct LastReading {
     schedule_rooms: Option<ScheduleRoomsSeen>,
 }
 
-/// Overlay and `Place` state observed on a non-target GPU frame.
-#[cfg(windows)]
+/// Overlay and `Place` state observed on a non-target frame.
 #[derive(Default)]
 struct NonTargetReading {
     place: Option<Place>,
@@ -1468,78 +1466,24 @@ impl Read {
         {
             board.changed(Update::Credits(changed));
         }
-        let (
-            place,
-            scrimmage,
-            commission,
-            mission,
-            bounty,
-            schedule,
-            schedule_chosen,
-            schedule_rooms,
-        ) = match &read {
-            Some(Shown::Shop(seen)) => (
-                Some(Place::Shop(seen.shop)),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            Some(_) => (None, None, None, None, None, None, None, None),
+        let non_target = match &read {
+            Some(Shown::Shop(seen)) => NonTargetReading {
+                place: Some(Place::Shop(seen.shop)),
+                ..Default::default()
+            },
+            Some(_) => NonTargetReading::default(),
             None => {
-                let raw_title = recognizer.read_title_raw(shot);
-                let (place, schedule_chosen) = if raw_title == Some(schedule::CHOSEN) {
-                    let loc = recognizer.read_location(shot);
-                    (
-                        Some(Place::Schedule(loc.and_then(|l| l.school))),
-                        loc.and_then(|l| recognizer.read_schedule_chosen_for_location(shot, l)),
-                    )
+                if let Some(raw_title) = recognizer.read_title_raw(shot) {
+                    Self::read_non_target_full(recognizer, raw_title, shot)
                 } else {
-                    (place_of(recognizer, shot), None)
-                };
-                let scrimmage = if raw_title == Some(scrimmage::TITLE) {
-                    recognizer.read_scrimmage_after_title(shot)
-                } else {
-                    None
-                };
-                let commission = if raw_title == Some(commission::TITLE) {
-                    recognizer.read_commission_after_title(shot)
-                } else {
-                    None
-                };
-                let mission = if raw_title == Some(mission::TITLE) {
-                    recognizer.read_mission_after_title(shot)
-                } else {
-                    None
-                };
-                let bounty = if raw_title == Some(bounty::TITLE) {
-                    recognizer.read_bounty_after_title(shot)
-                } else {
-                    None
-                };
-                let schedule = if raw_title == Some(schedule::TITLE) {
-                    recognizer.read_schedule_list_after_title(shot)
-                } else {
-                    None
-                };
-                let schedule_rooms = if raw_title.is_none() {
-                    recognizer.read_schedule_rooms(shot)
-                } else {
-                    None
-                };
-                (
-                    place,
-                    scrimmage,
-                    commission,
-                    mission,
-                    bounty,
-                    schedule,
-                    schedule_chosen,
-                    schedule_rooms,
-                )
+                    let loc = recognizer.read_first_room(shot);
+                    NonTargetReading {
+                        place: loc.map(|l| Place::Schedule(l.school)),
+                        schedule_rooms: loc
+                            .and_then(|l| recognizer.read_schedule_rooms_for_location(shot, l)),
+                        ..Default::default()
+                    }
+                }
             }
         };
         self.apply_reading(
@@ -1548,14 +1492,14 @@ impl Read {
             frames,
             LastReading {
                 shown: read,
-                place,
-                scrimmage,
-                commission,
-                mission,
-                bounty,
-                schedule,
-                schedule_chosen,
-                schedule_rooms,
+                place: non_target.place,
+                scrimmage: non_target.scrimmage,
+                commission: non_target.commission,
+                mission: non_target.mission,
+                bounty: non_target.bounty,
+                schedule: non_target.schedule,
+                schedule_chosen: non_target.schedule_chosen,
+                schedule_rooms: non_target.schedule_rooms,
             },
         )
     }
@@ -1882,7 +1826,6 @@ impl Read {
 
     /// Reads non-target overlay and `Place` state from a normalized full frame for screens whose
     /// details sit below the top bar.
-    #[cfg(windows)]
     fn read_non_target_full(
         recognizer: &Recognizer,
         raw_title: &'static str,
@@ -1900,7 +1843,9 @@ impl Read {
                 ..Default::default()
             },
             mission::TITLE => NonTargetReading {
-                place: place_of(recognizer, shot),
+                place: recognizer
+                    .read_title_after_raw(shot, raw_title)
+                    .map(Place::Screen),
                 mission: recognizer.read_mission_after_title(shot),
                 ..Default::default()
             },
@@ -1926,7 +1871,9 @@ impl Read {
                 }
             }
             _ => NonTargetReading {
-                place: place_of(recognizer, shot),
+                place: recognizer
+                    .read_title_after_raw(shot, raw_title)
+                    .map(Place::Screen),
                 ..Default::default()
             },
         }
@@ -2211,10 +2158,23 @@ impl Read {
         self.observe_list_progress(board, None);
     }
 
+    /// Clears cached reading, unfinished confirmation streaks across list/student/shop trackers,
+    /// and overlay deduplication state after pause/resume, window reacquisition, or stream
+    /// reconnect (`overlay_resync`).
+    fn handle_resync(&mut self, board: &Board) {
+        self.clear_last_reading();
+        self.leave_list(board);
+        self.roster.clear_streak();
+        self.shelves.clear_streaks();
+        self.clear_overlay_dedup();
+    }
+
     /// Clears all live overlay observations and resets any active list visit (used on pause or
     /// `TooSmall`).
     fn clear_active_overlays(&mut self, board: &Board) {
         self.leave_list(board);
+        self.roster.clear_streak();
+        self.shelves.clear_streaks();
         self.observe_scrimmage(board, None);
         self.observe_commission(board, None);
         self.observe_mission(board, None);
@@ -2281,6 +2241,8 @@ impl Read {
         self.ledger.frame();
         match read {
             Some(Shown::List(list, cells, start)) => {
+                self.roster.clear_streak();
+                self.shelves.clear_streaks();
                 if self.list_visit.as_ref().is_some_and(|v| v.list != list) {
                     self.leave_list(board);
                 }
@@ -2301,6 +2263,7 @@ impl Read {
             }
             Some(Shown::Student(Some(id), training)) => {
                 self.leave_list(board);
+                self.shelves.clear_streaks();
                 let (changed, lists) = self.student(recognizer, id, training);
                 if changed {
                     let rows = student_rows(recognizer, self.roster.students());
@@ -2312,6 +2275,7 @@ impl Read {
             }
             Some(Shown::Shop(seen)) => {
                 self.leave_list(board);
+                self.roster.clear_streak();
                 let shop_view = ShopView {
                     shop: seen.shop,
                     cards: seen.cards.clone(),
@@ -2331,6 +2295,8 @@ impl Read {
             }
             _ => {
                 self.leave_list(board);
+                self.roster.clear_streak();
+                self.shelves.clear_streaks();
             }
         }
         (reads, place)
@@ -3501,6 +3467,7 @@ mod tests {
             id: Some(id),
             quantity: Some(crate::quantity::Count::Exact(qty)),
             ignored: false,
+            badged: false,
         }
     }
 
@@ -3745,6 +3712,84 @@ mod tests {
         assert!(
             latest.take().2,
             "disconnecting an active Phone stream must arm overlay_resync"
+        );
+    }
+
+    #[test]
+    fn handle_resync_clears_unfinished_student_and_shop_streaks() {
+        use crate::{
+            Frame as Shown, Recognizer,
+            keep::Kept,
+            shop::{Offer, Seen as ShopSeen},
+            student::Training,
+            tally::CONFIRM,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let (board, _) = progress_sink_board();
+        let frames = AtomicU32::new(0);
+        let mut read = super::Read::seeded(Kept::default());
+
+        let training = Training {
+            level: Some(90),
+            rarity: Some(5),
+            bond: Some(34),
+            skills: [Some(5), Some(10), Some(10), Some(10)],
+            weapon: Some(None),
+            equipment: [None; 3],
+            gear: Some(0),
+            ability: [Some(0); 3],
+        };
+        for _ in 0..CONFIRM - 1 {
+            read.apply_reading(
+                &recognizer,
+                &board,
+                &frames,
+                make_list_reading(Some(Shown::Student(Some(10005), training))),
+            );
+        }
+        read.handle_resync(&board);
+        read.apply_reading(
+            &recognizer,
+            &board,
+            &frames,
+            make_list_reading(Some(Shown::Student(Some(10005), training))),
+        );
+        assert!(
+            read.roster.students().is_empty(),
+            "resync must reset unfinished student confirmation streaks"
+        );
+
+        let shop_seen = ShopSeen {
+            shop: "総力戦",
+            offers: vec![Offer {
+                id: 1,
+                coin: 0,
+                left: 3,
+                price: None,
+            }],
+            held: vec![Some(530)],
+            cards: Vec::new(),
+        };
+        for _ in 0..CONFIRM - 1 {
+            read.apply_reading(
+                &recognizer,
+                &board,
+                &frames,
+                make_list_reading(Some(Shown::Shop(shop_seen.clone()))),
+            );
+        }
+        read.handle_resync(&board);
+        read.apply_reading(
+            &recognizer,
+            &board,
+            &frames,
+            make_list_reading(Some(Shown::Shop(shop_seen))),
+        );
+        assert!(
+            !read.shelves.shelves().contains_key("総力戦"),
+            "resync must reset unfinished shop coin and offer streaks"
         );
     }
 }

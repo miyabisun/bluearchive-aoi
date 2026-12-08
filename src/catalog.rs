@@ -438,6 +438,7 @@ impl Catalog {
                     id: key.map(|(_, id)| id),
                     quantity: card.quantity,
                     ignored,
+                    badged: badge.is_some(),
                 }
             })
             .collect()
@@ -473,6 +474,7 @@ pub fn with_breaks(cells: Vec<Cell>, follows: &[bool]) -> Vec<Cell> {
         id: None,
         quantity: None,
         ignored: false,
+        badged: false,
     };
     cells
         .into_iter()
@@ -504,7 +506,11 @@ pub fn gaps(
     let before_all = start.then_some(Some((0, i64::MIN)));
     let keys: Vec<Option<ListKey>> = before_all
         .into_iter()
-        .chain(cells.iter().map(|c| c.id.and_then(key)))
+        .chain(
+            cells
+                .iter()
+                .map(|c| c.id.filter(|_| !c.badged).and_then(key)),
+        )
         .collect();
     let mut gone: Vec<(ListKey, i64)> = keys
         .windows(2)
@@ -615,7 +621,43 @@ mod tests {
             id,
             quantity: Some(Count::Exact(1)),
             ignored: false,
+            badged: false,
         }
+    }
+
+    #[test]
+    fn a_badged_cell_out_of_order_never_marks_neighbors_or_list_head_gone() {
+        let entries = [
+            entry(10, "a", "Material", 0),
+            entry(11, "b", "Material", 0),
+            entry(12, "c", "Material", 0),
+            entry(13, "d", "Material", 0),
+            entry(80883, "ticket", "Material", 0),
+        ];
+        let badged = Cell {
+            badged: true,
+            ..cell(Some(80883))
+        };
+        assert_eq!(
+            gaps(
+                &entries,
+                &items::RULES,
+                &[badged, cell(Some(10))],
+                true,
+                |_| true
+            ),
+            Vec::<i64>::new(),
+        );
+        assert_eq!(
+            gaps(
+                &entries,
+                &items::RULES,
+                &[cell(Some(10)), badged, cell(Some(13))],
+                false,
+                |_| true,
+            ),
+            Vec::<i64>::new(),
+        );
     }
 
     #[test]

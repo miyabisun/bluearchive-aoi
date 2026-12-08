@@ -106,6 +106,9 @@ pub struct Cell {
     /// An entry the user does not keep track of: the cell is read for the list
     /// order but is not to be shown or exported.
     pub ignored: bool,
+    /// A time-limited entry wearing a remaining-time badge: the game does not
+    /// place it in id order, so `gaps` cannot infer lacking entries around it.
+    pub badged: bool,
 }
 
 /// The lists that are read. Their ids overlap: an id names an entry only
@@ -1364,6 +1367,16 @@ impl Recognizer {
         title::read_raw(image, &self.texts(image).glyphs)
     }
 
+    /// Resolves a previously matched `raw` title word into the full screen title without
+    /// re-running `title::read_raw`.
+    pub(crate) fn read_title_after_raw(
+        &self,
+        image: &RgbImage,
+        raw: &'static str,
+    ) -> Option<&'static str> {
+        title::read_after_raw(image, raw, &self.texts(image).glyphs)
+    }
+
     /// Reads the schedule dialog's first room from a cropped `ROOM_AREA` ROI drawn at width
     /// `norm_w` and height `norm_h`.
     #[cfg(windows)]
@@ -1388,7 +1401,8 @@ impl Recognizer {
             (screen::unit(image.width(), image.height()) * screen::STUDENT_UNIT).round() as u32;
         let scores = screen::match_titles(image, approx_unit, &self.all_titles);
         if scores[0].max(scores[1]) >= LIST_TITLE_GATE
-            && let Some((list, cells, start)) = self.read_list_after_title_gate(image)
+            && let Some((list, cells, start)) =
+                self.read_list_after_title_gate(image, (approx_unit, [scores[0], scores[1]]))
         {
             return Some(Frame::List(list, cells, start));
         }
@@ -1471,15 +1485,23 @@ impl Recognizer {
         if scores[0].max(scores[1]) < LIST_TITLE_GATE {
             return None;
         }
-        self.read_list_after_title_gate(image)
+        self.read_list_after_title_gate(image, (approx_unit, [scores[0], scores[1]]))
     }
 
-    fn read_list_after_title_gate(&self, image: &RgbImage) -> Option<(List, Vec<Cell>, bool)> {
+    fn read_list_after_title_gate(
+        &self,
+        image: &RgbImage,
+        (approx_unit, approx_scores): (u32, [f32; 2]),
+    ) -> Option<(List, Vec<Cell>, bool)> {
         let (panel, cards) = grid::find(image)?;
         if !screen::sorted_by_default_prepared(image, panel.card_height, &self.sort_template) {
             return None;
         }
-        let idx = screen::title_prepared(image, panel.card_height, &self.all_titles[..2])?;
+        let idx = if panel.card_height == approx_unit {
+            screen::pick_title(&approx_scores)?
+        } else {
+            screen::title_prepared(image, panel.card_height, &self.all_titles[..2])?
+        };
         let list = self.list_kinds[idx];
         let cells = self
             .catalog(list)

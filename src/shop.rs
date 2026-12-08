@@ -56,9 +56,16 @@ const MENU_ROWS: Span = (0.13, 0.80);
 /// The cards scroll right of this (from the right edge), between these rows.
 const PANEL: f32 = 0.92;
 const VIEW: Span = (0.172, 0.84);
-/// Each card's navy bar ("あとN回購入可能") is at least this wide; nothing
-/// else in the panel is navy that wide.
+/// Each card's navy bar ("あとN回購入可能") spans between `BAR_WIDTH` and
+/// `BAR_WIDEST` units across and `BAR_SHORTEST` to `BAR_TALLEST` units down.
 const BAR_WIDTH: f32 = 0.16;
+const BAR_WIDEST: f32 = 0.23;
+const BAR_SHORTEST: f32 = 0.012;
+const BAR_TALLEST: f32 = 0.032;
+/// Typical width of one card's bar and the gap between adjacent cards' bars,
+/// used to split a solid border row when adjacent bought-up cards touch.
+const BAR_CARD_SPAN: f32 = 0.194;
+const BAR_CARD_GAP: f32 = 0.015;
 /// The card's name, from the bar's top.
 const NAME: Span = (-0.215, -0.145);
 /// The price under the bar, from its bottom, and its coin's icon and its
@@ -806,16 +813,47 @@ pub struct Bar {
     pub bottom: u32,
 }
 
+/// Splits a horizontal navy run `(left, right)` into single-card bar spans when
+/// a darkened border row bridges 2 to 4 adjacent cards.
+fn split_bar_run(left: u32, right: u32, u: f32, min_width: u32, max_width: u32) -> Vec<(u32, u32)> {
+    let span = right - left;
+    if span < min_width {
+        return Vec::new();
+    }
+    if span <= max_width {
+        return vec![(left, right)];
+    }
+    let card = BAR_CARD_SPAN * u;
+    let gap = BAR_CARD_GAP * u;
+    let count = ((span as f32 + gap) / (card + gap)).round();
+    if !(2.0..=4.0).contains(&count) || (count * (card + gap) - gap - span as f32).abs() > 0.025 * u
+    {
+        return Vec::new();
+    }
+    let n = count as u32;
+    let each = (span as f32 - (count - 1.0) * gap) / count;
+    (0..n)
+        .map(|i| {
+            let l = left + (i as f32 * (each + gap)).round() as u32;
+            let r = (l + each.round() as u32).min(right);
+            (l, r)
+        })
+        .filter(|(l, r)| r - l >= min_width && r - l <= max_width)
+        .collect()
+}
+
 /// The cards' bars, row by row. The white letters cut the navy, so a bar is
 /// navy runs bridging short gaps, its rows joined across the letters.
 pub fn bars(image: &RgbImage) -> Vec<Bar> {
     let (w, u) = (image.width(), unit(image));
     let from = w.saturating_sub((PANEL * u) as u32);
-    let width = (BAR_WIDTH * u) as u32;
+    let min_width = (BAR_WIDTH * u) as u32;
+    let max_width = (BAR_WIDEST * u) as u32;
     let (first, last) = rows(image, VIEW);
     let raw = image.as_raw();
     let stride = w as usize * 3;
     let merge_gap = (0.02 * u) as u32;
+    let bridge = ((0.0075 * u).round() as u32).clamp(5, 8);
     let mut out: Vec<Bar> = Vec::new();
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for y in (first as u32)..(last as u32).min(image.height()) {
@@ -825,29 +863,30 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
             if navy(px) {
                 let x = from + i as u32;
                 match runs.last_mut() {
-                    Some(run) if x - run.1 <= 8 => run.1 = x + 1,
+                    Some(run) if x - run.1 <= bridge => run.1 = x + 1,
                     _ => runs.push((x, x + 1)),
                 }
             }
         }
-        for &(left, right) in &runs {
-            if right - left < width {
-                continue;
-            }
-            match out
-                .iter_mut()
-                .find(|b| b.bottom + merge_gap >= y && b.left.abs_diff(left) < 8)
-            {
-                Some(bar) => {
-                    bar.bottom = y;
-                    bar.right = bar.right.max(right);
+        for &(raw_left, raw_right) in &runs {
+            for (left, right) in split_bar_run(raw_left, raw_right, u, min_width, max_width) {
+                match out.iter_mut().find(|b| {
+                    b.bottom + merge_gap >= y
+                        && b.right.min(right) > b.left.max(left) + min_width / 2
+                        && right.max(b.right) - left.min(b.left) <= max_width
+                }) {
+                    Some(bar) => {
+                        bar.bottom = y;
+                        bar.left = bar.left.min(left);
+                        bar.right = bar.right.max(right);
+                    }
+                    None => out.push(Bar {
+                        left,
+                        right,
+                        top: y,
+                        bottom: y,
+                    }),
                 }
-                None => out.push(Bar {
-                    left,
-                    right,
-                    top: y,
-                    bottom: y,
-                }),
             }
         }
     }
@@ -865,23 +904,43 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
         }
         n as f32 / (bar.right - bar.left) as f32
     };
-    let short = |b: &Bar| ((b.bottom - b.top) as f32) < 0.012 * u;
-    for bar in out.iter_mut().filter(|b| short(b)) {
-        while bar.top > 0 && navy_share(bar, bar.top - 1) >= BAR_ROW {
+    let short = |b: &Bar| ((b.bottom - b.top) as f32) < BAR_SHORTEST * u;
+    let tall = |b: &Bar| ((b.bottom - b.top) as f32) > BAR_TALLEST * u;
+    for bar in &mut out {
+        while bar.top > 0 && !tall(bar) && navy_share(bar, bar.top - 1) >= BAR_ROW {
             bar.top -= 1;
         }
-        while bar.bottom + 1 < image.height() && navy_share(bar, bar.bottom + 1) >= BAR_ROW {
+        while bar.bottom + 1 < image.height()
+            && !tall(bar)
+            && navy_share(bar, bar.bottom + 1) >= BAR_ROW
+        {
             bar.bottom += 1;
         }
     }
-    out.retain(|b| !short(b));
-    out
+    out.retain(|b| !short(b) && !tall(b));
+    let mut deduped: Vec<Bar> = Vec::with_capacity(out.len());
+    for bar in out {
+        if let Some(prev) = deduped.iter_mut().find(|b| {
+            b.bottom >= bar.top
+                && bar.bottom >= b.top
+                && b.right.min(bar.right) > b.left.max(bar.left) + min_width / 2
+                && bar.right.max(b.right) - bar.left.min(b.left) <= max_width
+        }) {
+            prev.left = prev.left.min(bar.left);
+            prev.right = prev.right.max(bar.right);
+            prev.top = prev.top.min(bar.top);
+            prev.bottom = prev.bottom.max(bar.bottom);
+        } else {
+            deduped.push(bar);
+        }
+    }
+    deduped.retain(|b| !tall(b));
+    deduped
 }
 
-/// A row of a bar's letters is at least this share navy (measured on
-/// 2026-10-15 over the shop fixtures drawn 1760 wide and scaled down to 1600:
-/// 0.41 or more, the rows around the bar 0.05 or less).
-const BAR_ROW: f32 = 0.3;
+/// A row of a bar's letters is at least this share navy (dense 3-digit kanji
+/// rows at 1500 wide dip to ~0.29, while the rows around the bar are <= 0.05).
+const BAR_ROW: f32 = 0.2;
 
 fn crop(image: &RgbImage, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<RgbImage> {
     let (w, h) = (image.width() as f32, image.height() as f32);
@@ -1000,6 +1059,14 @@ impl Shelves {
         let mut changed = false;
         self.told.clear();
         self.bought.clear();
+        // A run is of consecutive frames of the same shop: an unread coin or an
+        // offer out of sight breaks its run so isolated misreads never add up.
+        self.held.retain(|&(shop, coin), _| {
+            shop == seen.shop && seen.held.get(coin).copied().flatten().is_some()
+        });
+        self.streaks.retain(|&(shop, id, coin), _| {
+            shop == seen.shop && seen.offers.iter().any(|o| o.id == id && o.coin == coin)
+        });
         for (coin, &count) in seen.held.iter().enumerate() {
             let Some(count) = count else { continue };
             let streak = self.held.entry((seen.shop, coin)).or_insert((count, 0));
@@ -1008,11 +1075,12 @@ impl Shelves {
             } else {
                 *streak = (count, 1);
             }
-            if streak.1 >= CONFIRM {
-                self.told.push((seen.shop, coin, count));
+            if streak.1 < CONFIRM {
+                continue;
             }
+            self.told.push((seen.shop, coin, count));
             let stock = self.by_shop.entry(seen.shop.to_owned()).or_default();
-            if streak.1 >= CONFIRM && stock.held.get(coin) != Some(&Some(count)) {
+            if stock.held.get(coin) != Some(&Some(count)) {
                 // The coins outlast the month; its lineup does not.
                 if outdated(stock, seen.shop, now) {
                     stock.offers.clear();
@@ -1080,6 +1148,14 @@ impl Shelves {
     /// since they were last taken in the shop's month.
     pub fn bought_now(&self) -> &[(&'static str, i64, u8, u32)] {
         &self.bought
+    }
+
+    /// Clears in-progress coin and offer confirmation streaks upon leaving the shop screen.
+    pub fn clear_streaks(&mut self) {
+        self.streaks.clear();
+        self.held.clear();
+        self.told.clear();
+        self.bought.clear();
     }
 
     /// The shelves by shop.
@@ -1355,6 +1431,28 @@ mod tests {
         assert_eq!(shelves.held_now(), []);
     }
 
+    #[test]
+    fn frames_apart_never_confirm_coins_or_offers() {
+        let mut shelves = Shelves::default();
+        let coin_frame = |count: Option<u64>| Seen {
+            shop: "総力戦",
+            offers: Vec::new(),
+            held: vec![count],
+            cards: Vec::new(),
+        };
+        for _ in 0..CONFIRM {
+            assert!(!shelves.observe(&coin_frame(Some(999)), NOW));
+            assert!(!shelves.observe(&coin_frame(None), NOW));
+        }
+        assert!(!shelves.shelves().contains_key("総力戦"));
+
+        for _ in 0..CONFIRM {
+            assert!(!shelves.observe(&seen("総力戦", &[offer(1, 0, 2)]), NOW));
+            assert!(!shelves.observe(&seen("総力戦", &[offer(2, 0, 5)]), NOW));
+        }
+        assert!(!shelves.shelves().contains_key("総力戦"));
+    }
+
     fn offer(id: i64, coin: u8, left: u32) -> Offer {
         Offer {
             id,
@@ -1501,6 +1599,8 @@ mod tests {
         let now = "2026-11-01 04:00:00";
         for _ in 0..CONFIRM {
             shelves.observe(&seen("総力戦", &[offer(1, 0, 0)]), now);
+        }
+        for _ in 0..CONFIRM {
             shelves.observe(&seen("カケラ(文字)", &[offer(3, 0, 0)]), now);
         }
         let shelf = |shop: &str| shelves.shelves()[shop].clone();
@@ -1536,5 +1636,47 @@ mod tests {
         assert_eq!(decide(Ok(2), &drawn, at(840)), None);
         // An item of that price the icon cannot be.
         assert_eq!(decide(Err(vec![1, 2]), &drawn, at(300)), None);
+    }
+
+    #[test]
+    fn bars_keep_adjacent_bought_up_cards_apart_reach_through_dense_text_and_reject_tall_tabs() {
+        use image::imageops::{FilterType, resize};
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let at_1550 = |rel: &str| {
+            let raw = image::open(fixtures.join(rel)).unwrap().to_rgb8();
+            let scale = 1550.0 / screen::drawn_width(&raw);
+            let (w, h) = (
+                (raw.width() as f32 * scale).round() as u32,
+                (raw.height() as f32 * scale).round() as u32,
+            );
+            screen::normalize(&resize(&raw, w, h, FilterType::Triangle)).into_owned()
+        };
+
+        let jukutatsu = at_1550("android/jukutatsu.png");
+        let u = unit(&jukutatsu);
+        let j_bars: Vec<Bar> = bars(&jukutatsu)
+            .into_iter()
+            .filter(|b| card_area(&jukutatsu, b).is_some())
+            .collect();
+        assert_eq!(j_bars.len(), 4, "{j_bars:?}");
+        assert!(
+            j_bars.iter().all(|b| (b.right - b.left) as f32 <= 0.23 * u),
+            "fused multi-card bar in {j_bars:?}"
+        );
+
+        let kakera = at_1550("shops/kakera-2.png");
+        let k_bars = bars(&kakera)
+            .into_iter()
+            .filter(|b| card_area(&kakera, b).is_some())
+            .count();
+        assert_eq!(k_bars, 8);
+
+        let ninmu = screen::normalize(
+            &image::open(fixtures.join("titles/ninmu-normal.png"))
+                .unwrap()
+                .to_rgb8(),
+        )
+        .into_owned();
+        assert!(bars(&ninmu).is_empty(), "{:?}", bars(&ninmu));
     }
 }

@@ -180,16 +180,22 @@ pub fn read_raw(image: &RgbImage, glyphs: &Bank) -> Option<&'static str> {
     TITLES.get(usize::try_from(named.id).ok()?).copied()
 }
 
+/// Resolves a raw top-left title word into the full screen title (reading the
+/// active campaign on `"任務"` and the chosen menu entry on `"ショップ"`).
+pub fn read_after_raw(image: &RgbImage, raw: &'static str, glyphs: &Bank) -> Option<&'static str> {
+    match raw {
+        "任務" => campaign::read(image, glyphs),
+        "ショップ" => shop::told(image, glyphs),
+        title => Some(title),
+    }
+}
+
 /// The screen whose title the top left writes, among `TITLES`; the 任務
 /// screen's while it shows a campaign alone, by the campaign ("任務 Normal"),
 /// and the shop screen's by the shop chosen ("ショップ: 通常アイテム"). A title
 /// before a button is one of those written so, a title without one of `OPEN`.
 pub fn read(image: &RgbImage, glyphs: &Bank) -> Option<&'static str> {
-    match read_raw(image, glyphs)? {
-        "任務" => campaign::read(image, glyphs),
-        "ショップ" => shop::told(image, glyphs),
-        title => Some(title),
-    }
+    read_after_raw(image, read_raw(image, glyphs)?, glyphs)
 }
 
 #[cfg(test)]

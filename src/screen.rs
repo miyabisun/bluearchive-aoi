@@ -658,6 +658,16 @@ impl AreaStats {
     }
 }
 
+/// Iterates `0..=max` outward from `max / 2` so centered templates hit on the first check.
+fn center_offsets(max: u32) -> impl Iterator<Item = u32> {
+    let mid = max / 2;
+    std::iter::once(mid).chain((1..=max).flat_map(move |d| {
+        let left = mid.checked_sub(d);
+        let right = (mid + d <= max).then_some(mid + d);
+        left.into_iter().chain(right)
+    }))
+}
+
 /// Whether the frame's sort buttons match a precomputed `PreparedSort`, with center-first early exit.
 pub fn sorted_by_default_prepared(image: &RgbImage, card_height: u32, sort: &PreparedSort) -> bool {
     for size in SIZES {
@@ -668,8 +678,8 @@ pub fn sorted_by_default_prepared(image: &RgbImage, card_height: u32, sort: &Pre
         if stats.width < sort.total_width || stats.height < sort.height {
             continue;
         }
-        for oy in 0..=stats.height - sort.height {
-            for ox in 0..=stats.width - sort.total_width {
+        for oy in center_offsets(stats.height - sort.height) {
+            for ox in center_offsets(stats.width - sort.total_width) {
                 let name = stats.ncc(&sort.name, ox, oy);
                 if name < MATCH {
                     continue;
@@ -758,8 +768,8 @@ pub fn student_tab_prepared(image: &RgbImage, template: &PreparedTemplate) -> bo
         if stats.width < template.width || stats.height < template.height {
             continue;
         }
-        for oy in 0..=stats.height - template.height {
-            for ox in 0..=stats.width - template.width {
+        for oy in center_offsets(stats.height - template.height) {
+            for ox in center_offsets(stats.width - template.width) {
                 if stats.ncc(template, ox, oy) >= MATCH {
                     return true;
                 }

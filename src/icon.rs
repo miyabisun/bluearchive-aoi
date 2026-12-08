@@ -1326,6 +1326,15 @@ impl IconMatcher {
         if looks.is_empty() {
             return Vec::new();
         }
+        let gpu = match backend {
+            Backend::Cpu => None,
+            Backend::Auto | Backend::Gpu => self.gpu_handles(),
+        };
+        if let Some((gpu_bank, gpu_mask)) = gpu
+            && let Ok(found) = self.identify_all_gpu(gpu_bank, gpu_mask, looks, candidates)
+        {
+            return found;
+        }
         let mut results: Vec<Option<Result<usize, Vec<usize>>>> = vec![None; looks.len()];
         let mut std_indices = Vec::new();
         let mut std_looks: Vec<&Look> = Vec::new();
@@ -1340,29 +1349,14 @@ impl IconMatcher {
                 badged_looks.push(look);
             }
         }
-        let gpu = match backend {
-            Backend::Cpu => None,
-            Backend::Auto | Backend::Gpu => self.gpu_handles(),
-        };
         if !badged_indices.is_empty() {
-            let badged_results: Vec<Result<usize, Vec<usize>>> =
-                if let Some((gpu_bank, gpu_mask)) = gpu {
-                    self.identify_badged_gpu(gpu_bank, gpu_mask, &badged_looks, candidates)
-                        .unwrap_or_else(|_| self.identify_badged_scalar(&badged_looks, candidates))
-                } else {
-                    self.identify_badged_scalar(&badged_looks, candidates)
-                };
+            let badged_results = self.identify_badged_scalar(&badged_looks, candidates);
             for (idx, res) in badged_indices.into_iter().zip(badged_results) {
                 results[idx] = Some(res);
             }
         }
         if !std_looks.is_empty() {
-            let batch_results = if let Some((gpu_bank, gpu_mask)) = gpu {
-                self.identify_batch_gpu(gpu_bank, gpu_mask, &std_looks, candidates)
-                    .unwrap_or_else(|_| self.identify_batch_cpu(&std_looks, candidates))
-            } else {
-                self.identify_batch_cpu(&std_looks, candidates)
-            };
+            let batch_results = self.identify_batch_cpu(&std_looks, candidates);
             for (idx, res) in std_indices.into_iter().zip(batch_results) {
                 results[idx] = Some(res);
             }
@@ -1427,27 +1421,53 @@ impl IconMatcher {
         Ok(self.shortlists_from_scores(b_count, &coarse_scores, candidates))
     }
 
-    /// GPU-accelerated batched coarse + fine identification for `from == 0` cards.
-    fn identify_batch_gpu(
+    /// Unified GPU path across mixed `from == 0` and badged (`from > 0`) cards, running one
+    /// combined 2-pass fine dispatch instead of separate batches.
+    fn identify_all_gpu(
         &self,
         gpu_bank: &GpuBank,
         gpu_mask: &GpuMask,
-        looks: &[&Look],
+        looks: &[Look],
         candidates: &[usize],
     ) -> Result<Vec<Result<usize, Vec<usize>>>, String> {
-        let shortlists = self.gpu_coarse_shortlists(gpu_bank, gpu_mask, looks, candidates)?;
-        self.gpu_fine_and_decide(gpu_bank, gpu_mask, looks, &shortlists)
+        let all_refs: Vec<&Look> = looks.iter().collect();
+        let mut std_indices = Vec::with_capacity(looks.len());
+        let mut std_looks = Vec::with_capacity(looks.len());
+        let mut badged_indices = Vec::new();
+        let mut badged_looks = Vec::new();
+        for (idx, &look) in all_refs.iter().enumerate() {
+            if look.coarse_from == 0 && look.from == 0 {
+                std_indices.push(idx);
+                std_looks.push(look);
+            } else {
+                badged_indices.push(idx);
+                badged_looks.push(look);
+            }
+        }
+        if badged_looks.is_empty() {
+            let shortlists =
+                self.gpu_coarse_shortlists(gpu_bank, gpu_mask, &all_refs, candidates)?;
+            return self.gpu_fine_and_decide(gpu_bank, gpu_mask, &all_refs, &shortlists);
+        }
+        if std_looks.is_empty() {
+            let shortlists = self.cpu_badged_shortlists(&all_refs, candidates);
+            return self.gpu_fine_and_decide(gpu_bank, gpu_mask, &all_refs, &shortlists);
+        }
+        let std_shortlists =
+            self.gpu_coarse_shortlists(gpu_bank, gpu_mask, &std_looks, candidates)?;
+        let badged_shortlists = self.cpu_badged_shortlists(&badged_looks, candidates);
+        let mut shortlists = vec![Vec::new(); looks.len()];
+        for (idx, list) in std_indices.into_iter().zip(std_shortlists) {
+            shortlists[idx] = list;
+        }
+        for (idx, list) in badged_indices.into_iter().zip(badged_shortlists) {
+            shortlists[idx] = list;
+        }
+        self.gpu_fine_and_decide(gpu_bank, gpu_mask, &all_refs, &shortlists)
     }
 
-    /// GPU-accelerated batched fine identification for badged cards (`from > 0`) after CPU
-    /// coarse shortlisting over the always-resident `coarse_rgba` buffer.
-    fn identify_badged_gpu(
-        &self,
-        gpu_bank: &GpuBank,
-        gpu_mask: &GpuMask,
-        looks: &[&Look],
-        candidates: &[usize],
-    ) -> Result<Vec<Result<usize, Vec<usize>>>, String> {
+    /// CPU coarse shortlisting for badged cards (`from > 0`) over the resident `coarse_rgba` buffer.
+    fn cpu_badged_shortlists(&self, looks: &[&Look], candidates: &[usize]) -> Vec<Vec<usize>> {
         let bit = self.bit();
         let shortlist_one = |look: &Look| -> Vec<usize> {
             let mut scored = Vec::with_capacity(candidates.len());
@@ -1467,7 +1487,7 @@ impl IconMatcher {
             list.extend(unscored);
             list
         };
-        let shortlists: Vec<Vec<usize>> = if looks.len() <= 2 {
+        if looks.len() <= 2 {
             looks.iter().map(|l| shortlist_one(l)).collect()
         } else {
             let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -1486,8 +1506,7 @@ impl IconMatcher {
                     .flat_map(|h| h.join().expect("badged coarse worker panicked"))
                     .collect()
             })
-        };
-        self.gpu_fine_and_decide(gpu_bank, gpu_mask, looks, &shortlists)
+        }
     }
 
     fn identify_badged_scalar(
@@ -1985,21 +2004,23 @@ impl IconMatcher {
 
     /// Final acceptance/rejection decision from fine-scored candidates.
     fn decide_ranked(&self, mut ranked: Vec<Ranked<'_>>, from: u32) -> Result<usize, Vec<usize>> {
-        // Sort by NCC score first so brightness (`fine_level`) is evaluated lazily only for
-        // candidates that can affect `best`, `runner_up`, `tied`, or `by_background`.
+        // Sort by NCC score first so brightness (`fine_level`) and on-demand WebP decodes for
+        // `from > 0` are evaluated lazily only for candidates that can still affect the outcome.
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut passed: Vec<Ranked<'_>> = Vec::with_capacity(ranked.len());
         let mut cursor = 0usize;
-        // Find top 2 candidates passing brightness check (`best` and `runner_up`).
-        while cursor < ranked.len() && passed.len() < 2 {
+        while cursor < ranked.len() {
             let cand = ranked[cursor];
+            if cand.1 < SOLE {
+                return Err(Vec::new());
+            }
             cursor += 1;
             if self.fine_level(cand.0, cand.2, cand.3.0, cand.3.1, from) <= MAX_LEVEL {
                 passed.push(cand);
+                break;
             }
         }
-
         let Some(&(best, score, fine, (ox, oy))) = passed.first() else {
             return Err(Vec::new());
         };
@@ -2007,17 +2028,37 @@ impl IconMatcher {
         if self.fine_tint(best, fine, ox, oy, from) > MAX_TINT {
             return Err(Vec::new());
         }
+        let clear_need = (score >= CLEAR.0).then(|| needed_lead(score));
+        while cursor < ranked.len() {
+            let cand = ranked[cursor];
+            if clear_need.is_some_and(|need| score - cand.1 >= need) {
+                return Ok(best);
+            }
+            cursor += 1;
+            if self.fine_level(cand.0, cand.2, cand.3.0, cand.3.1, from) <= MAX_LEVEL {
+                passed.push(cand);
+                break;
+            }
+        }
         let Some(&(runner_up, next, _, _)) = passed.get(1) else {
             return self.alone(&passed, from);
         };
         let lead = score - next;
-        if score >= CLEAR.0 && lead >= needed_lead(score) {
+        if clear_need.is_some_and(|need| lead >= need) {
             return Ok(best);
         }
         // Only when the top two do not clearly separate do we need brightness checks for
-        // remaining candidates (for `tied` / `by_background`).
+        // remaining candidates that can still enter `tied` or affect `by_background`.
+        let only_tied = score < DETAIL.0 || lead >= CLOSE.1;
         while cursor < ranked.len() {
             let cand = ranked[cursor];
+            if only_tied {
+                if cand.1 < CLEAR.0 || score - cand.1 >= CLOSE.1 {
+                    break;
+                }
+            } else if cand.1 <= CLEAR.0 - CLEAR.1 {
+                break;
+            }
             cursor += 1;
             if self.fine_level(cand.0, cand.2, cand.3.0, cand.3.1, from) <= MAX_LEVEL {
                 passed.push(cand);
@@ -2031,18 +2072,27 @@ impl IconMatcher {
                 .map(|r| r.0)
                 .collect()
         };
-        if score < DETAIL.0 || lead >= CLOSE.1 {
+        if only_tied {
             return Err(tied());
         }
         if let Some(found) = self.by_background(&passed, from) {
             return Ok(found);
         }
-        // Compare both icons where they differ, at the winner's position.
+        if self.wins_on_differing_pixels((best, score, fine, (ox, oy)), runner_up, from) {
+            Ok(best)
+        } else {
+            Err(tied())
+        }
+    }
+
+    /// Compares `best` and `runner_up` exclusively on the pixels where their drawings differ.
+    fn wins_on_differing_pixels(&self, best_cand: Ranked<'_>, runner_up: usize, from: u32) -> bool {
+        let (best, _, fine, (ox, oy)) = best_cand;
         let (Some((ma, px_a)), Some((mb, px_b))) = (
             self.bank.fine_box_pixels(best),
             self.bank.fine_box_pixels(runner_up),
         ) else {
-            return Err(tied());
+            return false;
         };
         let bit = self.bit();
         let at_b = |x: u32, y: u32| -> Option<Rgb> {
@@ -2084,11 +2134,7 @@ impl IconMatcher {
         }
         let score_a = ncc(differing.iter().map(|&(ta, _, p)| (ta, p)));
         let score_b = ncc(differing.iter().map(|&(_, tb, p)| (tb, p)));
-        if score_a >= DETAIL.1 && score_a - score_b >= DETAIL.2 {
-            Ok(best)
-        } else {
-            Err(tied())
-        }
+        score_a >= DETAIL.1 && score_a - score_b >= DETAIL.2
     }
 
     /// The only candidate left (`ranked`'s first): taken from `CLEAR.0`, or
@@ -2158,6 +2204,10 @@ mod tests {
         let recognizer = crate::Recognizer::load(&root.join("data")).expect("data loads");
         for (fixture, list) in [
             ("tests/fixtures/items-16x9-list-top.png", crate::List::Items),
+            (
+                "tests/fixtures/items-16x9-gifts-tickets.png",
+                crate::List::Items,
+            ),
             (
                 "tests/fixtures/equipment-16x9-top.png",
                 crate::List::Equipment,
