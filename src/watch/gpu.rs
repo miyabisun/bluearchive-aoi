@@ -1153,9 +1153,10 @@ impl CapturePipeline {
 }
 
 /// Computes the GPU filter mode and target normalized dimensions `(norm_w, norm_h)` for a
-/// client area of `(width, height)` matching `screen::normalize`.
+/// client area of `(width, height)` matching `screen::normalize` (never upscaling frames narrower
+/// than `1500` wide).
 pub fn normalize_plan(width: u32, height: u32) -> (u32, u32, FilterMode) {
-    let norm_w = crate::screen::width_read_at(width as f32);
+    let norm_w = crate::screen::width_read_at(width as f32).min(width);
     if width == norm_w {
         return (width, height, FilterMode::Copy);
     }
@@ -1542,5 +1543,34 @@ mod tests {
                 "{name}: batched top-strip pixels are bit-identical to read_roi_into"
             );
         }
+    }
+
+    #[test]
+    fn normalize_plan_keeps_1280_to_1499_unscaled_and_downscales_wider_frames() {
+        assert_eq!(
+            normalize_plan(1280, 960),
+            (1280, 960, FilterMode::Copy),
+            "1280x960 4:3 default copies 1:1 without upscaling"
+        );
+        assert_eq!(
+            normalize_plan(1440, 1080),
+            (1440, 1080, FilterMode::Copy),
+            "1440x1080 4:3 copies 1:1 without upscaling"
+        );
+        assert_eq!(
+            normalize_plan(1500, 844),
+            (1500, 844, FilterMode::Copy),
+            "1500 exact copies 1:1"
+        );
+        assert_eq!(
+            normalize_plan(1700, 956),
+            (1600, 900, FilterMode::CatmullRom),
+            "1700 downscales sharply to 1600"
+        );
+        assert_eq!(
+            normalize_plan(2222, 1250),
+            (1920, 1080, FilterMode::Triangle),
+            "2222 downscales smoothly to 1920"
+        );
     }
 }

@@ -42,6 +42,7 @@ pub mod scrimmage;
 pub mod settings;
 pub mod shop;
 pub mod strategy;
+pub mod strip;
 pub mod student;
 pub mod supply;
 pub mod tally;
@@ -261,6 +262,8 @@ pub struct Recognizer {
     equipment: Catalog,
     /// The references of the lists' counts (see `quantity`), loaded on first list read.
     counts: OnceLock<glyph::Fonts>,
+    /// Continuous-grayscale strip templates (`data/strip.*`), loaded on first shop or credit read.
+    strips: OnceLock<strip::StripBank>,
     /// The sort buttons in the default order (`data/sort-default.png`), pre-normalized.
     sort_template: screen::PreparedSort,
     /// Each list's screen title (`data/title-*.png`), pre-normalized.
@@ -350,7 +353,12 @@ impl Recognizer {
                 return Err(format!("{idx} is missing"));
             }
         }
-        for path in [glyph::bank::COUNTS.0, glyph::bank::COUNTS.1] {
+        for path in [
+            glyph::bank::COUNTS.0,
+            glyph::bank::COUNTS.1,
+            "strip.png",
+            "strip.json",
+        ] {
             if !source.exists(path) {
                 return Err(format!("{path} is missing"));
             }
@@ -405,6 +413,7 @@ impl Recognizer {
             boxes: json_source(&source, "schaledb/boxes.json")?,
             equipment,
             counts: OnceLock::new(),
+            strips: OnceLock::new(),
             sort_template: screen::PreparedSort::new(&template("sort-default.png")?),
             list_kinds: [List::Items, List::Equipment],
             all_titles: [
@@ -447,6 +456,16 @@ impl Recognizer {
         })
     }
 
+    /// Loads (once) and returns the continuous-grayscale strip templates for shops and credits.
+    fn strips(&self) -> &strip::StripBank {
+        self.strips.get_or_init(|| {
+            let pic = self.source.read("strip.png").expect("verified strip.png");
+            let idx = self.source.read("strip.json").expect("verified strip.json");
+            let idx_str = std::str::from_utf8(&idx).expect("strip.json is UTF-8");
+            strip::StripBank::decode(&pic, idx_str).expect("verified strip bank decodes")
+        })
+    }
+
     /// The references to read `image` with: those of the width nearest to the
     /// one it draws the game's parts at.
     fn texts(&self, image: &RgbImage) -> &Texts {
@@ -477,6 +496,7 @@ pub struct MemoryStats {
     pub glyph_banks: usize,
     pub glyph_banks_loaded: usize,
     pub counts_fonts: usize,
+    pub strip_bank: usize,
 }
 
 impl MemoryStats {
@@ -489,6 +509,7 @@ impl MemoryStats {
             + self.catalog_caches
             + self.glyph_banks
             + self.counts_fonts
+            + self.strip_bank
     }
 }
 
@@ -521,6 +542,7 @@ impl Recognizer {
             glyph_banks,
             glyph_banks_loaded,
             counts_fonts: self.counts.get().map_or(0, glyph::Fonts::heap_bytes),
+            strip_bank: self.strips.get().map_or(0, strip::StripBank::heap_bytes),
         }
     }
 
@@ -1188,10 +1210,7 @@ impl Recognizer {
     pub fn read_shop(&self, image: &RgbImage) -> Option<shop::Seen> {
         self.goods.read_with(
             image,
-            || {
-                let texts = self.texts(image);
-                (&texts.glyphs, texts.fonts())
-            },
+            || (&self.texts(image).glyphs, self.strips()),
             &self.prices,
         )
     }
@@ -1417,7 +1436,7 @@ impl Recognizer {
     /// The credits the top bar shows; `None` where there is no bar, or its
     /// number reads as no such number.
     pub fn read_credits(&self, image: &RgbImage) -> Option<u64> {
-        credit::read(image, self.texts(image).fonts())
+        credit::read_strip(image, self.strips())
     }
 
     /// Reads the student screen: all of its 基本情報 tab, and the name plate

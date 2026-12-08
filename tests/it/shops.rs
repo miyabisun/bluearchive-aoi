@@ -51,21 +51,23 @@ fn every_offer_read_is_right() {
     );
 }
 
-/// A screen of any width read, and any between them (a window as it was
-/// resized), reads every shop and offer right or not at all, and at least
-/// `LEAST` of the labeled offers (measured on 2026-10-16: 74 to 104 of 105).
+/// A screen of any supported width from 1280 (PC 4:3 default 1280x960) to 2222, and any between
+/// them, reads every shop and offer right or not at all, and at least `LEAST` (98%, i.e. >= 120 of
+/// the 121 physically unmasked offers among the 122 labels) at every width.
 #[test]
 fn a_smaller_screen_reads_offers_right_or_not_at_all() {
-    const LEAST: f32 = 0.7;
-    const WIDTHS: [u32; 8] = [2222, 2100, 1920, 1760, 1700, 1600, 1550, 1500];
+    const LEAST: f32 = 0.98;
+    const WIDTHS: [u32; 11] = [
+        2222, 2100, 1920, 1760, 1700, 1600, 1550, 1500, 1440, 1360, 1280,
+    ];
     // The widths side by side, each read by a recognizer of its own (`offers_read` loads it:
     // a recognizer keeps the last shop frame it read).
     let read = crate::common::each(&WIDTHS, |&width| offers_read(Some(width)));
     for (width, (wrong, read, labeled)) in WIDTHS.into_iter().zip(read) {
-        assert!(wrong.is_empty(), "{width}:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty(), "at {width} wide:\n{}", wrong.join("\n"));
         assert!(
             read as f32 >= LEAST * labeled as f32,
-            "{width}: {read} of {labeled} offers read"
+            "at {width} wide: {read} of {labeled} labeled offers read"
         );
     }
 }
@@ -117,15 +119,8 @@ fn offers_read(width: Option<u32>) -> (Vec<String>, usize, usize) {
             wrong.push(format!("{}: read as {}", fixture.image, seen.shop));
         }
         if let Some(held) = &fixture.held {
-            // A window reads every coin labeled (left unread, its count would
-            // stay what an older frame read); a smaller screen may leave one
-            // unread, which is no wrong count.
-            let held_wrong = seen.held.len() != held.len()
-                || seen
-                    .held
-                    .iter()
-                    .zip(held)
-                    .any(|(s, h)| (s.is_some() || width.is_none() && h.is_some()) && s != h);
+            let held_wrong =
+                seen.held.len() != held.len() || seen.held.iter().zip(held).any(|(s, h)| s != h);
             if held_wrong {
                 wrong.push(format!("{}: held read {:?}", fixture.image, seen.held));
             }

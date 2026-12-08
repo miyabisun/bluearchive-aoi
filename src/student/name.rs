@@ -34,6 +34,10 @@ const SPECK: f32 = 6.0 / (1250.0 * 1250.0);
 /// plates, at 1500 to 2222 wide: 18.7, while every right name of the fixtures
 /// but the long ones drawn small lies within 17.1.
 const WORST: f32 = 18.0;
+/// Tighter per-letter ceiling below 1500 drawn width so a blurred stream's dakuten ("ノゾミ" on
+/// a tablet stream scaled below 1500) is left untold rather than misnamed as "ノノミ" when a
+/// newly released student is absent from the snapshot.
+const WORST_SMALL: f32 = 16.5;
 
 /// The white letters of the name.
 fn white(c: [u8; 3]) -> bool {
@@ -49,7 +53,13 @@ pub fn plate(image: &RgbImage) -> Option<Ink> {
     if right > image.width() {
         return None;
     }
-    let least = (SPECK * unit * unit).round().max(1.0) as usize;
+    // Below 1500 drawn width a voiced dakuten dot on a stream can thin to a single `> 200` pixel;
+    // `Ink::parts` still drops isolated background specks outside the letters' row band.
+    let least = if screen::drawn_width(image) < 1500.0 {
+        1
+    } else {
+        (SPECK * unit * unit).round().max(1.0) as usize
+    };
     Some(Ink::parts(image, (left, top, right, bottom), white, least))
 }
 
@@ -62,5 +72,10 @@ pub fn read<'a>(
     names: impl IntoIterator<Item = &'a Word>,
 ) -> Option<i64> {
     let ink = plate(image)?;
-    word::nearest(&ink, names, &bank.tiles, &bank.index.letters, WORST).map(|w| w.id)
+    let worst = if screen::drawn_width(image) < 1500.0 {
+        WORST_SMALL
+    } else {
+        WORST
+    };
+    word::nearest(&ink, names, &bank.tiles, &bank.index.letters, worst).map(|w| w.id)
 }

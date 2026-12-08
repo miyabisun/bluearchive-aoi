@@ -1,10 +1,10 @@
-//! The credits the top bar shows ("243,797,319"), read digit by digit on the
-//! screens that have the bar.
+//! The credits the top bar shows ("243,797,319"), read in continuous grayscale on
+//! screens that show the credit bar.
 
 use image::RgbImage;
 
 use crate::{
-    glyph::{self, Fonts, Ground, Style},
+    glyph::{self, Ground, Style},
     screen::Anchor,
     student::{Area, rect},
 };
@@ -68,8 +68,13 @@ pub fn shapes(image: &RgbImage) -> Option<Vec<Vec<f32>>> {
     Some(glyph::shapes(image, rect(image, NUMBER)?, DARK_DIGITS))
 }
 
-/// The credits the bar shows, when its every digit reads.
-pub fn read(image: &RgbImage, fonts: &Fonts) -> Option<u64> {
-    let digits = fonts.read("digits", &shapes(image)?)?;
-    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+/// Reads the top-bar credits directly in continuous grayscale using `strips`, without hard
+/// binarization or connected-component segmentation.
+pub fn read_strip(image: &RgbImage, strips: &crate::strip::StripBank) -> Option<u64> {
+    if !bar_shows(image) {
+        return None;
+    }
+    let u = crate::screen::unit(image.width(), image.height());
+    let (rect, cap_h) = crate::strip::credit_roi(image.width(), image.height(), u)?;
+    strips.read_formatted_number(image, rect, cap_h, crate::strip::NumberKind::Credits)
 }

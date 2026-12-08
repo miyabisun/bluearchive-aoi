@@ -248,7 +248,7 @@ fn right_or_not_at_all(
 /// count right or not at all, and most of them right.
 #[test]
 fn a_smaller_screen_reads_right_or_not_at_all() {
-    const WIDTHS: [u32; 7] = [2222, 2100, 1920, 1760, 1600, 1550, 1500];
+    const WIDTHS: [u32; 10] = [2222, 2100, 1920, 1760, 1600, 1550, 1500, 1440, 1360, 1280];
     let recognizer = recognizer();
     let eval: Vec<Fixture> = fixtures()
         .into_iter()

@@ -23,7 +23,7 @@ It is the sister app to [Rio](https://github.com/miyabisun/bluearchive-rio), a T
 
 Aoi reads the **Japanese edition of Blue Archive** (PC, Android, or iOS) and displays UI labels in Japanese.
 
-The simplest setup is **Windows 11** alongside the **PC version of Blue Archive**, with the game window at least **1500 pixels wide** (windowed mode works on Full HD and larger monitors). For mobile clients or macOS, see [Phones and Mac](#phones-and-mac).
+The simplest setup is **Windows 11** alongside the **PC version of Blue Archive**, with the game window at least **1280 pixels wide** (works in windowed mode on Full HD monitors, including the PC client's default 1280×960 4:3 mode). For mobile clients or macOS, see [Phones and Mac](#phones-and-mac).
 
 ## Download and run
 

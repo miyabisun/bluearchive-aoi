@@ -92,7 +92,7 @@ fn open_normalized(path: &Path) -> RgbImage {
 
 fn print_stats(tag: &str, stats: aoi::MemoryStats) {
     println!(
-        "   [{tag}] total={:.2} MB | items={:.2} MB, goods={:.2} MB, equip={:.2} MB, shared={:.2} MB, caches={:.2} MB, glyphs={:.2} MB ({}/4 loaded), counts={:.2} MB",
+        "   [{tag}] total={:.2} MB | items={:.2} MB, goods={:.2} MB, equip={:.2} MB, shared={:.2} MB, caches={:.2} MB, glyphs={:.2} MB ({}/4 loaded), counts={:.2} MB, strips={:.2} MB",
         mb(stats.total_bytes()),
         mb(stats.items_matcher),
         mb(stats.goods_matcher),
@@ -102,6 +102,7 @@ fn print_stats(tag: &str, stats: aoi::MemoryStats) {
         mb(stats.glyph_banks),
         stats.glyph_banks_loaded,
         mb(stats.counts_fonts),
+        mb(stats.strip_bank),
     );
 }
 

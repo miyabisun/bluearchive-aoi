@@ -34,6 +34,7 @@ GPUI ウィンドウの UI テスト（`src/ui/tests/`）は debug ビルドで�
 | `cargo run --release --example build_glyphs -- <フォントフォルダ>` | フィクスチャと [Noto Sans JP](https://github.com/notofonts/noto-cjk/tree/main/Sans/SubsetOTF/JP)（`NotoSansJP-Regular.otf`・`Medium.otf`・`Bold.otf`）から全解像度の字形バンク（`data/glyphs-<width>.*`）を再生成する |
 | `cargo run --release --example build_glyphs -- titles` | `tests/fixtures/titles.json` に追加した画面題字だけを既存の字形バンクへ追記する（`schedule` 指定時は `schedule.json` のロケーション名・部屋名、`bounties` 指定時は指名手配カード題字を追記） |
 | `cargo run --release --example build_counts -- <収集フォルダ>` | 一覧画面の個数読み取り用バンク（`data/counts.*`）を再生成する |
+| `cargo run --release --example build_strip` | ショップの購入回数・価格・所持コインとクレジット用のグレースケールのテンプレート（`data/strip.*`）を `tune` フィクスチャから再生成する |
 | `cargo run --release --example watch -- 60` | 起動中のゲームを 60 秒間キャプチャして実効フレームレートとドロップ数を計測する（末尾に `wait` を付けると RTMP 配信待ち受けを計測） |
 | `cargo run --release --example send_stream -- <rtmp_url> <png>...` | 静止画を RTMP で送信し、スマホ配信の受け取りテストを行う |
 

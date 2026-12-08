@@ -5848,6 +5848,133 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn direct2d_offscreen_4x3_1280x960_normal_shop_plates_stay_clear_of_filter() {
+        use crate::{
+            guide::{TOP_ORB_ICON, for_normal_shop},
+            kinds::Enhancement,
+            work::{CommissionRow, HeldCell, Raise},
+        };
+
+        let (w, h) = (1280u32, 960u32);
+        let vp = Viewport::new(w, h).expect("1280x960 4:3 viewport valid");
+        let comm = CommissionRow {
+            credits_name: "クレジット回収".to_owned(),
+            reports_name: "拠点防衛".to_owned(),
+            credits: Some(1_284_500_000),
+            credits_each: 10_000_000,
+            credit_students: Some(128.45),
+            report_tiers: [None, None, None, None],
+            report_exp: 0,
+            report_about: false,
+            exp_each: 1_000_000,
+            report_students: 0.0,
+        };
+        let orbs = Enhancement {
+            category: "Exp".to_owned(),
+            tiers: [
+                None,
+                None,
+                None,
+                Some(HeldCell {
+                    id: 4,
+                    name: "最上級強化珠".to_owned(),
+                    icon: TOP_ORB_ICON.to_owned(),
+                    held: None,
+                    need: None,
+                }),
+            ],
+            raise: Raise {
+                exp: 12_394_000,
+                about: false,
+                rate: 1.0,
+                exp_each: 100_000,
+                students: 123.94,
+            },
+        };
+        let marks = for_normal_shop(&comm, Some(&orbs));
+        let bgra = win::render_offscreen_bgra(&vp, &marks).expect("4:3 normal shop renders");
+        let mut lit = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if bgra[((y * w + x) * 4 + 3) as usize] > 16 {
+                    lit += 1;
+                    assert!(
+                        (618..896).contains(&x) && (64..112).contains(&y),
+                        "4:3 normal shop pixel ({x}, {y}) outside header gap [618..896, 64..112]"
+                    );
+                }
+            }
+        }
+        assert!(lit > 3_000, "4:3 normal shop plates painted");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct2d_offscreen_4x3_1280x960_month_end_shop_clips_row3_above_footer() {
+        use std::collections::BTreeSet;
+
+        use crate::{
+            guide::for_month_end_shop,
+            shop::{Bar, VisibleCard, buy_area},
+            strategy::{PlanCard, PlanCoin, PlanShop},
+        };
+
+        let (w, h) = (1280u32, 960u32);
+        let vp = Viewport::new(w, h).expect("1280x960 4:3 viewport valid");
+        let canvas = RgbImage::new(w, h);
+        let row3_bar = Bar {
+            left: 627,
+            right: 767,
+            top: 785,
+            bottom: 798,
+        };
+        let visible = vec![VisibleCard {
+            id: 3023,
+            coin: "総力戦コイン".to_owned(),
+            left: 6,
+            buy_area: buy_area(&canvas, &row3_bar).expect("row 3 buy_area valid"),
+        }];
+        let plan_shop = PlanShop {
+            name: "総力戦".to_owned(),
+            read_at: Some("2026-12-08 14:00:00".to_owned()),
+            coins: vec![PlanCoin {
+                name: "総力戦コイン".to_owned(),
+                icon: "item_icon_raidcoin".to_owned(),
+                held: None,
+                need: 0,
+                short: false,
+            }],
+            cards: vec![PlanCard {
+                id: 3023,
+                name: "最上級戦術教育BD（トリニティ）".to_owned(),
+                icon: "item_icon_material_exskill_trinity_3".to_owned(),
+                coin: 0,
+                left: 6,
+                price: Some(100),
+                amount: Some(1),
+                reserved: true,
+                barred: false,
+                held: None,
+                eleph: false,
+                rarity: None,
+            }],
+        };
+        let marks = for_month_end_shop("総力戦", &[plan_shop], &[], &BTreeSet::new(), &visible);
+        let bgra = win::render_offscreen_bgra(&vp, &marks).expect("4:3 month-end shop renders");
+        let (_, footer_px) = alpha_in_region(&bgra, w, 0, 853, w, h);
+        assert_eq!(
+            footer_px, 0,
+            "4:3 row 3 highlight frame must clip at scroll viewport and never bleed into outer rim / footer (y >= 853)"
+        );
+        let (_, menu_px) = alpha_in_region(&bgra, w, 0, 0, 230, h);
+        assert_eq!(
+            menu_px, 0,
+            "4:3 reservation list must stay clear of left shop menu (x < 230)"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn direct2d_offscreen_renders_done_row_greyout_and_strikethrough() {
         let vp = Viewport::new(1920, 1080).expect("1080p viewport");
         let render_one = |item: ListItem| {

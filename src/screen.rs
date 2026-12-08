@@ -330,12 +330,11 @@ pub fn trim(image: &RgbImage) -> Cow<'_, RgbImage> {
     Cow::Owned(imageops::crop_imm(image, left, top, kept_width, kept_height).to_image())
 }
 
-/// The widths the texts are read at, with references of their own drawn from
-/// the fixtures scaled to each: a Full HD screen, a window on one (about 1800
-/// wide filling it, about 1600 by default), and a little narrower. A wider
-/// screen is scaled down to Full HD (see `normalize`); a narrower one is not
-/// read (`too_small`). Measured on 2026-10-16 over the student fixtures drawn
-/// from 1780 to 1900 wide: scaled down to 1600, 1 field in 6 to 9 unread.
+/// The widths the glyph banks are built at, with references of their own drawn
+/// from the fixtures scaled to each: a Full HD screen, a window on one (about
+/// 1800 wide filling it, about 1600 by default), and 1500. A wider screen is
+/// scaled down to Full HD, `1280..1500` screens stay unscaled (`1:1`, see
+/// `normalize`), and `< SMALLEST` (`1280`) screens are rejected (`too_small`).
 pub const WIDTHS: [u32; 4] = [1920, 1760, 1600, 1500];
 
 /// The width of a 16:9 window drawing the game's parts as large as `image`.
@@ -343,10 +342,9 @@ pub fn drawn_width(image: &RgbImage) -> f32 {
     unit(image.width(), image.height()) * 16.0 / 9.0
 }
 
-/// The least width a screen is read at, the narrowest of `WIDTHS`: a little
-/// short of a window on a Full HD screen (about 1600 wide). A stream of 720
-/// lines is not read.
-const SMALLEST: f32 = 1500.0;
+/// The least drawn width a screen is read at: the default 1280x960 client area of PC 4:3 mode
+/// (and 1280x720 16:9). Screens narrower than 1500 wide are read at 1:1 without upscaling.
+pub const SMALLEST: f32 = 1280.0;
 
 /// Whether `image` draws the game's parts too small to read: its safe area
 /// (see `safe_area`) before it is scaled to a width read at. An upright screen
@@ -382,15 +380,19 @@ pub fn width_read_at(width: f32) -> u32 {
 /// smoothly).
 pub fn normalize(image: &RgbImage) -> Cow<'_, RgbImage> {
     let (left, right) = safe_area(image);
-    let width = width_read_at((right - left) as f32);
+    let across = right - left;
+    let width = width_read_at(across as f32).min(across);
     if (left, right) == (0, width) {
         return Cow::Borrowed(image);
     }
-    let height = (image.height() as f32 * width as f32 / (right - left) as f32).round() as u32;
-    if (right - left) as f32 > width as f32 * SMOOTH_FROM {
-        Cow::Owned(smoothly(image, left, right - left, (width, height)))
+    if width == across {
+        return Cow::Owned(imageops::crop_imm(image, left, 0, across, image.height()).to_image());
+    }
+    let height = (image.height() as f32 * width as f32 / across as f32).round() as u32;
+    if across as f32 > width as f32 * SMOOTH_FROM {
+        Cow::Owned(smoothly(image, left, across, (width, height)))
     } else {
-        let area = imageops::crop_imm(image, left, 0, right - left, image.height());
+        let area = imageops::crop_imm(image, left, 0, across, image.height());
         Cow::Owned(imageops::resize(
             &*area,
             width,
@@ -883,16 +885,36 @@ mod tests {
             normalize(&RgbImage::new(1600, 900)),
             std::borrow::Cow::Borrowed(_)
         ));
-        // A phone's safe area is scaled down too.
+        // Screens between 1280 (PC 4:3 default 1280x960) and 1500 are kept 1:1 without upscaling.
+        assert!(matches!(
+            normalize(&RgbImage::new(1280, 960)),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            normalize(&RgbImage::new(1440, 1080)),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A phone's safe area is scaled down when wider than 1500, and cropped 1:1 when 1280..1500.
         let phone = fixture("android/top-bar.png");
-        let small =
+        let mid_phone =
             image::imageops::resize(&phone, 1600, 713, image::imageops::FilterType::Triangle);
-        // Smaller than the smallest width read, a screen is not read at all:
-        // a window on a Full HD screen is read, a stream of 720 lines not, nor
-        // a phone's drawing the game smaller, scaled up or not.
+        let (mid_l, mid_r) = safe_area(&mid_phone);
+        assert_eq!(
+            normalize(&mid_phone).dimensions(),
+            (mid_r - mid_l, 713),
+            "phone safe area in 1280..1500 crops 1:1 without upscaling"
+        );
+        let small =
+            image::imageops::resize(&phone, 1280, 570, image::imageops::FilterType::Triangle);
+        // Smaller than 1280 drawn width, a screen is not read at all; 1280x960 (4:3) and 1280x720
+        // are accepted.
         assert!(!too_small(&RgbImage::new(1600, 900)));
+        assert!(!too_small(&RgbImage::new(1280, 960)));
+        assert!(!too_small(&RgbImage::new(1280, 720)));
         assert!(!too_small(&phone));
-        assert!(too_small(&RgbImage::new(1280, 720)));
+        assert!(!too_small(&mid_phone));
+        assert!(too_small(&RgbImage::new(1279, 960)));
+        assert!(too_small(&RgbImage::new(1024, 768)));
         assert!(too_small(&small));
         // Upright, it is no game (it is drawn sideways only), small or not.
         assert!(!too_small(&RgbImage::new(1202, 1920)));

@@ -290,7 +290,13 @@ pub const STYLES: &[(&str, Style)] = &[
             ..style(LIT, 0.5, WHOLE, 1.3, false, Ground::Around, 0.0)
         },
     ),
-    ("tier", style(TIER, 0.5, 0.62, 1.6, true, Ground::Free, 0.0)),
+    (
+        "tier",
+        Style {
+            entire: true,
+            ..style(TIER, 0.5, 0.62, 1.6, true, Ground::Free, 0.0)
+        },
+    ),
     // The ability's digits touch on a stream ("25" one part): kept, and cut
     // by width.
     (
@@ -310,9 +316,36 @@ fn style_of(name: &str) -> Style {
         .expect("every style name the readers ask for is in STYLES")
 }
 
+/// Extracts glyph shapes of `style` inside `area`, scaling the local text crop up to the `1500`-wide
+/// reference scale of `data/glyphs-1500.*` when `image` draws the game at `1280..1499` wide (so
+/// 4-neighbor `thin_away` badge-ring erosion and stroke widths match the `1500` bank).
+fn shapes_in(image: &RgbImage, name: &str, area: Area) -> Option<Vec<Vec<f32>>> {
+    let r @ (x0, y0, x1, y1) = rect(image, area)?;
+    let style = style_of(name);
+    let drawn_w = screen::drawn_width(image);
+    if drawn_w >= 1500.0 {
+        return Some(glyph::shapes(image, r, style));
+    }
+    let pad = 2u32;
+    let px0 = x0.saturating_sub(pad);
+    let py0 = y0.saturating_sub(pad);
+    let px1 = (x1 + pad).min(image.width());
+    let py1 = (y1 + pad).min(image.height());
+    let crop = image::imageops::crop_imm(image, px0, py0, px1 - px0, py1 - py0).to_image();
+    let scale = 1500.0 / drawn_w;
+    let uw = ((crop.width() as f32 * scale).round() as u32).max(1);
+    let uh = ((crop.height() as f32 * scale).round() as u32).max(1);
+    let scaled = image::imageops::resize(&crop, uw, uh, image::imageops::FilterType::CatmullRom);
+    let sx0 = (((x0 - px0) as f32 * scale).round() as u32).min(uw);
+    let sy0 = (((y0 - py0) as f32 * scale).round() as u32).min(uh);
+    let sx1 = (((x1 - px0) as f32 * scale).round() as u32).clamp(sx0, uw);
+    let sy1 = (((y1 - py0) as f32 * scale).round() as u32).clamp(sy0, uh);
+    (sx0 < sx1 && sy0 < sy1).then(|| glyph::shapes(&scaled, (sx0, sy0, sx1, sy1), style))
+}
+
 /// The text of `style` in `area`.
 fn text(image: &RgbImage, fonts: &Fonts, name: &str, area: Area) -> Option<String> {
-    let shapes = glyph::shapes(image, rect(image, area)?, style_of(name));
+    let shapes = shapes_in(image, name, area)?;
     if shapes.is_empty() {
         return Some(String::new());
     }
@@ -321,12 +354,12 @@ fn text(image: &RgbImage, fonts: &Fonts, name: &str, area: Area) -> Option<Strin
 
 /// The number after `prefix` in the text of `style` in `area`.
 fn number(image: &RgbImage, fonts: &Fonts, style: &str, prefix: &str, area: Area) -> Option<u8> {
-    let shapes = glyph::shapes(image, rect(image, area)?, style_of(style));
+    let shapes = shapes_in(image, style, area)?;
     let most = if style == "bond" { MOST_BOND } else { MOST };
     after_prefix(fonts, style, &shapes, prefix)?
         .parse()
         .ok()
-        .filter(|&n| n <= most)
+        .filter(|&n| (1..=most).contains(&n))
 }
 
 /// The most a number of the student screen comes to: two digits (a level of
@@ -519,7 +552,8 @@ pub fn read(image: &RgbImage, fonts: &Fonts) -> Training {
         _ => None,
     };
     let equipment = |i: usize| -> Option<Gear> {
-        let tier = number(image, fonts, "tier", "T", EQUIPMENT_TIER[i])?;
+        let tier = number(image, fonts, "tier", "T", EQUIPMENT_TIER[i])
+            .filter(|&n| (1..=10).contains(&n))?;
         Some(Gear { tier })
     };
     // Not released where the row shows no badge: none of its slate, and only
@@ -539,6 +573,7 @@ pub fn read(image: &RgbImage, fonts: &Fonts) -> Training {
             .strip_prefix("Lv")?
             .parse()
             .ok()
+            .filter(|&n| (1..=MOST).contains(&n))
     };
     // No favorite item where its slot is plain, none of the badge's blue in
     // it; a badge whose tier does not read (a video's blur), or whose blue
@@ -552,9 +587,9 @@ pub fn read(image: &RgbImage, fonts: &Fonts) -> Training {
             let bright = level_at(&mut slot_levels, 0.95);
             plain_levels(&mut slot_levels, bright).then_some(0)
         }
-        Some(_) => {
-            text(image, fonts, "tier", GEAR_TIER).and_then(|t| t.strip_prefix('T')?.parse().ok())
-        }
+        Some(_) => text(image, fonts, "tier", GEAR_TIER)
+            .and_then(|t| t.strip_prefix('T')?.parse().ok())
+            .filter(|&n| (1..=2).contains(&n)),
         None => None,
     };
     Training {

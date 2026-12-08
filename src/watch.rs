@@ -1584,11 +1584,8 @@ impl Read {
             GpuQueueAction::StillRepeat => return GpuFetch::StillRepeat,
             GpuQueueAction::Changed { width, height } => (width, height),
         };
-        // Window client areas <= 16:9 have safe_area (0, width); reject too-small without GPU read.
-        if width > height
-            && u64::from(width) * 9 <= u64::from(height) * 16
-            && screen::unit(width, height) * 16.0 / 9.0 < 1500.0
-        {
+        // Window client areas have no black phone sidebars; reject too-small without GPU read.
+        if width > height && screen::unit(width, height) * 16.0 / 9.0 < screen::SMALLEST {
             return GpuFetch::TooSmall;
         }
         let (norm_w, norm_h, mode) = gpu::normalize_plan(width, height);
@@ -3691,8 +3688,8 @@ mod tests {
             })
         );
 
-        // A frame below 1500 px (`too_small`) resets active ListVisit to None immediately.
-        let tiny = image::RgbImage::new(1280, 720);
+        // A frame below 1280 px (`too_small`) resets active ListVisit to None immediately.
+        let tiny = image::RgbImage::new(1024, 768);
         read.frame(&recognizer, &board, &frames, &tiny);
         assert_eq!(emitted.lock().unwrap().last().copied(), Some(None));
 

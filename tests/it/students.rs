@@ -123,8 +123,8 @@ fn a_phone_stream_reads_every_field() {
 #[test]
 fn a_smaller_screen_reads_fields_right_or_not_at_all() {
     const LEAST: f32 = 0.85;
-    const WIDTHS: [u32; 11] = [
-        2222, 2100, 1920, 1830, 1800, 1760, 1680, 1600, 1550, 1520, 1500,
+    const WIDTHS: [u32; 14] = [
+        2222, 2100, 1920, 1830, 1800, 1760, 1680, 1600, 1550, 1520, 1500, 1440, 1360, 1280,
     ];
     let recognizer = recognizer();
     // Each screen opened once and drawn at every width, the screens side by side: at each
@@ -263,7 +263,7 @@ fn a_student_missing_from_the_snapshot_is_never_named_as_another() {
 /// named right or not at all.
 #[test]
 fn a_smaller_screen_names_its_student_right_or_not_at_all() {
-    const WIDTHS: [u32; 7] = [2222, 2100, 1920, 1760, 1600, 1550, 1500];
+    const WIDTHS: [u32; 10] = [2222, 2100, 1920, 1760, 1600, 1550, 1500, 1440, 1360, 1280];
     let recognizer = recognizer();
     // Each screen opened once and drawn at every width, the screens side by side.
     let screens = crate::common::each(&labels(), |label| {
