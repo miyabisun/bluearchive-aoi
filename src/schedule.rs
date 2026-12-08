@@ -363,7 +363,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.975),
-    anchor: Anchor::Middle,
+    anchor: Anchor::Top,
 };
 
 /// Left edge (`x`) of every Schedule Location Select card in 1920x1080 reference coordinates.
@@ -417,7 +417,14 @@ const LIST_MEAN_MAX: f32 = 34.0;
 
 /// Screen areas inspected by schedule list recognition (used by fixture masking tools).
 pub fn list_areas() -> Vec<Area> {
-    vec![title::AREA, RIGHT_PANEL]
+    vec![
+        title::AREA,
+        RIGHT_PANEL,
+        Area {
+            anchor: Anchor::Bottom,
+            ..RIGHT_PANEL
+        },
+    ]
 }
 
 const fn ref_area_to_anchor(area: RefArea, anchor: Anchor) -> Area {
@@ -713,10 +720,10 @@ fn area_share(
 }
 
 fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
-    let Some(bg_px) = ref_to_px(vp, HEADER_BG, Anchor::Middle) else {
+    let Some(bg_px) = ref_to_px(vp, HEADER_BG, Anchor::Top) else {
         return false;
     };
-    let Some(title_px) = ref_to_px(vp, HEADER_TITLE, Anchor::Middle) else {
+    let Some(title_px) = ref_to_px(vp, HEADER_TITLE, Anchor::Top) else {
         return false;
     };
     area_share(image, bg_px, is_header_bright) >= HEADER_BRIGHT_MIN
@@ -726,15 +733,16 @@ fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
 /// Scans the pure-white `REWARD` left margin inside the scroll viewport to locate all visible
 /// Schedule Location Select cards ordered top-to-bottom.
 fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
+    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
     let Some((mx0, my0, mx1, my1)) = ref_to_px(
         vp,
         (
             REWARD_LEFT_WHITE_X.0,
             VIEWPORT_TOP,
             REWARD_LEFT_WHITE_X.1,
-            VIEWPORT_BOTTOM,
+            viewport_bottom,
         ),
-        Anchor::Middle,
+        Anchor::Top,
     ) else {
         return Vec::new();
     };
@@ -754,8 +762,8 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
     for (run_top, run_bot) in word::runs(white_rows) {
         let py0 = my0 + run_top as u32;
         let py1 = my0 + run_bot as u32 + 1;
-        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Middle);
-        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Middle);
+        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Top);
+        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Top);
         let h = bottom - top;
         if !(20.0..=170.0).contains(&h) {
             continue;
@@ -768,7 +776,7 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
             REWARD_RIGHT_WHITE_X.1,
             (bottom - 4.0).max(top + 5.0),
         );
-        let Some(right_px) = ref_to_px(vp, right_margin, Anchor::Middle) else {
+        let Some(right_px) = ref_to_px(vp, right_margin, Anchor::Top) else {
             continue;
         };
         if area_share(image, right_px, is_card_white) < 0.70 {
@@ -832,7 +840,7 @@ fn extract_card_name_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Opti
     if y1 - y0 < 30.0 {
         return None;
     }
-    let (x0, py0, x1, py1) = ref_to_px(vp, (CARD_NAME_X.0, y0, CARD_NAME_X.1, y1), Anchor::Middle)?;
+    let (x0, py0, x1, py1) = ref_to_px(vp, (CARD_NAME_X.0, y0, CARD_NAME_X.1, y1), Anchor::Top)?;
     let unit = vp.unit;
     let px = |units: f32| (units * unit).round().max(1.0) as usize;
     let max_gap = (CARD_NAME_MAX_GAP_REF * vp.scale).round().max(8.0) as usize;
@@ -1026,17 +1034,22 @@ mod tests {
 
     /// Embeds a 16:9 image inside a taller surface (4:3 or 16:10) matching Blue Archive's
     /// `Anchor::Top` top bar and `Anchor::Middle` right panel placement.
-    fn place_on_canvas(src_16x9: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
+    fn place_on_canvas(
+        src_16x9: &RgbImage,
+        target_w: u32,
+        target_h: u32,
+        panel_anchor: Anchor,
+    ) -> RgbImage {
         let vp = Viewport::new(target_w, target_h).expect("valid target viewport");
         let drawn_w = ((vp.unit * (16.0 / 9.0)).round() as u32).min(target_w);
         let drawn_h = (vp.unit.round() as u32).min(target_h);
         let scaled = imageops::resize(src_16x9, drawn_w, drawn_h, imageops::FilterType::Triangle);
         let ox = (target_w - drawn_w) / 2;
         let top_strip_h = (0.08 * vp.unit).round() as u32;
-        let mid_oy = (target_h - drawn_h) / 2;
+        let panel_oy = panel_anchor.origin(target_h, vp.unit).round() as u32;
         let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb([18, 28, 44]));
         for y in 0..drawn_h {
-            let dst_y = if y < top_strip_h { y } else { mid_oy + y };
+            let dst_y = if y < top_strip_h { y } else { panel_oy + y };
             if dst_y < target_h {
                 for x in 0..drawn_w {
                     if ox + x < target_w {
@@ -1206,7 +1219,7 @@ mod tests {
         }
 
         for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
-            let canvas = place_on_canvas(&raw, w, h);
+            let canvas = place_on_canvas(&raw, w, h, Anchor::Top);
             let norm = screen::normalize(&canvas);
             let seen = rec
                 .read_schedule_list(&norm)
@@ -1298,7 +1311,7 @@ mod tests {
         }
 
         for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
-            let canvas = place_on_canvas(&raw, w, h);
+            let canvas = place_on_canvas(&raw, w, h, Anchor::Middle);
             let norm = screen::normalize(&canvas);
             let seen = rec
                 .read_schedule_rooms(&norm)
@@ -1496,7 +1509,7 @@ mod tests {
                 card.area.1 + NAME_BAND_BOTTOM_DY - 2.0,
             );
             assert_eq!(
-                count_changed_ref(base, comp, name_band),
+                count_changed_ref_anchor(base, comp, name_band, Anchor::Top),
                 0,
                 "{ctx}: card {} RANK/name band must NEVER be overlapped",
                 card.name
@@ -1508,7 +1521,7 @@ mod tests {
                 card.area.3 - 2.0,
             );
             assert_eq!(
-                count_changed_ref(base, comp, reward_band),
+                count_changed_ref_anchor(base, comp, reward_band, Anchor::Top),
                 0,
                 "{ctx}: card {} REWARD panel must NEVER be overlapped",
                 card.name
@@ -1599,7 +1612,7 @@ mod tests {
         maybe_dump_png(&comp_edge.image, "schedule_edge_counts_1920x1080.png");
 
         // 4:3 (1600x1200) aspect ratio.
-        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200);
+        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200, Anchor::Top);
         let seen_4x3 = rec
             .read_schedule_list(&screen::normalize(&canvas_4x3))
             .expect("4:3 reads");
@@ -1762,7 +1775,7 @@ mod tests {
         maybe_dump_png(&comp_edge.image, "rooms_edge_counts_1920x1080.png");
 
         // 4:3 (1600x1200) and small 1280x720.
-        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200);
+        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200, Anchor::Middle);
         let aspect_comp = composite_windows(
             &canvas_4x3,
             crate::guide::for_schedule_rooms(&seen, &schools, &skill_boxes),

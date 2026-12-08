@@ -89,7 +89,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.960),
-    anchor: Anchor::Middle,
+    anchor: Anchor::Top,
 };
 
 /// Reference 1920x1080 rectangles of the 3 Academy Select school cards, measured directly
@@ -132,6 +132,7 @@ pub(crate) struct StageButtonBounds {
     pub max_h: f32,
     pub aspect_min: f32,
     pub aspect_max: f32,
+    pub anchor: Anchor,
 }
 
 /// Stage List right-side `入場` button bounds for Scrimmage and Special Commission screens.
@@ -150,6 +151,7 @@ const STAGE_BTN_BOUNDS: StageButtonBounds = StageButtonBounds {
     max_h: 145.0,
     aspect_min: 1.15,
     aspect_max: 2.60,
+    anchor: Anchor::Top,
 };
 
 const STAGE_BTN_FILL_MIN: f32 = 0.45;
@@ -163,7 +165,16 @@ const STAGE_BTN_BAND_WIDTH_DIFF_MAX: f32 = 20.0;
 
 /// Screen areas inspected by scrimmage recognition (used by fixture masking tools).
 pub fn areas() -> Vec<Area> {
-    vec![title::AREA, TICKET_PILL, STAGE_TICKET_PILL, RIGHT_PANEL]
+    vec![
+        title::AREA,
+        TICKET_PILL,
+        STAGE_TICKET_PILL,
+        RIGHT_PANEL,
+        Area {
+            anchor: Anchor::Bottom,
+            ..RIGHT_PANEL
+        },
+    ]
 }
 
 /// Reads the Scrimmage sub-screen and ticket count from a normalized frame, first verifying
@@ -400,7 +411,7 @@ fn ref_to_px(vp: &Viewport, area: RefArea, anchor: Anchor) -> Option<(u32, u32, 
 /// reference coordinates (`[トリニティ, ゲヘナ, ミレニアム]`).
 pub fn detect_academy_cards(image: &RgbImage) -> Option<[RefArea; 3]> {
     let vp = Viewport::new(image.width(), image.height())?;
-    let header_px = ref_to_px(&vp, HEADER_BAR, Anchor::Middle)?;
+    let header_px = ref_to_px(&vp, HEADER_BAR, Anchor::Top)?;
     if area_share(image, header_px, is_header_navy) < HEADER_NAVY_MIN {
         return None;
     }
@@ -410,7 +421,7 @@ pub fn detect_academy_cards(image: &RgbImage) -> Option<[RefArea; 3]> {
     let mut refined = ACADEMY_CARDS;
     for (idx, card) in ACADEMY_CARDS.iter().enumerate() {
         let right_half = (1530.0, card.1 + 10.0, 1850.0, card.3 - 10.0);
-        let px = ref_to_px(&vp, right_half, Anchor::Middle)?;
+        let px = ref_to_px(&vp, right_half, Anchor::Top)?;
         let white = area_share(image, px, is_card_white);
         let dark = area_share(image, px, is_dark_ink);
         if white < 0.60 || !(0.015..=0.35).contains(&dark) {
@@ -424,7 +435,7 @@ pub fn detect_academy_cards(image: &RgbImage) -> Option<[RefArea; 3]> {
 
     // Verify separated gaps between cards 0-1 and 1-2.
     for gap_y in [(382.0, 391.0), (543.0, 553.0)] {
-        if let Some(gap_px) = ref_to_px(&vp, (1530.0, gap_y.0, 1850.0, gap_y.1), Anchor::Middle)
+        if let Some(gap_px) = ref_to_px(&vp, (1530.0, gap_y.0, 1850.0, gap_y.1), Anchor::Top)
             && area_share(image, gap_px, is_card_white) > 0.35
         {
             return None;
@@ -432,7 +443,7 @@ pub fn detect_academy_cards(image: &RgbImage) -> Option<[RefArea; 3]> {
     }
 
     // Verify there is no 4th white card immediately below Card 2.
-    if let Some(below_px) = ref_to_px(&vp, (1530.0, 725.0, 1850.0, 855.0), Anchor::Middle)
+    if let Some(below_px) = ref_to_px(&vp, (1530.0, 725.0, 1850.0, 855.0), Anchor::Top)
         && area_share(image, below_px, is_card_white) > 0.45
     {
         return None;
@@ -453,8 +464,8 @@ fn refine_card_bounds(
     let search_y0 = (nominal.1 - 12.0).max(0.0);
     let search_y1 = (nominal.3 + 12.0).min(1080.0);
     let (left, top, right, bottom) =
-        ref_to_px(vp, (1475.0, search_y0, 1525.0, search_y1), Anchor::Middle)?;
-    let (_, mid_y_f) = vp.point((0.0, f32::midpoint(nominal.1, nominal.3)), Anchor::Middle);
+        ref_to_px(vp, (1475.0, search_y0, 1525.0, search_y1), Anchor::Top)?;
+    let (_, mid_y_f) = vp.point((0.0, f32::midpoint(nominal.1, nominal.3)), Anchor::Top);
     let mid_y = (mid_y_f.round() as u32).clamp(top, bottom.saturating_sub(1));
     let row_w = (right - left) as f32;
     let is_white_row = |y: u32| -> bool {
@@ -481,16 +492,16 @@ fn refine_card_bounds(
         return None;
     }
     let (rx_start, _, rx_end, _) =
-        ref_to_px(vp, (1835.0, nominal.1, 1885.0, nominal.3), Anchor::Middle)?;
+        ref_to_px(vp, (1835.0, nominal.1, 1885.0, nominal.3), Anchor::Top)?;
     let probe_y = (top_px + 10).min(bot_px);
     let mut right_px = rx_start;
     while right_px + 1 < rx_end && is_card_white(image.get_pixel(right_px + 1, probe_y).0) {
         right_px += 1;
     }
 
-    let (_, ref_top) = vp.unproject((0.0, top_px as f32), Anchor::Middle);
+    let (_, ref_top) = vp.unproject((0.0, top_px as f32), Anchor::Top);
     let (ref_right, ref_bottom) =
-        vp.unproject((right_px as f32 + 1.0, bot_px as f32 + 1.0), Anchor::Middle);
+        vp.unproject((right_px as f32 + 1.0, bot_px as f32 + 1.0), Anchor::Top);
     let h = ref_bottom - ref_top;
     if !(110.0..=185.0).contains(&h) {
         return None;
@@ -517,10 +528,15 @@ pub(crate) fn detect_stage_buttons_in(
     vp: &Viewport,
     bounds: StageButtonBounds,
 ) -> Vec<RefArea> {
+    let y_max = if bounds.anchor == Anchor::Top {
+        vp.bottom_ref_in_top(bounds.y_max)
+    } else {
+        bounds.y_max
+    };
     let Some((sx0, sy0, sx1, sy1)) = ref_to_px(
         vp,
-        (bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max),
-        Anchor::Middle,
+        (bounds.x_min, bounds.y_min, bounds.x_max, y_max),
+        bounds.anchor,
     ) else {
         return Vec::new();
     };
@@ -668,8 +684,8 @@ fn validate_stage_button(
         return None;
     }
 
-    let (left, top) = vp.unproject((mid_l, py0 as f32), Anchor::Middle);
-    let (right, bottom) = vp.unproject((mid_r, py1 as f32), Anchor::Middle);
+    let (left, top) = vp.unproject((mid_l, py0 as f32), bounds.anchor);
+    let (right, bottom) = vp.unproject((mid_r, py1 as f32), bounds.anchor);
     Some((left, top, right, bottom))
 }
 
@@ -1135,6 +1151,7 @@ mod tests {
         let tall_h = (w as f32 * 3.0 / 4.0).round() as u32;
         let pad_y = (tall_h - h) / 2;
         let top_bar_h = (0.095 * h as f32).round() as u32;
+        let right_panel_x = (0.50 * w as f32).round() as u32;
         let mut out = RgbImage::new(w, tall_h);
         // Copy top bar to `Anchor::Top` (y = 0..top_bar_h).
         for y in 0..top_bar_h {
@@ -1142,10 +1159,13 @@ mod tests {
                 out.put_pixel(x, y, *frame_16x9.get_pixel(x, y));
             }
         }
-        // Copy vertically centered panel region (`Anchor::Middle`) at `pad_y + y`.
+        // Copy left academy card (`Anchor::Middle`) at `pad_y + y` and right panel (`Anchor::Top`).
         for y in top_bar_h..h {
-            for x in 0..w {
+            for x in 0..right_panel_x {
                 out.put_pixel(x, pad_y + y, *frame_16x9.get_pixel(x, y));
+            }
+            for x in right_panel_x..w {
+                out.put_pixel(x, y, *frame_16x9.get_pixel(x, y));
             }
         }
         out
@@ -1266,9 +1286,7 @@ mod tests {
         let marks = guide::for_scrimmage(&seen, &sample_schools());
         assert_eq!(
             marks,
-            vec![
-                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
-            ]
+            vec![Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)]
         );
 
         #[cfg(windows)]

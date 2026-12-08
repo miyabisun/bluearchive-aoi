@@ -56,7 +56,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.975),
-    anchor: Anchor::Middle,
+    anchor: Anchor::Top,
 };
 
 /// Conservative left edge (`x`) of the top-right location name across all 5 cards in
@@ -110,7 +110,14 @@ const MEAN_MAX: f32 = 30.0;
 
 /// Screen areas inspected by bounty recognition (used by fixture masking tools).
 pub fn areas() -> Vec<Area> {
-    vec![title::AREA, RIGHT_PANEL]
+    vec![
+        title::AREA,
+        RIGHT_PANEL,
+        Area {
+            anchor: Anchor::Bottom,
+            ..RIGHT_PANEL
+        },
+    ]
 }
 
 /// Reads the Bounty Location Select screen from a normalized frame, first verifying that the
@@ -233,7 +240,7 @@ fn area_share(
 }
 
 fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
-    let Some(header_px) = ref_to_px(vp, HEADER_BAR, Anchor::Middle) else {
+    let Some(header_px) = ref_to_px(vp, HEADER_BAR, Anchor::Top) else {
         return false;
     };
     area_share(image, header_px, is_header_navy) >= HEADER_NAVY_MIN
@@ -242,15 +249,16 @@ fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
 /// Scans the pure-white right margin column inside the scroll viewport to locate all visible
 /// white Location Select card strips ordered top-to-bottom.
 fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
+    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
     let Some((mx0, my0, mx1, my1)) = ref_to_px(
         vp,
         (
             WHITE_MARGIN_X.0,
             VIEWPORT_TOP,
             WHITE_MARGIN_X.1,
-            VIEWPORT_BOTTOM,
+            viewport_bottom,
         ),
-        Anchor::Middle,
+        Anchor::Top,
     ) else {
         return Vec::new();
     };
@@ -270,8 +278,8 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
     for (run_top, run_bot) in word::runs(white_rows) {
         let py0 = my0 + run_top as u32;
         let py1 = my0 + run_bot as u32 + 1;
-        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Middle);
-        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Middle);
+        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Top);
+        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Top);
         let h = bottom - top;
         if !(25.0..=195.0).contains(&h) {
             continue;
@@ -279,14 +287,14 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
 
         // Verify right half is white card background and left half contains artwork (not blank).
         let right_check = (1540.0, top + 6.0, 1850.0, (bottom - 4.0).max(top + 7.0));
-        let Some(right_px) = ref_to_px(vp, right_check, Anchor::Middle) else {
+        let Some(right_px) = ref_to_px(vp, right_check, Anchor::Top) else {
             continue;
         };
         if area_share(image, right_px, is_card_white) < 0.55 {
             continue;
         }
         let left_check = (995.0, top + 6.0, 1340.0, (bottom - 6.0).max(top + 7.0));
-        if let Some(left_px) = ref_to_px(vp, left_check, Anchor::Middle)
+        if let Some(left_px) = ref_to_px(vp, left_check, Anchor::Top)
             && area_share(image, left_px, is_card_white) > 0.65
         {
             continue;
@@ -303,17 +311,14 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
 }
 
 fn refine_card_right(image: &RgbImage, vp: &Viewport, top: f32, bottom: f32) -> Option<f32> {
-    let (rx_start, py0, rx_end, py1) = ref_to_px(
-        vp,
-        (1835.0, top + 4.0, 1885.0, bottom - 4.0),
-        Anchor::Middle,
-    )?;
+    let (rx_start, py0, rx_end, py1) =
+        ref_to_px(vp, (1835.0, top + 4.0, 1885.0, bottom - 4.0), Anchor::Top)?;
     let probe_y = u32::midpoint(py0, py1).min(image.height().saturating_sub(1));
     let mut right_px = rx_start;
     while right_px + 1 < rx_end && is_card_white(image.get_pixel(right_px + 1, probe_y).0) {
         right_px += 1;
     }
-    let (ref_right, _) = vp.unproject((right_px as f32 + 1.0, 0.0), Anchor::Middle);
+    let (ref_right, _) = vp.unproject((right_px as f32 + 1.0, 0.0), Anchor::Top);
     Some(ref_right)
 }
 
@@ -345,7 +350,7 @@ fn extract_title_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Option<(
     let rect = ref_to_px(
         vp,
         (TITLE_SEARCH_X.0, y0, TITLE_SEARCH_X.1, y1),
-        Anchor::Middle,
+        Anchor::Top,
     )?;
     let u = screen::unit(image.width(), image.height());
     let speck = (SPECK * u * u).round().max(1.0) as usize;
@@ -357,7 +362,7 @@ fn extract_title_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Option<(
     if !(28.0..=58.0).contains(&bh) || !(65.0..=260.0).contains(&bw) {
         return None;
     }
-    let (title_left_x, _) = vp.unproject((rect.0 as f32 + left as f32, 0.0), Anchor::Middle);
+    let (title_left_x, _) = vp.unproject((rect.0 as f32 + left as f32, 0.0), Anchor::Top);
     Some((ink, title_left_x))
 }
 
@@ -544,15 +549,12 @@ mod tests {
         let drawn_h = (vp.unit.round() as u32).min(target_h);
         let scaled = imageops::resize(src_16x9, drawn_w, drawn_h, imageops::FilterType::Triangle);
         let ox = (target_w - drawn_w) / 2;
-        let top_strip_h = (0.08 * vp.unit).round() as u32;
-        let mid_oy = (target_h - drawn_h) / 2;
         let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb([18, 28, 44]));
         for y in 0..drawn_h {
-            let dst_y = if y < top_strip_h { y } else { mid_oy + y };
-            if dst_y < target_h {
+            if y < target_h {
                 for x in 0..drawn_w {
                     if ox + x < target_w {
-                        canvas.put_pixel(ox + x, dst_y, *scaled.get_pixel(x, y));
+                        canvas.put_pixel(ox + x, y, *scaled.get_pixel(x, y));
                     }
                 }
             }
@@ -706,7 +708,7 @@ mod tests {
     #[cfg(windows)]
     fn count_changed_ref(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
         let vp = Viewport::new(base.width(), base.height()).expect("valid viewport");
-        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Middle).expect("valid area");
+        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Top).expect("valid area");
         let mut changed = 0usize;
         for y in y0..y1 {
             for x in x0..x1 {

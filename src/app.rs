@@ -1594,7 +1594,7 @@ mod tests {
                 core.overlay_marks(),
                 vec![
                     Mark::frame(btn_14, Shape::Slanted, Role::Urgent)
-                        .with_anchor(crate::screen::Anchor::Middle)
+                        .with_anchor(crate::screen::Anchor::Top)
                 ]
             );
         }

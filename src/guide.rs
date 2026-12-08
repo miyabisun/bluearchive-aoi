@@ -737,6 +737,14 @@ impl Viewport {
         let origin_y = anchor.origin(self.height, self.unit);
         ((px - origin_x) / self.scale, (py - origin_y) / self.scale)
     }
+
+    /// Converts a bottom-anchored reference Y coordinate into `Anchor::Top` reference space
+    /// (unchanged on 16:9, expanded downward on taller 4:3 surfaces).
+    #[inline]
+    pub fn bottom_ref_in_top(&self, bottom_ref_y: f32) -> f32 {
+        let (_, py) = self.point((0.0, bottom_ref_y), Anchor::Bottom);
+        self.unproject((0.0, py), Anchor::Top).1
+    }
 }
 
 /// Screen name reported by `title::read` / `shop::told` for the normal items shop.
@@ -1188,8 +1196,7 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                 };
                 if school.first && has_tickets {
                     marks.push(
-                        Mark::frame(*card, Shape::Rounded, Role::Urgent)
-                            .with_anchor(Anchor::Middle),
+                        Mark::frame(*card, Shape::Rounded, Role::Urgent).with_anchor(Anchor::Top),
                     );
                 }
                 marks.push(
@@ -1200,7 +1207,7 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                         role,
                         cells.students,
                     )
-                    .with_anchor(Anchor::Middle),
+                    .with_anchor(Anchor::Top),
                 );
             }
             marks
@@ -1209,7 +1216,7 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
             if has_tickets {
                 vec![
                     Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
-                        .with_anchor(Anchor::Middle),
+                        .with_anchor(Anchor::Top),
                 ]
             } else {
                 Vec::new()
@@ -1266,14 +1273,13 @@ pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec
                         icon,
                         row.students.clone(),
                     )
-                    .with_anchor(Anchor::Middle)
+                    .with_anchor(Anchor::Top)
                 })
                 .collect()
         }
         CommissionScreen::StageSelect { stage_14_enter } => match stage_14_enter {
             Some(enter_button) => vec![
-                Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
-                    .with_anchor(Anchor::Middle),
+                Mark::frame(*enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top),
             ],
             None => Vec::new(),
         },
@@ -1902,13 +1908,12 @@ pub fn for_bounty(seen: &BountySeen, bounties: &[BountyRow]) -> Vec<Mark> {
         if width < BOUNTY_TABLE_MIN_WIDTH
             || top < card.area.1 + BOUNTY_TABLE_TOP_MIN_INSET
             || top < bounty::VIEWPORT_TOP
-            || bottom > bounty::VIEWPORT_BOTTOM
         {
             continue;
         }
         marks.push(
             Mark::stock_table((left, bottom), width, Role::Recommend, rows)
-                .with_anchor(Anchor::Middle),
+                .with_anchor(Anchor::Top),
         );
     }
     marks
@@ -1981,8 +1986,7 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
         let max_right = (schedule::REWARD_DIVIDER_X - SCHEDULE_TABLE_INSET_X)
             .min(card.area.2 - SCHEDULE_TABLE_INSET_X);
         let width = (max_right - left).min(SCHEDULE_TABLE_WIDTH);
-        if width < SCHEDULE_TABLE_MIN_WIDTH || top < safe_top || bottom > schedule::VIEWPORT_BOTTOM
-        {
+        if width < SCHEDULE_TABLE_MIN_WIDTH || top < safe_top {
             continue;
         }
         marks.push(
@@ -1993,7 +1997,7 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
                 view::SCHEDULE_TIERS.start,
                 rows,
             )
-            .with_anchor(Anchor::Middle),
+            .with_anchor(Anchor::Top),
         );
     }
     marks
@@ -3137,7 +3141,7 @@ mod tests {
                 area,
                 shape: Shape::Rounded,
                 role: Role::Urgent,
-                anchor: Anchor::Middle,
+                anchor: Anchor::Top,
                 ..
             } if area == cards[0]
         ));
@@ -3268,9 +3272,7 @@ mod tests {
         );
         assert_eq!(
             with_tickets,
-            vec![
-                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
-            ]
+            vec![Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)]
         );
         for tickets in [Some(0), None] {
             let marks = for_scrimmage(
@@ -3383,9 +3385,7 @@ mod tests {
         );
         assert_eq!(
             visible,
-            vec![
-                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
-            ]
+            vec![Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)]
         );
 
         let scrolled_out = for_commission(
@@ -4077,7 +4077,7 @@ mod tests {
         else {
             panic!("expected StockTable for ハイウェイ");
         };
-        assert_eq!(*ha, Anchor::Middle);
+        assert_eq!(*ha, Anchor::Top);
         assert_eq!(hrows.len(), 4);
         assert!(hl + hw <= 1608.0 - BOUNTY_TITLE_CLEARANCE_X);
         assert!(hb - stock_table_ref_height(hrows.len()) >= 233.0 + BOUNTY_TABLE_TOP_MIN_INSET);
@@ -4274,7 +4274,7 @@ mod tests {
         else {
             panic!("expected StockTable for ゲヘナ");
         };
-        assert_eq!(*anchor, Anchor::Middle);
+        assert_eq!(*anchor, Anchor::Top);
         assert_eq!(*tier_start, 1, "schedule tables start at 中級 (tier 1)");
         assert_eq!(rows.len(), 2, "row 1 = BD, row 2 = tech notes");
         assert_eq!(
