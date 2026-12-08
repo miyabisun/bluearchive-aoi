@@ -737,15 +737,6 @@ impl Viewport {
         let origin_y = anchor.origin(self.height, self.unit);
         ((px - origin_x) / self.scale, (py - origin_y) / self.scale)
     }
-
-    /// Converts a bottom-anchored reference Y coordinate (such as a stretched right-panel
-    /// scroll viewport's bottom edge measured at 16:9) into `Anchor::Top` reference space for
-    /// this surface. Equals `bottom_ref_y` on 16:9 and expands downward on taller 4:3 windows.
-    #[inline]
-    pub fn bottom_ref_in_top(&self, bottom_ref_y: f32) -> f32 {
-        let (_, py) = self.point((0.0, bottom_ref_y), Anchor::Bottom);
-        self.unproject((0.0, py), Anchor::Top).1
-    }
 }
 
 /// Screen name reported by `title::read` / `shop::told` for the normal items shop.
@@ -1197,7 +1188,8 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                 };
                 if school.first && has_tickets {
                     marks.push(
-                        Mark::frame(*card, Shape::Rounded, Role::Urgent).with_anchor(Anchor::Top),
+                        Mark::frame(*card, Shape::Rounded, Role::Urgent)
+                            .with_anchor(Anchor::Middle),
                     );
                 }
                 marks.push(
@@ -1208,7 +1200,7 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
                         role,
                         cells.students,
                     )
-                    .with_anchor(Anchor::Top),
+                    .with_anchor(Anchor::Middle),
                 );
             }
             marks
@@ -1217,7 +1209,7 @@ pub fn for_scrimmage(seen: &ScrimmageSeen, schools: &[SchoolRow]) -> Vec<Mark> {
             if has_tickets {
                 vec![
                     Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
-                        .with_anchor(Anchor::Top),
+                        .with_anchor(Anchor::Middle),
                 ]
             } else {
                 Vec::new()
@@ -1274,13 +1266,14 @@ pub fn for_commission(seen: &CommissionSeen, commissions: &CommissionRow) -> Vec
                         icon,
                         row.students.clone(),
                     )
-                    .with_anchor(Anchor::Top)
+                    .with_anchor(Anchor::Middle)
                 })
                 .collect()
         }
         CommissionScreen::StageSelect { stage_14_enter } => match stage_14_enter {
             Some(enter_button) => vec![
-                Mark::frame(*enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top),
+                Mark::frame(*enter_button, Shape::Slanted, Role::Urgent)
+                    .with_anchor(Anchor::Middle),
             ],
             None => Vec::new(),
         },
@@ -1812,7 +1805,7 @@ fn mission_reached_arrow(
 }
 
 /// Bottom-left placement budget for a 指名手配 (Bounty) Location Select material stock table
-/// in 1920x1080 reference coordinates (`Anchor::Top`).
+/// in 1920x1080 reference coordinates (`Anchor::Middle`).
 const BOUNTY_TABLE_INSET_X: f32 = 8.0;
 const BOUNTY_TABLE_INSET_Y: f32 = 6.0;
 const BOUNTY_TABLE_TOP_MIN_INSET: f32 = 4.0;
@@ -1909,20 +1902,20 @@ pub fn for_bounty(seen: &BountySeen, bounties: &[BountyRow]) -> Vec<Mark> {
         if width < BOUNTY_TABLE_MIN_WIDTH
             || top < card.area.1 + BOUNTY_TABLE_TOP_MIN_INSET
             || top < bounty::VIEWPORT_TOP
-            || bottom > seen.viewport_bottom
+            || bottom > bounty::VIEWPORT_BOTTOM
         {
             continue;
         }
         marks.push(
             Mark::stock_table((left, bottom), width, Role::Recommend, rows)
-                .with_anchor(Anchor::Top),
+                .with_anchor(Anchor::Middle),
         );
     }
     marks
 }
 
 /// Bottom-left placement budget for a スケジュール (Schedule) Location Select BD / tech note
-/// stock table in 1920x1080 reference coordinates (`Anchor::Top`).
+/// stock table in 1920x1080 reference coordinates (`Anchor::Middle`).
 const SCHEDULE_TABLE_INSET_X: f32 = 8.0;
 const SCHEDULE_TABLE_INSET_Y: f32 = 6.0;
 const SCHEDULE_TABLE_TOP_MIN_INSET: f32 = 4.0;
@@ -1975,8 +1968,8 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
         let bottom = card.area.3 - SCHEDULE_TABLE_INSET_Y;
         let top = bottom - panel_h;
 
-        let top_clipped =
-            card.area.1 <= schedule::VIEWPORT_TOP + 6.0 && card.area.3 < seen.viewport_bottom - 4.0;
+        let top_clipped = card.area.1 <= schedule::VIEWPORT_TOP + 6.0
+            && card.area.3 < schedule::VIEWPORT_BOTTOM - 4.0;
         let true_top = if top_clipped {
             card.area.3 - schedule::NOMINAL_CARD_H
         } else {
@@ -1988,7 +1981,8 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
         let max_right = (schedule::REWARD_DIVIDER_X - SCHEDULE_TABLE_INSET_X)
             .min(card.area.2 - SCHEDULE_TABLE_INSET_X);
         let width = (max_right - left).min(SCHEDULE_TABLE_WIDTH);
-        if width < SCHEDULE_TABLE_MIN_WIDTH || top < safe_top || bottom > seen.viewport_bottom {
+        if width < SCHEDULE_TABLE_MIN_WIDTH || top < safe_top || bottom > schedule::VIEWPORT_BOTTOM
+        {
             continue;
         }
         marks.push(
@@ -1999,7 +1993,7 @@ pub fn for_schedule(seen: &ScheduleSeen, schools: &[SchoolMaterials]) -> Vec<Mar
                 view::SCHEDULE_TIERS.start,
                 rows,
             )
-            .with_anchor(Anchor::Top),
+            .with_anchor(Anchor::Middle),
         );
     }
     marks
@@ -3143,7 +3137,7 @@ mod tests {
                 area,
                 shape: Shape::Rounded,
                 role: Role::Urgent,
-                anchor: Anchor::Top,
+                anchor: Anchor::Middle,
                 ..
             } if area == cards[0]
         ));
@@ -3274,7 +3268,9 @@ mod tests {
         );
         assert_eq!(
             with_tickets,
-            vec![Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)]
+            vec![
+                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
+            ]
         );
         for tickets in [Some(0), None] {
             let marks = for_scrimmage(
@@ -3387,7 +3383,9 @@ mod tests {
         );
         assert_eq!(
             visible,
-            vec![Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)]
+            vec![
+                Mark::frame(enter_button, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Middle)
+            ]
         );
 
         let scrolled_out = for_commission(
@@ -4064,7 +4062,6 @@ mod tests {
                     title_left_x: 1735.0,
                 },
             ],
-            viewport_bottom: bounty::VIEWPORT_BOTTOM,
         };
         let marks = for_bounty(&seen, &bounties);
         assert_eq!(marks.len(), 2, "clipped 屋敷 sliver must be skipped");
@@ -4080,7 +4077,7 @@ mod tests {
         else {
             panic!("expected StockTable for ハイウェイ");
         };
-        assert_eq!(*ha, Anchor::Top);
+        assert_eq!(*ha, Anchor::Middle);
         assert_eq!(hrows.len(), 4);
         assert!(hl + hw <= 1608.0 - BOUNTY_TITLE_CLEARANCE_X);
         assert!(hb - stock_table_ref_height(hrows.len()) >= 233.0 + BOUNTY_TABLE_TOP_MIN_INSET);
@@ -4109,7 +4106,6 @@ mod tests {
                 area: (983.5, 233.0, 1860.5, 404.5),
                 title_left_x: 1608.0,
             }],
-            viewport_bottom: bounty::VIEWPORT_BOTTOM,
         };
         let marks = for_bounty(&seen, &bounties);
         let Mark::StockTable { rows, .. } = &marks[0] else {
@@ -4259,7 +4255,6 @@ mod tests {
                     area: (978.0, 960.0, 1850.0, 1028.0),
                 },
             ],
-            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         };
         let marks = for_schedule(&seen, &schools);
         assert_eq!(
@@ -4279,7 +4274,7 @@ mod tests {
         else {
             panic!("expected StockTable for ゲヘナ");
         };
-        assert_eq!(*anchor, Anchor::Top);
+        assert_eq!(*anchor, Anchor::Middle);
         assert_eq!(*tier_start, 1, "schedule tables start at 中級 (tier 1)");
         assert_eq!(rows.len(), 2, "row 1 = BD, row 2 = tech notes");
         assert_eq!(
@@ -4305,7 +4300,6 @@ mod tests {
                 school: Some("ゲヘナ"),
                 area: (978.0, 526.0, 1850.0, 674.5),
             }],
-            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         };
         let marks = for_schedule(&seen, &schools);
         let Mark::StockTable { rows, .. } = &marks[0] else {
@@ -4348,7 +4342,6 @@ mod tests {
                 school: Some("ゲヘナ"),
                 area: (978.0, 205.0, 1850.0, 293.5),
             }],
-            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         };
         let marks = for_schedule(&seen, &schools);
         assert_eq!(
@@ -4364,27 +4357,8 @@ mod tests {
                 school: Some("ゲヘナ"),
                 area: (978.0, 205.0, 1850.0, 255.0),
             }],
-            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         };
         assert_eq!(for_schedule(&tight, &schools), Vec::new());
-
-        // On 4:3 (1280x960), the right panel stretches to `viewport_bottom = 1390.0`, so
-        // lower cards past 1080p (such as card 6 at y = 1162.5..1311.0) still emit tables.
-        let stretched_4x3 = ScheduleSeen {
-            cards: vec![schedule::ScheduleCard {
-                index: 6,
-                name: "レッドウィンター連邦学園",
-                school: Some("ゲヘナ"),
-                area: (978.0, 1162.5, 1850.0, 1311.0),
-            }],
-            viewport_bottom: 1390.0,
-        };
-        let marks_4x3 = for_schedule(&stretched_4x3, &schools);
-        assert_eq!(
-            marks_4x3.len(),
-            1,
-            "4:3 stretched schedule viewport must keep cards below y=1080"
-        );
     }
 
     fn sample_skill_boxes() -> Vec<SkillBoxes> {

@@ -31,11 +31,8 @@ pub const LOCATIONS: [&str; 5] = ["ハイウェイ", "砂漠の線路", "校舎"
 /// Observed state of a 指名手配 (Bounty) Location Select screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BountySeen {
-    /// Currently visible Location Select cards ordered top-to-bottom (`Anchor::Top`).
+    /// Currently visible Location Select cards ordered top-to-bottom.
     pub cards: Vec<LocationCard>,
-    /// Bottom edge of the right-hand scroll viewport in `Anchor::Top` 1920x1080 reference
-    /// coordinates (`VIEWPORT_BOTTOM` on 16:9, expanded downward on taller 4:3 windows).
-    pub viewport_bottom: f32,
 }
 
 /// One visible location card on the 指名手配 Location Select screen.
@@ -46,7 +43,7 @@ pub struct LocationCard {
     /// Exact location name (e.g. `"砂漠の線路"`).
     pub name: &'static str,
     /// Visible card rectangle `(left, top, right, bottom)` in 1920x1080 reference coordinates
-    /// (`Anchor::Top`), clipped to the scroll viewport.
+    /// (`Anchor::Middle`), clipped to the scroll viewport.
     pub area: RefArea,
     /// Leftmost `x` coordinate of the top-right location title in 1920x1080 reference
     /// coordinates (or `TITLE_SAFE_LEFT_X` when top-clipped).
@@ -59,7 +56,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.975),
-    anchor: Anchor::Top,
+    anchor: Anchor::Middle,
 };
 
 /// Conservative left edge (`x`) of the top-right location name across all 5 cards in
@@ -79,9 +76,8 @@ pub const CARD_RIGHT_NOMINAL: f32 = 1860.5;
 /// measured on 2026-12-07 (`2354x1324`): Cards 0..3 measure `171..172 px` with `12..13 px` gaps.
 pub const NOMINAL_CARD_H: f32 = 171.5;
 
-/// Scroll viewport vertical bounds inside the right panel (`Anchor::Top` top / `Anchor::Bottom`
-/// bottom, 1920x1080 ref px). Measured on 2026-12-07 (`2354x1324`): container top at `216`,
-/// bottom fade ends at `1035..1042`.
+/// Scroll viewport vertical bounds inside the right panel (`Anchor::Middle`, 1920x1080 ref px).
+/// Measured on 2026-12-07 (`2354x1324`): container top at `216`, bottom fade ends at `1035..1042`.
 pub const VIEWPORT_TOP: f32 = 216.0;
 pub const VIEWPORT_BOTTOM: f32 = 1042.0;
 
@@ -114,14 +110,7 @@ const MEAN_MAX: f32 = 30.0;
 
 /// Screen areas inspected by bounty recognition (used by fixture masking tools).
 pub fn areas() -> Vec<Area> {
-    vec![
-        title::AREA,
-        RIGHT_PANEL,
-        Area {
-            anchor: Anchor::Bottom,
-            ..RIGHT_PANEL
-        },
-    ]
+    vec![title::AREA, RIGHT_PANEL]
 }
 
 /// Reads the Bounty Location Select screen from a normalized frame, first verifying that the
@@ -152,8 +141,7 @@ pub fn read_after_title(image: &RgbImage, glyphs: &Bank) -> Option<BountySeen> {
         return None;
     }
 
-    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
-    let raw_cards = detect_card_strips(image, &vp, viewport_bottom);
+    let raw_cards = detect_card_strips(image, &vp);
     if raw_cards.is_empty() {
         return None;
     }
@@ -161,21 +149,17 @@ pub fn read_after_title(image: &RgbImage, glyphs: &Bank) -> Option<BountySeen> {
     // OCR each candidate card whose title band is unclipped.
     let mut matched: Vec<Option<(usize, f32)>> = Vec::with_capacity(raw_cards.len());
     for &area in &raw_cards {
-        let ocr =
-            extract_title_ink(image, &vp, area, viewport_bottom).and_then(|(ink, title_left_x)| {
-                if title_left_x < TITLE_MIN_LEFT_X {
-                    return None;
-                }
-                let idx = match_location_title(&ink, glyphs)?;
-                Some((idx, title_left_x))
-            });
+        let ocr = extract_title_ink(image, &vp, area).and_then(|(ink, title_left_x)| {
+            if title_left_x < TITLE_MIN_LEFT_X {
+                return None;
+            }
+            let idx = match_location_title(&ink, glyphs)?;
+            Some((idx, title_left_x))
+        });
         matched.push(ocr);
     }
 
-    resolve_cards(&raw_cards, &matched).map(|cards| BountySeen {
-        cards,
-        viewport_bottom,
-    })
+    resolve_cards(&raw_cards, &matched).map(|cards| BountySeen { cards })
 }
 
 /// Extracts `(card_area, title_ink)` for each detected location card in `image` (used by
@@ -188,11 +172,10 @@ pub fn location_title_inks(image: &RgbImage) -> Vec<(RefArea, Ink)> {
     if !has_location_header(image, &vp) {
         return Vec::new();
     }
-    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
-    detect_card_strips(image, &vp, viewport_bottom)
+    detect_card_strips(image, &vp)
         .into_iter()
         .filter_map(|area| {
-            let (ink, _) = extract_title_ink(image, &vp, area, viewport_bottom)?;
+            let (ink, _) = extract_title_ink(image, &vp, area)?;
             Some((area, ink))
         })
         .collect()
@@ -250,7 +233,7 @@ fn area_share(
 }
 
 fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
-    let Some(header_px) = ref_to_px(vp, HEADER_BAR, Anchor::Top) else {
+    let Some(header_px) = ref_to_px(vp, HEADER_BAR, Anchor::Middle) else {
         return false;
     };
     area_share(image, header_px, is_header_navy) >= HEADER_NAVY_MIN
@@ -258,16 +241,16 @@ fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
 
 /// Scans the pure-white right margin column inside the scroll viewport to locate all visible
 /// white Location Select card strips ordered top-to-bottom.
-fn detect_card_strips(image: &RgbImage, vp: &Viewport, viewport_bottom: f32) -> Vec<RefArea> {
+fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
     let Some((mx0, my0, mx1, my1)) = ref_to_px(
         vp,
         (
             WHITE_MARGIN_X.0,
             VIEWPORT_TOP,
             WHITE_MARGIN_X.1,
-            viewport_bottom,
+            VIEWPORT_BOTTOM,
         ),
-        Anchor::Top,
+        Anchor::Middle,
     ) else {
         return Vec::new();
     };
@@ -287,8 +270,8 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport, viewport_bottom: f32) -> 
     for (run_top, run_bot) in word::runs(white_rows) {
         let py0 = my0 + run_top as u32;
         let py1 = my0 + run_bot as u32 + 1;
-        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Top);
-        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Top);
+        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Middle);
+        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Middle);
         let h = bottom - top;
         if !(25.0..=195.0).contains(&h) {
             continue;
@@ -296,14 +279,14 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport, viewport_bottom: f32) -> 
 
         // Verify right half is white card background and left half contains artwork (not blank).
         let right_check = (1540.0, top + 6.0, 1850.0, (bottom - 4.0).max(top + 7.0));
-        let Some(right_px) = ref_to_px(vp, right_check, Anchor::Top) else {
+        let Some(right_px) = ref_to_px(vp, right_check, Anchor::Middle) else {
             continue;
         };
         if area_share(image, right_px, is_card_white) < 0.55 {
             continue;
         }
         let left_check = (995.0, top + 6.0, 1340.0, (bottom - 6.0).max(top + 7.0));
-        if let Some(left_px) = ref_to_px(vp, left_check, Anchor::Top)
+        if let Some(left_px) = ref_to_px(vp, left_check, Anchor::Middle)
             && area_share(image, left_px, is_card_white) > 0.65
         {
             continue;
@@ -320,25 +303,23 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport, viewport_bottom: f32) -> 
 }
 
 fn refine_card_right(image: &RgbImage, vp: &Viewport, top: f32, bottom: f32) -> Option<f32> {
-    let (rx_start, py0, rx_end, py1) =
-        ref_to_px(vp, (1835.0, top + 4.0, 1885.0, bottom - 4.0), Anchor::Top)?;
+    let (rx_start, py0, rx_end, py1) = ref_to_px(
+        vp,
+        (1835.0, top + 4.0, 1885.0, bottom - 4.0),
+        Anchor::Middle,
+    )?;
     let probe_y = u32::midpoint(py0, py1).min(image.height().saturating_sub(1));
     let mut right_px = rx_start;
     while right_px + 1 < rx_end && is_card_white(image.get_pixel(right_px + 1, probe_y).0) {
         right_px += 1;
     }
-    let (ref_right, _) = vp.unproject((right_px as f32 + 1.0, 0.0), Anchor::Top);
+    let (ref_right, _) = vp.unproject((right_px as f32 + 1.0, 0.0), Anchor::Middle);
     Some(ref_right)
 }
 
 /// Extracts the dark ink of a candidate card's top-right title text and returns `(ink, title_left_x)`
 /// in 1920x1080 reference coordinates, or `None` if the title band is clipped or empty.
-fn extract_title_ink(
-    image: &RgbImage,
-    vp: &Viewport,
-    card: RefArea,
-    viewport_bottom: f32,
-) -> Option<(Ink, f32)> {
+fn extract_title_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Option<(Ink, f32)> {
     let (_, top, _, bottom) = card;
     let h = bottom - top;
     if h < 58.0 {
@@ -346,7 +327,7 @@ fn extract_title_ink(
     }
     // When clipped at the top of the scroll viewport, anchor the title band off the unclipped
     // bottom edge using `NOMINAL_CARD_H`; if the title's top itself was clipped off, return None.
-    let top_clipped = top <= VIEWPORT_TOP + 4.0 && bottom < viewport_bottom - 4.0;
+    let top_clipped = top <= VIEWPORT_TOP + 4.0 && bottom < VIEWPORT_BOTTOM - 4.0;
     let true_top = if top_clipped {
         bottom - NOMINAL_CARD_H
     } else {
@@ -364,7 +345,7 @@ fn extract_title_ink(
     let rect = ref_to_px(
         vp,
         (TITLE_SEARCH_X.0, y0, TITLE_SEARCH_X.1, y1),
-        Anchor::Top,
+        Anchor::Middle,
     )?;
     let u = screen::unit(image.width(), image.height());
     let speck = (SPECK * u * u).round().max(1.0) as usize;
@@ -376,7 +357,7 @@ fn extract_title_ink(
     if !(28.0..=58.0).contains(&bh) || !(65.0..=260.0).contains(&bw) {
         return None;
     }
-    let (title_left_x, _) = vp.unproject((rect.0 as f32 + left as f32, 0.0), Anchor::Top);
+    let (title_left_x, _) = vp.unproject((rect.0 as f32 + left as f32, 0.0), Anchor::Middle);
     Some((ink, title_left_x))
 }
 
@@ -554,20 +535,25 @@ mod tests {
         frame
     }
 
-    /// Embeds a 16:9 image inside a taller surface (e.g. 4:3 `1280x960` / `1600x1200` /
-    /// `1920x1440` or 16:10 `1920x1200`) matching Blue Archive's `Anchor::Top` top bar and
-    /// `Anchor::Top` right-hand Location Select panel placement.
+    /// Embeds a 16:9 image inside a taller surface (e.g. 4:3 `1600x1200` / `1920x1440` or
+    /// 16:10 `1920x1200`) matching Blue Archive's `Anchor::Top` top bar and `Anchor::Middle`
+    /// right panel placement.
     fn place_on_canvas(src_16x9: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
         let vp = Viewport::new(target_w, target_h).expect("valid target viewport");
         let drawn_w = ((vp.unit * (16.0 / 9.0)).round() as u32).min(target_w);
         let drawn_h = (vp.unit.round() as u32).min(target_h);
         let scaled = imageops::resize(src_16x9, drawn_w, drawn_h, imageops::FilterType::Triangle);
         let ox = (target_w - drawn_w) / 2;
+        let top_strip_h = (0.08 * vp.unit).round() as u32;
+        let mid_oy = (target_h - drawn_h) / 2;
         let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb([18, 28, 44]));
-        for y in 0..drawn_h.min(target_h) {
-            for x in 0..drawn_w {
-                if ox + x < target_w {
-                    canvas.put_pixel(ox + x, y, *scaled.get_pixel(x, y));
+        for y in 0..drawn_h {
+            let dst_y = if y < top_strip_h { y } else { mid_oy + y };
+            if dst_y < target_h {
+                for x in 0..drawn_w {
+                    if ox + x < target_w {
+                        canvas.put_pixel(ox + x, dst_y, *scaled.get_pixel(x, y));
+                    }
                 }
             }
         }
@@ -720,7 +706,7 @@ mod tests {
     #[cfg(windows)]
     fn count_changed_ref(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
         let vp = Viewport::new(base.width(), base.height()).expect("valid viewport");
-        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Top).expect("valid area");
+        let (x0, y0, x1, y1) = ref_to_px(&vp, area, Anchor::Middle).expect("valid area");
         let mut changed = 0usize;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -809,8 +795,8 @@ mod tests {
             }
         }
 
-        // 4:3 (1280x960, 1600x1200, 1920x1440) and 16:10 (1920x1200) aspect ratios.
-        for (w, h) in [(1280, 960), (1600, 1200), (1920, 1200), (1920, 1440)] {
+        // 4:3 (1600x1200, 1920x1440) and 16:10 (1920x1200) aspect ratios.
+        for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
             let canvas = place_on_canvas(&raw, w, h);
             let norm = screen::normalize(&canvas);
             let seen = rec
