@@ -1594,7 +1594,7 @@ mod tests {
                 core.overlay_marks(),
                 vec![
                     Mark::frame(btn_14, Shape::Slanted, Role::Urgent)
-                        .with_anchor(crate::screen::Anchor::Middle)
+                        .with_anchor(crate::screen::Anchor::Top)
                 ]
             );
         }
@@ -1885,6 +1885,7 @@ mod tests {
                     title_left_x: 1609.0,
                 },
             ],
+            viewport_bottom: bounty::VIEWPORT_BOTTOM,
         };
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Bounty(Some(seen_top))));
         assert!(
@@ -1915,6 +1916,7 @@ mod tests {
                 area: (983.5, 846.0, 1860.5, 1018.0),
                 title_left_x: 1735.0,
             }],
+            viewport_bottom: bounty::VIEWPORT_BOTTOM,
         }));
         if cfg!(windows) {
             assert_eq!(core.overlay_marks().len(), 1);
@@ -1966,6 +1968,7 @@ mod tests {
                     area: (978.0, 685.0, 1850.0, 833.5),
                 },
             ],
+            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         };
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Schedule(Some(seen))));
         assert!(
@@ -2034,6 +2037,7 @@ mod tests {
                 school: Some("ゲヘナ"),
                 area: (978.0, 526.0, 1850.0, 674.5),
             }],
+            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         }));
         if cfg!(windows) {
             assert_eq!(core.overlay_marks().len(), 1);
@@ -2063,6 +2067,7 @@ mod tests {
                 school: Some("トリニティ"),
                 area: (978.0, 368.0, 1850.0, 516.5),
             }],
+            viewport_bottom: schedule::VIEWPORT_BOTTOM,
         }));
         if cfg!(windows) {
             assert_eq!(core.overlay_marks().len(), 1);

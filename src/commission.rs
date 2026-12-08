@@ -68,7 +68,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.960),
-    anchor: Anchor::Middle,
+    anchor: Anchor::Top,
 };
 
 /// Reference 1920x1080 rectangles of the 2 Request Select cards, measured directly on
@@ -96,7 +96,14 @@ const NOMINAL_BUTTON_H: f32 = 116.7;
 
 /// Screen areas inspected by special commission recognition (used by fixture masking tools).
 pub fn areas() -> Vec<Area> {
-    vec![title::AREA, RIGHT_PANEL]
+    vec![
+        title::AREA,
+        RIGHT_PANEL,
+        Area {
+            anchor: Anchor::Bottom,
+            ..RIGHT_PANEL
+        },
+    ]
 }
 
 /// Reads the Special Commission sub-screen from a normalized frame, first verifying that
@@ -197,7 +204,7 @@ fn ref_to_px(vp: &Viewport, area: RefArea, anchor: Anchor) -> Option<(u32, u32, 
 /// reference coordinates (`[拠点防衛, クレジット回収]`).
 pub fn detect_request_cards(image: &RgbImage) -> Option<([RefArea; 2], [RefArea; 2])> {
     let vp = Viewport::new(image.width(), image.height())?;
-    let header_px = ref_to_px(&vp, HEADER_BAR, Anchor::Middle)?;
+    let header_px = ref_to_px(&vp, HEADER_BAR, Anchor::Top)?;
     if area_share(image, header_px, is_header_navy) < HEADER_NAVY_MIN {
         return None;
     }
@@ -208,7 +215,7 @@ pub fn detect_request_cards(image: &RgbImage) -> Option<([RefArea; 2], [RefArea;
     for (idx, card) in REQUEST_CARDS.iter().enumerate() {
         // Right text half: white card with dark Japanese title and subtitle text.
         let right_half = (1520.0, card.1 + 10.0, 1850.0, card.3 - 10.0);
-        let right_px = ref_to_px(&vp, right_half, Anchor::Middle)?;
+        let right_px = ref_to_px(&vp, right_half, Anchor::Top)?;
         let white = area_share(image, right_px, is_card_white);
         let dark = area_share(image, right_px, is_dark_ink);
         if white < 0.60 || !(0.015..=0.35).contains(&dark) {
@@ -217,7 +224,7 @@ pub fn detect_request_cards(image: &RgbImage) -> Option<([RefArea; 2], [RefArea;
 
         // Left illustration half: contains dark/coloured stage artwork, never mostly white.
         let left_half = (995.0, card.1 + 10.0, 1350.0, card.3 - 10.0);
-        let left_px = ref_to_px(&vp, left_half, Anchor::Middle)?;
+        let left_px = ref_to_px(&vp, left_half, Anchor::Top)?;
         if area_share(image, left_px, is_card_white) > 0.50 {
             return None;
         }
@@ -232,14 +239,14 @@ pub fn detect_request_cards(image: &RgbImage) -> Option<([RefArea; 2], [RefArea;
     }
 
     // Verify clean inter-card gap between Card 0 (拠点防衛) and Card 1 (クレジット回収).
-    if let Some(gap_px) = ref_to_px(&vp, (1520.0, 383.0, 1850.0, 392.0), Anchor::Middle)
+    if let Some(gap_px) = ref_to_px(&vp, (1520.0, 383.0, 1850.0, 392.0), Anchor::Top)
         && area_share(image, gap_px, is_card_white) > 0.35
     {
         return None;
     }
 
     // Verify there is NO 3rd white card below Card 1 (rejects 3-card Scrimmage and 5-card Bounty).
-    if let Some(below_px) = ref_to_px(&vp, (1520.0, 560.0, 1850.0, 700.0), Anchor::Middle)
+    if let Some(below_px) = ref_to_px(&vp, (1520.0, 560.0, 1850.0, 700.0), Anchor::Top)
         && area_share(image, below_px, is_card_white) > 0.45
     {
         return None;
@@ -259,8 +266,8 @@ fn refine_card_bounds(
     let search_y0 = (nominal.1 - 12.0).max(0.0);
     let search_y1 = (nominal.3 + 12.0).min(1080.0);
     let (left, top, right, bottom) =
-        ref_to_px(vp, (1445.0, search_y0, 1505.0, search_y1), Anchor::Middle)?;
-    let (_, mid_y_f) = vp.point((0.0, f32::midpoint(nominal.1, nominal.3)), Anchor::Middle);
+        ref_to_px(vp, (1445.0, search_y0, 1505.0, search_y1), Anchor::Top)?;
+    let (_, mid_y_f) = vp.point((0.0, f32::midpoint(nominal.1, nominal.3)), Anchor::Top);
     let mid_y = (mid_y_f.round() as u32).clamp(top, bottom.saturating_sub(1));
     let row_w = (right - left) as f32;
     let is_white_row = |y: u32| -> bool {
@@ -287,16 +294,16 @@ fn refine_card_bounds(
         return None;
     }
     let (rx_start, _, rx_end, _) =
-        ref_to_px(vp, (1835.0, nominal.1, 1885.0, nominal.3), Anchor::Middle)?;
+        ref_to_px(vp, (1835.0, nominal.1, 1885.0, nominal.3), Anchor::Top)?;
     let probe_y = (top_px + 10).min(bot_px);
     let mut right_px = rx_start;
     while right_px + 1 < rx_end && is_card_white(image.get_pixel(right_px + 1, probe_y).0) {
         right_px += 1;
     }
 
-    let (_, ref_top) = vp.unproject((0.0, top_px as f32), Anchor::Middle);
+    let (_, ref_top) = vp.unproject((0.0, top_px as f32), Anchor::Top);
     let (ref_right, ref_bottom) =
-        vp.unproject((right_px as f32 + 1.0, bot_px as f32 + 1.0), Anchor::Middle);
+        vp.unproject((right_px as f32 + 1.0, bot_px as f32 + 1.0), Anchor::Top);
     let h = ref_bottom - ref_top;
     if !(110.0..=185.0).contains(&h) {
         return None;
@@ -316,7 +323,7 @@ fn refine_illustration_right(
     let (x_min, py0, x_max, py1) = ref_to_px(
         vp,
         (card_left + 260.0, top + 14.0, 1445.0, bottom - 14.0),
-        Anchor::Middle,
+        Anchor::Top,
     )?;
     let col_h = (py1 - py0) as f32;
     let is_white_col = |x: u32| -> bool {
@@ -332,7 +339,7 @@ fn refine_illustration_right(
     while x > x_min && is_white_col(x) {
         x -= 1;
     }
-    let (ref_x, _) = vp.unproject((x as f32 + 1.0, 0.0), Anchor::Middle);
+    let (ref_x, _) = vp.unproject((x as f32 + 1.0, 0.0), Anchor::Top);
     let w = ref_x - card_left;
     (300.0..=470.0).contains(&w).then_some(ref_x)
 }
@@ -341,11 +348,11 @@ fn refine_illustration_right(
 /// along the clean white strips near the top and bottom of the button.
 fn trace_stage_row_left(image: &RgbImage, vp: &Viewport, button: RefArea) -> Option<f32> {
     let start_x = (button.0 - 20.0).max(940.0);
-    let (min_x, _, max_x, _) = ref_to_px(vp, (940.0, button.1, start_x, button.3), Anchor::Middle)?;
-    let (_, top_strip_y0) = vp.point((0.0, button.1 + 4.0), Anchor::Middle);
-    let (_, top_strip_y1) = vp.point((0.0, button.1 + 12.0), Anchor::Middle);
-    let (_, bot_strip_y0) = vp.point((0.0, button.3 - 12.0), Anchor::Middle);
-    let (_, bot_strip_y1) = vp.point((0.0, button.3 - 4.0), Anchor::Middle);
+    let (min_x, _, max_x, _) = ref_to_px(vp, (940.0, button.1, start_x, button.3), Anchor::Top)?;
+    let (_, top_strip_y0) = vp.point((0.0, button.1 + 4.0), Anchor::Top);
+    let (_, top_strip_y1) = vp.point((0.0, button.1 + 12.0), Anchor::Top);
+    let (_, bot_strip_y0) = vp.point((0.0, button.3 - 12.0), Anchor::Top);
+    let (_, bot_strip_y1) = vp.point((0.0, button.3 - 4.0), Anchor::Top);
 
     let clamp_y = |v: f32| (v.round().clamp(0.0, vp.height as f32) as u32).min(image.height());
     let (ty0, ty1) = (clamp_y(top_strip_y0), clamp_y(top_strip_y1));
@@ -388,7 +395,7 @@ fn trace_stage_row_left(image: &RgbImage, vp: &Viewport, button: RefArea) -> Opt
         }
     }
 
-    let (card_left, _) = vp.unproject((last_white as f32, 0.0), Anchor::Middle);
+    let (card_left, _) = vp.unproject((last_white as f32, 0.0), Anchor::Top);
     let width = button.2 - card_left;
     ((950.0..=1180.0).contains(&card_left) && width >= 550.0).then_some(card_left)
 }
@@ -413,13 +420,14 @@ pub fn read_stage_label(image: &RgbImage, fonts: &Fonts, button: RefArea) -> Opt
 
     // Left badge cell: strictly inside the white card (`card_left + 10..114`), above the
     // 3 stars (digits sit at `row_top + 24..58`, stars begin at `row_top + 71`).
+    let ref_bottom_max = vp.bottom_ref_in_top(1080.0);
     let label_area = (
         card_left + 10.0,
         (row_top + 10.0).max(0.0),
         card_left + 114.0,
-        (row_top + 66.0).min(1080.0),
+        (row_top + 66.0).min(ref_bottom_max),
     );
-    let rect = ref_to_px(&vp, label_area, Anchor::Middle)?;
+    let rect = ref_to_px(&vp, label_area, Anchor::Top)?;
     let (mask, width, height) = glyph::mask(image, rect, is_stage_ink, 0.0);
     let (mut blobs, on) = glyph::blobs(mask, width, height, false);
 
@@ -913,7 +921,7 @@ mod tests {
                 Align::Left,
                 "card {idx} left-aligned in illustration"
             );
-            assert_eq!(*anchor, Anchor::Middle, "card {idx} middle-anchored");
+            assert_eq!(*anchor, Anchor::Top, "card {idx} top-anchored");
             // Plate sits cleanly inside the bottom-left quadrant of the left illustration.
             assert!(
                 at.0 >= illust.0 && at.0 <= illust.0 + 30.0,
@@ -950,7 +958,7 @@ mod tests {
             );
             let vp = Viewport::new(base.width(), base.height()).expect("viewport");
             for (idx, illust) in illustrations.iter().enumerate() {
-                let (x0, y0, x1, y1) = ref_to_px(&vp, *illust, Anchor::Middle).expect("rect");
+                let (x0, y0, x1, y1) = ref_to_px(&vp, *illust, Anchor::Top).expect("rect");
                 let mut changed = 0u32;
                 for y in y0..y1 {
                     for x in x0..x1 {
@@ -1063,10 +1071,7 @@ mod tests {
             let marks = guide::for_commission(&seen, &comm);
             assert_eq!(
                 marks,
-                vec![
-                    Mark::frame(enter_btn, Shape::Slanted, Role::Urgent)
-                        .with_anchor(Anchor::Middle)
-                ],
+                vec![Mark::frame(enter_btn, Shape::Slanted, Role::Urgent).with_anchor(Anchor::Top)],
                 "Stage 14 emits exactly one slanted urgent frame on its 入場 button"
             );
 
@@ -1083,7 +1088,7 @@ mod tests {
                         enter_btn.2 + 20.0,
                         enter_btn.3 + 15.0,
                     ),
-                    Anchor::Middle,
+                    Anchor::Top,
                 )
                 .expect("btn rect");
                 let mut changed = 0u32;

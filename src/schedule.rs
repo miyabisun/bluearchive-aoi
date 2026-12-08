@@ -269,8 +269,11 @@ pub fn first_room_in_crop(crop: &RgbImage, u: f32, glyphs: &Bank) -> Option<&'st
 /// Observed state of a スケジュール (Schedule) Location Select screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleSeen {
-    /// Currently visible Location Select cards ordered top-to-bottom.
+    /// Currently visible Location Select cards ordered top-to-bottom (`Anchor::Top`).
     pub cards: Vec<ScheduleCard>,
+    /// Bottom edge of the right-hand scroll viewport in `Anchor::Top` 1920x1080 reference
+    /// coordinates (`VIEWPORT_BOTTOM` on 16:9, expanded downward on taller 4:3 windows).
+    pub viewport_bottom: f32,
 }
 
 /// One visible location card on the スケジュール Location Select screen.
@@ -283,7 +286,7 @@ pub struct ScheduleCard {
     /// School whose BDs and tech notes this location drops, or `None` for shared areas.
     pub school: Option<&'static str>,
     /// Visible card rectangle `(left, top, right, bottom)` in 1920x1080 reference coordinates
-    /// (`Anchor::Middle`), clipped to the scroll viewport.
+    /// (`Anchor::Top`), clipped to the scroll viewport.
     pub area: RefArea,
 }
 
@@ -363,7 +366,7 @@ pub const RIGHT_PANEL: Area = Area {
     from_right: false,
     x: (0.875, 1.770),
     y: (0.105, 0.975),
-    anchor: Anchor::Middle,
+    anchor: Anchor::Top,
 };
 
 /// Left edge (`x`) of every Schedule Location Select card in 1920x1080 reference coordinates.
@@ -386,7 +389,8 @@ pub const NOMINAL_CARD_H: f32 = 148.5;
 /// (`dy = 12..52` measured on `2354x1324`). Overlays placed below this never cover the title.
 pub const NAME_BAND_BOTTOM_DY: f32 = 54.0;
 
-/// Scroll viewport vertical bounds inside the right panel (`Anchor::Middle`, 1920x1080 ref px).
+/// Scroll viewport vertical bounds inside the right panel (`Anchor::Top` top / `Anchor::Bottom`
+/// bottom, 1920x1080 ref px).
 pub const VIEWPORT_TOP: f32 = 204.0;
 pub const VIEWPORT_BOTTOM: f32 = 1030.0;
 
@@ -417,7 +421,14 @@ const LIST_MEAN_MAX: f32 = 34.0;
 
 /// Screen areas inspected by schedule list recognition (used by fixture masking tools).
 pub fn list_areas() -> Vec<Area> {
-    vec![title::AREA, RIGHT_PANEL]
+    vec![
+        title::AREA,
+        RIGHT_PANEL,
+        Area {
+            anchor: Anchor::Bottom,
+            ..RIGHT_PANEL
+        },
+    ]
 }
 
 const fn ref_area_to_anchor(area: RefArea, anchor: Anchor) -> Area {
@@ -627,19 +638,23 @@ pub fn read_list_after_title(image: &RgbImage, glyphs: &Bank) -> Option<Schedule
         return None;
     }
 
-    let raw_cards = detect_card_strips(image, &vp);
+    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
+    let raw_cards = detect_card_strips(image, &vp, viewport_bottom);
     if raw_cards.is_empty() {
         return None;
     }
 
     let mut matched: Vec<Option<usize>> = Vec::with_capacity(raw_cards.len());
     for &area in &raw_cards {
-        let ocr = extract_card_name_ink(image, &vp, area)
+        let ocr = extract_card_name_ink(image, &vp, area, viewport_bottom)
             .and_then(|ink| match_list_location(&ink, glyphs));
         matched.push(ocr);
     }
 
-    resolve_cards(&raw_cards, &matched).map(|cards| ScheduleSeen { cards })
+    resolve_cards(&raw_cards, &matched).map(|cards| ScheduleSeen {
+        cards,
+        viewport_bottom,
+    })
 }
 
 /// Extracts `(card_area, name_ink)` for each detected schedule list card in `image` (used by
@@ -651,9 +666,15 @@ pub fn list_name_inks(image: &RgbImage) -> Vec<(RefArea, Ink)> {
     if !has_location_header(image, &vp) {
         return Vec::new();
     }
-    detect_card_strips(image, &vp)
+    let viewport_bottom = vp.bottom_ref_in_top(VIEWPORT_BOTTOM);
+    detect_card_strips(image, &vp, viewport_bottom)
         .into_iter()
-        .filter_map(|area| Some((area, extract_card_name_ink(image, &vp, area)?)))
+        .filter_map(|area| {
+            Some((
+                area,
+                extract_card_name_ink(image, &vp, area, viewport_bottom)?,
+            ))
+        })
         .collect()
 }
 
@@ -713,10 +734,10 @@ fn area_share(
 }
 
 fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
-    let Some(bg_px) = ref_to_px(vp, HEADER_BG, Anchor::Middle) else {
+    let Some(bg_px) = ref_to_px(vp, HEADER_BG, Anchor::Top) else {
         return false;
     };
-    let Some(title_px) = ref_to_px(vp, HEADER_TITLE, Anchor::Middle) else {
+    let Some(title_px) = ref_to_px(vp, HEADER_TITLE, Anchor::Top) else {
         return false;
     };
     area_share(image, bg_px, is_header_bright) >= HEADER_BRIGHT_MIN
@@ -725,16 +746,16 @@ fn has_location_header(image: &RgbImage, vp: &Viewport) -> bool {
 
 /// Scans the pure-white `REWARD` left margin inside the scroll viewport to locate all visible
 /// Schedule Location Select cards ordered top-to-bottom.
-fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
+fn detect_card_strips(image: &RgbImage, vp: &Viewport, viewport_bottom: f32) -> Vec<RefArea> {
     let Some((mx0, my0, mx1, my1)) = ref_to_px(
         vp,
         (
             REWARD_LEFT_WHITE_X.0,
             VIEWPORT_TOP,
             REWARD_LEFT_WHITE_X.1,
-            VIEWPORT_BOTTOM,
+            viewport_bottom,
         ),
-        Anchor::Middle,
+        Anchor::Top,
     ) else {
         return Vec::new();
     };
@@ -754,8 +775,8 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
     for (run_top, run_bot) in word::runs(white_rows) {
         let py0 = my0 + run_top as u32;
         let py1 = my0 + run_bot as u32 + 1;
-        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Middle);
-        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Middle);
+        let (_, top) = vp.unproject((0.0, py0 as f32), Anchor::Top);
+        let (_, bottom) = vp.unproject((0.0, py1 as f32), Anchor::Top);
         let h = bottom - top;
         if !(20.0..=170.0).contains(&h) {
             continue;
@@ -768,7 +789,7 @@ fn detect_card_strips(image: &RgbImage, vp: &Viewport) -> Vec<RefArea> {
             REWARD_RIGHT_WHITE_X.1,
             (bottom - 4.0).max(top + 5.0),
         );
-        let Some(right_px) = ref_to_px(vp, right_margin, Anchor::Middle) else {
+        let Some(right_px) = ref_to_px(vp, right_margin, Anchor::Top) else {
             continue;
         };
         if area_share(image, right_px, is_card_white) < 0.70 {
@@ -812,13 +833,18 @@ pub fn card_name_after_box(
 
 /// Extracts the dark ink of a Location Select card's location name (right of its `RANK` box),
 /// returning `None` if the top title band is clipped off or empty.
-fn extract_card_name_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Option<Ink> {
+fn extract_card_name_ink(
+    image: &RgbImage,
+    vp: &Viewport,
+    card: RefArea,
+    viewport_bottom: f32,
+) -> Option<Ink> {
     let (_, top, _, bottom) = card;
     let height = bottom - top;
     if height < 50.0 {
         return None;
     }
-    let top_clipped = top <= VIEWPORT_TOP + 6.0 && bottom < VIEWPORT_BOTTOM - 4.0;
+    let top_clipped = top <= VIEWPORT_TOP + 6.0 && bottom < viewport_bottom - 4.0;
     let true_top = if top_clipped {
         bottom - NOMINAL_CARD_H
     } else {
@@ -832,7 +858,7 @@ fn extract_card_name_ink(image: &RgbImage, vp: &Viewport, card: RefArea) -> Opti
     if y1 - y0 < 30.0 {
         return None;
     }
-    let (x0, py0, x1, py1) = ref_to_px(vp, (CARD_NAME_X.0, y0, CARD_NAME_X.1, y1), Anchor::Middle)?;
+    let (x0, py0, x1, py1) = ref_to_px(vp, (CARD_NAME_X.0, y0, CARD_NAME_X.1, y1), Anchor::Top)?;
     let unit = vp.unit;
     let px = |units: f32| (units * unit).round().max(1.0) as usize;
     let max_gap = (CARD_NAME_MAX_GAP_REF * vp.scale).round().max(8.0) as usize;
@@ -1024,8 +1050,28 @@ mod tests {
         screen::normalize(&raw).into_owned()
     }
 
+    /// Embeds a 16:9 image inside a taller surface (e.g. 4:3 `1280x960` / `1600x1200` /
+    /// `1920x1440` or 16:10 `1920x1200`) with `Anchor::Top` placement (matching the real 4:3
+    /// Location Select screen's top bar and top-anchored right panel).
+    fn place_top_anchored(src_16x9: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
+        let vp = Viewport::new(target_w, target_h).expect("valid target viewport");
+        let drawn_w = ((vp.unit * (16.0 / 9.0)).round() as u32).min(target_w);
+        let drawn_h = (vp.unit.round() as u32).min(target_h);
+        let scaled = imageops::resize(src_16x9, drawn_w, drawn_h, imageops::FilterType::Triangle);
+        let ox = (target_w - drawn_w) / 2;
+        let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb([18, 28, 44]));
+        for y in 0..drawn_h.min(target_h) {
+            for x in 0..drawn_w {
+                if ox + x < target_w {
+                    canvas.put_pixel(ox + x, y, *scaled.get_pixel(x, y));
+                }
+            }
+        }
+        canvas
+    }
+
     /// Embeds a 16:9 image inside a taller surface (4:3 or 16:10) matching Blue Archive's
-    /// `Anchor::Top` top bar and `Anchor::Middle` right panel placement.
+    /// `Anchor::Top` top bar and `Anchor::Middle` modal dialog placement.
     fn place_on_canvas(src_16x9: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
         let vp = Viewport::new(target_w, target_h).expect("valid target viewport");
         let drawn_w = ((vp.unit * (16.0 / 9.0)).round() as u32).min(target_w);
@@ -1205,8 +1251,8 @@ mod tests {
             assert_eq!(names, expected, "width {width} must read all 5 cards");
         }
 
-        for (w, h) in [(1600, 1200), (1920, 1200), (1920, 1440)] {
-            let canvas = place_on_canvas(&raw, w, h);
+        for (w, h) in [(1280, 960), (1600, 1200), (1920, 1200), (1920, 1440)] {
+            let canvas = place_top_anchored(&raw, w, h);
             let norm = screen::normalize(&canvas);
             let seen = rec
                 .read_schedule_list(&norm)
@@ -1482,6 +1528,11 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn count_changed_top(base: &RgbImage, comp: &RgbImage, area: RefArea) -> usize {
+        count_changed_ref_anchor(base, comp, area, Anchor::Top)
+    }
+
+    #[cfg(windows)]
     fn assert_headers_and_rewards_untouched(
         base: &RgbImage,
         comp: &RgbImage,
@@ -1496,7 +1547,7 @@ mod tests {
                 card.area.1 + NAME_BAND_BOTTOM_DY - 2.0,
             );
             assert_eq!(
-                count_changed_ref(base, comp, name_band),
+                count_changed_top(base, comp, name_band),
                 0,
                 "{ctx}: card {} RANK/name band must NEVER be overlapped",
                 card.name
@@ -1508,7 +1559,7 @@ mod tests {
                 card.area.3 - 2.0,
             );
             assert_eq!(
-                count_changed_ref(base, comp, reward_band),
+                count_changed_top(base, comp, reward_band),
                 0,
                 "{ctx}: card {} REWARD panel must NEVER be overlapped",
                 card.name
@@ -1598,21 +1649,25 @@ mod tests {
         );
         maybe_dump_png(&comp_edge.image, "schedule_edge_counts_1920x1080.png");
 
-        // 4:3 (1600x1200) aspect ratio.
-        let canvas_4x3 = place_on_canvas(&raw, 1600, 1200);
-        let seen_4x3 = rec
-            .read_schedule_list(&screen::normalize(&canvas_4x3))
-            .expect("4:3 reads");
-        let aspect_comp =
-            composite_windows(&canvas_4x3, crate::guide::for_schedule(&seen_4x3, &schools));
-        assert!(aspect_comp.overlay_active);
-        assert_headers_and_rewards_untouched(
-            &canvas_4x3,
-            &aspect_comp.image,
-            &seen_4x3.cards,
-            "4x3",
-        );
-        maybe_dump_png(&aspect_comp.image, "schedule_aspect_4x3_1600x1200.png");
+        // 4:3 (1280x960 and 1600x1200) aspect ratios.
+        for (w, h) in [(1280, 960), (1600, 1200)] {
+            let canvas_4x3 = place_top_anchored(&raw, w, h);
+            let seen_4x3 = rec
+                .read_schedule_list(&screen::normalize(&canvas_4x3))
+                .unwrap_or_else(|| panic!("4:3 {w}x{h} reads"));
+            let aspect_comp =
+                composite_windows(&canvas_4x3, crate::guide::for_schedule(&seen_4x3, &schools));
+            assert!(aspect_comp.overlay_active);
+            assert_headers_and_rewards_untouched(
+                &canvas_4x3,
+                &aspect_comp.image,
+                &seen_4x3.cards,
+                &format!("4x3_{w}x{h}"),
+            );
+            if w == 1600 {
+                maybe_dump_png(&aspect_comp.image, "schedule_aspect_4x3_1600x1200.png");
+            }
+        }
 
         // 1280x720 small window.
         let small_720 = imageops::resize(&raw, 1280, 720, imageops::FilterType::Triangle);

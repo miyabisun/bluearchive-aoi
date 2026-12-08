@@ -146,6 +146,7 @@ const STAGE_BTN_BOUNDS: StageButtonBounds = StageButtonBounds {
     max_h: 125.0,
     aspect_min: 1.20,
     aspect_max: 2.60,
+    anchor: Anchor::Middle,
 };
 
 /// Horizontal reference span of the stage label (`"14-2"`) on each stage row, measured on
