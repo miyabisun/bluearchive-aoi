@@ -95,10 +95,6 @@ pub const WORK_FOLLOW: [(bool, &str); 2] = [(true, "する"), (false, "しない
 /// Whether the transparent overlay shows over the Windows game window.
 pub const OVERLAY: [(bool, &str); 2] = [(true, "表示する"), (false, "表示しない")];
 
-const fn yes() -> bool {
-    true
-}
-
 /// Where the window was left (the user's of 2026-11-07 「配置されているモニター忘れてメインモニターに
 /// 移動する」): the monitor, by the id GPUI gives it (on Windows made from the monitor's device
 /// name), and the window's place and size in that monitor's logical pixels.
@@ -118,7 +114,6 @@ pub struct Settings {
     pub cursor: CursorChoice,
     pub work_follow: bool,
     /// Whether the transparent overlay shows over the Windows game window.
-    #[serde(default = "yes")]
     pub overlay: bool,
     /// Where the game is read from; none chosen yet in a file of before it was asked.
     pub feed: Option<Feed>,
@@ -131,7 +126,7 @@ impl Default for Settings {
             theme: ThemeChoice::Auto,
             cursor: CursorChoice::None,
             work_follow: true,
-            overlay: true,
+            overlay: false,
             feed: None,
             window: None,
         }
@@ -198,7 +193,7 @@ mod tests {
             assert_eq!(settings.theme, ThemeChoice::Auto, "the OS's theme");
             assert_eq!(settings.cursor, CursorChoice::None, "Windows' own cursor");
             assert!(settings.work_follow, "the work tab follows the game");
-            assert!(settings.overlay, "overlay is enabled by default");
+            assert!(!settings.overlay, "overlay is disabled by default");
             assert_eq!(
                 settings.feed, None,
                 "where the game is read from not asked yet"
@@ -213,7 +208,7 @@ mod tests {
             theme: ThemeChoice::Light,
             cursor: CursorChoice::Green,
             work_follow: false,
-            overlay: false,
+            overlay: true,
             feed: Some(Feed::Phone),
             window: None,
         };
@@ -229,7 +224,7 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Auto, "unknown theme");
         assert_eq!(settings.cursor, CursorChoice::Red, "the cursor kept");
         assert!(settings.work_follow, "unreadable follow");
-        assert!(settings.overlay, "unreadable overlay falls back to true");
+        assert!(!settings.overlay, "unreadable overlay falls back to false");
     }
 
     #[test]

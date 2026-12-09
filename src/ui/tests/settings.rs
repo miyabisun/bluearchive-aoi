@@ -107,19 +107,19 @@ fn the_settings_toggle_the_overlay_kept_for_the_next_start(cx: &mut TestAppConte
     let (_, core, vcx) = open(cx, &Kept::default());
     click(vcx, "settings-button");
     if cfg!(windows) {
-        assert!(core.overlay_enabled(), "overlay starts enabled by default");
+        assert!(
+            !core.overlay_enabled(),
+            "overlay starts disabled by default"
+        );
+        click(vcx, "choice-overlay-表示する");
+        assert!(core.overlay_enabled(), "enabling updates Core immediately");
+        assert!(kept_settings(&core).overlay, "overlay choice kept");
         click(vcx, "choice-overlay-表示しない");
         assert!(
             !core.overlay_enabled(),
             "disabling updates Core immediately"
         );
-        assert!(!kept_settings(&core).overlay, "overlay choice kept");
-        click(vcx, "choice-overlay-表示する");
-        assert!(
-            core.overlay_enabled(),
-            "re-enabling updates Core immediately"
-        );
-        assert!(kept_settings(&core).overlay, "re-enabled choice kept");
+        assert!(!kept_settings(&core).overlay, "disabled choice kept");
     } else {
         assert!(
             !has(vcx, "choice-overlay-表示しない"),

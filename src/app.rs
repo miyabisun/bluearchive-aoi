@@ -519,7 +519,7 @@ impl Core {
         let live = Live::from_snapshot(&starting);
         let live_state = LiveState::new();
         live_state.set_counts(counts_from_snapshot(&starting));
-        let overlay_state = OverlayState::new(true);
+        let overlay_state = OverlayState::new(false);
         live_state.set_overlay_compositor(Some(overlay_state.compositor()));
         let overlay_host =
             cursor.then(|| OverlayHost::start(Arc::clone(&overlay_state), live_state.clone()));
@@ -1153,16 +1153,7 @@ mod tests {
             }
         }
 
-        let recognizer = Arc::new(Recognizer::embedded().expect("embedded data loads"));
-        let (tx, _rx) = futures::channel::mpsc::unbounded();
-        let dir = std::env::temp_dir().join(format!("aoi-app-overlay-test-{}", std::process::id()));
-        let places = Places {
-            state: dir.join("state.json"),
-            latest: dir.join("aoi.yaml"),
-            settings: dir.join("settings.json"),
-            exports: dir,
-        };
-        let core = Core::new(recognizer, places, &Kept::default(), None, tx, false);
+        let (core, _dir, _rx) = raw_overlay_test_core("overlay-test", &Kept::default());
         let live = core.live_state();
         let base = RgbImage::from_pixel(1920, 1080, Rgb([10, 20, 30]));
         live.set_frame_source(Some(Arc::new(FixedFrame(base.clone()))));
@@ -1173,7 +1164,15 @@ mod tests {
             true,
         );
 
-        assert!(core.overlay_enabled(), "overlay enabled by default");
+        assert!(!core.overlay_enabled(), "overlay disabled by default");
+        assert!(!live.overlay_active(), "inactive while overlay is disabled");
+
+        assert_eq!(
+            core.set_overlay(true),
+            cfg!(windows),
+            "set_overlay reports Windows platform support"
+        );
+        assert!(core.overlay_enabled(), "overlay enabled");
         assert!(!live.overlay_active(), "inactive while marks are empty");
 
         core.set_overlay_marks(vec![
@@ -1245,7 +1244,7 @@ mod tests {
         assert_eq!(off.image, base, "base frame returned unchanged when OFF");
     }
 
-    fn shop_overlay_test_core(
+    fn raw_overlay_test_core(
         tag: &str,
         kept: &Kept,
     ) -> (Core, PathBuf, futures::channel::mpsc::UnboundedReceiver<()>) {
@@ -1259,6 +1258,15 @@ mod tests {
             exports: dir.clone(),
         };
         let core = Core::new(recognizer, places, kept, None, tx, false);
+        (core, dir, rx)
+    }
+
+    fn shop_overlay_test_core(
+        tag: &str,
+        kept: &Kept,
+    ) -> (Core, PathBuf, futures::channel::mpsc::UnboundedReceiver<()>) {
+        let (core, dir, rx) = raw_overlay_test_core(tag, kept);
+        core.set_overlay(true);
         (core, dir, rx)
     }
 

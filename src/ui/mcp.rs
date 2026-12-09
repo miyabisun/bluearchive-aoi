@@ -3381,8 +3381,8 @@ mod tests {
         let (is_err, before_state) = gpui_call_tool(vcx, &bridge, "get_app_state", &json!({}));
         assert!(!is_err, "get_app_state succeeds: {before_state}");
         assert_eq!(
-            before_state["settings"]["overlay"], true,
-            "overlay defaults to true in get_app_state"
+            before_state["settings"]["overlay"], false,
+            "overlay defaults to false in get_app_state"
         );
         assert_eq!(
             before_state["settings"]["overlay_supported"],
@@ -3391,7 +3391,7 @@ mod tests {
         );
 
         let setting_req = if cfg!(windows) {
-            json!({ "theme": "light", "follow_work": false, "overlay": false, "cursor": "red" })
+            json!({ "theme": "light", "follow_work": false, "overlay": true, "cursor": "red" })
         } else {
             json!({ "theme": "light", "follow_work": false })
         };
@@ -3411,23 +3411,23 @@ mod tests {
         assert_eq!(disk.theme, ThemeChoice::Light, "theme persisted");
         assert!(!disk.work_follow, "follow_work persisted");
         if cfg!(windows) {
-            assert_eq!(updated["settings"]["overlay"], false, "overlay is false");
-            assert!(!core.overlay_enabled(), "Core overlay_enabled updated");
-            assert!(!disk.overlay, "overlay persisted");
+            assert_eq!(updated["settings"]["overlay"], true, "overlay is true");
+            assert!(core.overlay_enabled(), "Core overlay_enabled updated");
+            assert!(disk.overlay, "overlay persisted");
             assert_eq!(disk.cursor, CursorChoice::Red, "cursor persisted");
 
-            let (is_err, reenabled) =
-                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": true }));
-            assert!(!is_err, "re-enabling overlay succeeds: {reenabled}");
-            assert_eq!(reenabled["settings"]["overlay"], true, "overlay back on");
-            assert!(core.overlay_enabled(), "Core overlay_enabled back on");
+            let (is_err, disabled) =
+                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": false }));
+            assert!(!is_err, "disabling overlay succeeds: {disabled}");
+            assert_eq!(disabled["settings"]["overlay"], false, "overlay back off");
+            assert!(!core.overlay_enabled(), "Core overlay_enabled back off");
             assert!(
-                Settings::load(&core.places.settings).overlay,
-                "re-enabled overlay persisted"
+                !Settings::load(&core.places.settings).overlay,
+                "disabled overlay persisted"
             );
         } else {
             let (is_err, unsupported) =
-                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": false }));
+                gpui_call_tool(vcx, &bridge, "set_setting", &json!({ "overlay": true }));
             assert!(
                 is_err && unsupported["error"] == "unsupported_setting",
                 "non-Windows rejects overlay toggle: {unsupported}"

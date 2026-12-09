@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#download-and-run"><b>Download</b></a> ｜ <a href="https://miyabisun.github.io/bluearchive-aoi/">Guide with animated diagrams (Japanese)</a> ｜ <a href="README.md">日本語</a></p>
 
-Aoi is a free desktop app that reads your Japanese Blue Archive inventory, student progress, and shop stock directly from the screen, then calculates training material needs and daily farming priorities. Just scroll through the in-game lists and Aoi records the counts without manual spreadsheet entry.
+Aoi is an unofficial, free desktop app that reads your Japanese Blue Archive inventory, student progress, and shop stock directly from the screen, then calculates training material needs and daily farming priorities. Just scroll through the in-game lists and Aoi records the counts without manual spreadsheet entry.
 
 It is the sister app to [Rio](https://github.com/miyabisun/bluearchive-rio), a Tactical Challenge assistant. Everything Aoi reads is automatically written to `Documents\Aoi\aoi.yaml`, which Rio, your own scripts, or MCP clients (via Aoi's local HTTP MCP server on `127.0.0.1:4731`) can consume directly.
 
@@ -15,7 +15,6 @@ It is the sister app to [Rio](https://github.com/miyabisun/bluearchive-rio), a T
 | Automatic screen reading | Scroll the item/equipment lists, step through student details, or open shops to record counts and progress. Subsequent upgrades and shop purchases update counts in place |
 | Multi-student training planner | Mark target students and goals (Lv, stars, skills, equipment tiers) to aggregate missing materials and simulate covering shortages with choice boxes, eligma, shop stock, and universal blueprints |
 | Daily, 2x campaign & month-end priorities | Converts stock into "students worth" of materials and highlights priorities across Bounties, Scrimmages, Schedule, Commissions, Normal/Hard Missions (minimum-AP golden-ratio solver), and month-end shops |
-| Transparent game-screen overlay | On Windows (PC client), draws click-through HUD guides over Items, Equipment, Missions, Bounties, Scrimmages, Commissions, Schedule, and Shops—including live read/update counters (`読取 N / 更新 M`), T10 blueprint craftable equivalents (`T10 個分`), and up to 21 reserved Hard students |
 | Phone capture & macOS build | Captures the Windows PC client directly, or receives Android (USB / wireless debugging, no `adb` install required) and iPhone (RTMP streaming app) screens on Windows 11 or macOS |
 | Automatic YAML export & local MCP | Writes `Documents\Aoi\aoi.yaml` continuously and serves a loopback-only Streamable HTTP MCP endpoint (`http://127.0.0.1:4731/mcp`) |
 
@@ -36,10 +35,10 @@ To update later, click "≡" at the top right of Aoi and choose `アップデー
 ## Quick start
 
 1. Start Aoi and Blue Archive in either order.
-2. Open the in-game Item and Equipment lists sorted by `デフォルト` ascending (`≡↑`), pausing briefly after each scroll step down to the bottom. On the Windows PC client, a `読取 N / 更新 M` plate above `保有数` shows confirmed reads and updates for that visit and resets when you leave the screen.
+2. Open the in-game Item and Equipment lists sorted by `デフォルト` ascending (`≡↑`), pausing briefly after each scroll step down to the bottom.
 3. Open any student's `基本情報` tab and step through your roster with `<` / `>`, pausing ~1 second per student. Scroll through the shops you want tracked as well.
 4. Check `育成` on the students you want to raise in the `生徒` tab, then open the `育成` tab to inspect total required materials, shortages, and box/shop procurement options.
-5. Open the `お仕事` tab—or visit Items, Equipment, Missions, Bounties, Scrimmages, Commissions, Schedule, or Shops in the Windows PC client—to see color-coded stock and live screen overlays.
+5. Open the `お仕事` tab to see color-coded stock and daily farming priorities.
 
 <p align="center"><img src="docs/shots/items.png" width="560" alt="Aoi's Items tab showing read items with icons and counts"></p>
 
@@ -61,7 +60,7 @@ Running on macOS hardware, Android wireless debugging, and streaming from an iPh
 
 ## Safety and data privacy
 
-- Aoi never clicks, sends keystrokes, or touches game memory or network traffic. The Windows overlay is rendered in a separate click-through transparent window.
+- Aoi never clicks, sends keystrokes, or touches game memory or network traffic.
 - All read data stays local (`Documents\Aoi\aoi.yaml` and `%APPDATA%\io.github.miyabisun.bluearchive-aoi` or `~/Library/Application Support/io.github.miyabisun.bluearchive-aoi`).
 - Network access is limited to GitHub release checks when you click `アップデートを確認`, plus local USB / LAN traffic when capturing a phone screen.
 
@@ -69,7 +68,7 @@ Running on macOS hardware, Android wireless debugging, and streaming from an iPh
 
 Architecture, recognition & solver specifications, `aoi.yaml` schema, local HTTP MCP tools (`http://127.0.0.1:4731/mcp`), and build/release instructions are documented (in Japanese) under [docs/dev/](docs/dev/README.md):
 
-- [Screen reading, solver & overlay specification](docs/dev/specification.md)
+- [Screen reading & solver specification](docs/dev/specification.md)
 - [Stored data, YAML schema & MCP server](docs/dev/data-and-mcp.md)
 - [Development & maintenance](docs/dev/development.md)
 - [UI design rules (DESIGN.md)](DESIGN.md)
@@ -77,3 +76,9 @@ Architecture, recognition & solver specifications, `aoi.yaml` schema, local HTTP
 ## License
 
 MIT ([LICENSE](LICENSE)). The bundled scrcpy server is licensed under Apache License 2.0 ([vendor/scrcpy](vendor/scrcpy)). Game icons and imagery belong to NEXON Games and Yostar; glyph banks use Noto Sans JP under the SIL Open Font License.
+
+## Disclaimer
+
+- This is an unofficial tool for Blue Archive and is not affiliated with its publisher or developer. Use it at your own risk.
+- Due to the app's design, in-game material and student images are bundled in this repository and its releases to avoid placing repeated request load on external websites such as wikis and SchaleDB.
+- We will respond promptly to any request or notice from the publisher or developer (NEXON Games).
