@@ -416,6 +416,7 @@
 {"id":10152,"name":"ツムギの神名文字","icon":"item_icon_secretstone_ch0252","category":"SecretStone","rarity":"N"},
 {"id":10153,"name":"ヒフミ（レーシング）の神名文字","icon":"item_icon_secretstone_ch0379","category":"SecretStone","rarity":"N"},
 {"id":10154,"name":"マナミの神名文字","icon":"item_icon_secretstone_ch0339","category":"SecretStone","rarity":"N"},
+{"id":10155,"name":"シミコ（マジカル）の神名文字","icon":"item_icon_secretstone_ch0327","category":"SecretStone","rarity":"N"},
 {"id":13000,"name":"アカネの神名文字","icon":"item_icon_secretstone_akane","category":"SecretStone","rarity":"N"},
 {"id":13001,"name":"チセの神名文字","icon":"item_icon_secretstone_chise","category":"SecretStone","rarity":"N"},
 {"id":13002,"name":"アカリの神名文字","icon":"item_icon_secretstone_akari","category":"SecretStone","rarity":"N"},
