@@ -1,5 +1,5 @@
 # Safely replaces the local installed bluearchive-aoi.exe with a freshly built
-# release binary and restarts it detached from the caller's Job Object.
+# release binary and restarts it on WinSta0\Default detached from the caller's Job Object.
 param(
   [string]$SourceExe = '',
   [string]$TargetExe = '',
@@ -9,6 +9,282 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not ('BlueArchiveAoiInteractiveLauncher' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class BlueArchiveAoiInteractiveLauncher
+{
+    private const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint PROCESS_CREATE_PROCESS = 0x0080;
+    private const uint DESKTOP_READOBJECTS = 0x0001;
+    private const uint DESKTOP_ENUMERATE = 0x0040;
+    private const string DEFAULT_DESKTOP = "WinSta0\\Default";
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PARENT_PROCESS = (IntPtr)0x00020000;
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEX
+    {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue,
+        IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        string lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        string lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    public static int Launch(string exePath, string workingDir, int parentPid)
+    {
+        string cmdLine = "\"" + exePath + "\"";
+        if (parentPid > 0)
+        {
+            int pid = TryLaunchWithParent(exePath, cmdLine, workingDir, parentPid);
+            if (pid > 0)
+            {
+                return pid;
+            }
+        }
+        int breakawayPid = TryLaunchSimple(exePath, cmdLine, workingDir, CREATE_BREAKAWAY_FROM_JOB);
+        if (breakawayPid > 0)
+        {
+            return breakawayPid;
+        }
+        int fallbackPid = TryLaunchSimple(exePath, cmdLine, workingDir, 0);
+        if (fallbackPid > 0)
+        {
+            return fallbackPid;
+        }
+        throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed for " + exePath);
+    }
+
+    public static long FindVisibleWindowOnDefaultDesktop(int[] pids)
+    {
+        HashSet<uint> targetPids = new HashSet<uint>();
+        foreach (int p in pids)
+        {
+            if (p > 0)
+            {
+                targetPids.Add((uint)p);
+            }
+        }
+        if (targetPids.Count == 0)
+        {
+            return 0;
+        }
+        IntPtr hDesk = OpenDesktop("Default", 0, false, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+        if (hDesk == IntPtr.Zero)
+        {
+            return 0;
+        }
+        long found = 0;
+        try
+        {
+            EnumDesktopWindows(hDesk, (hWnd, lParam) =>
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (targetPids.Contains(pid) && IsWindowVisible(hWnd))
+                {
+                    found = hWnd.ToInt64();
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        finally
+        {
+            CloseDesktop(hDesk);
+        }
+        return found;
+    }
+
+    private static int TryLaunchWithParent(string exePath, string cmdLine, string workingDir, int parentPid)
+    {
+        IntPtr parentHandle = OpenProcess(PROCESS_CREATE_PROCESS, false, parentPid);
+        if (parentHandle == IntPtr.Zero)
+        {
+            return 0;
+        }
+        IntPtr attrList = IntPtr.Zero;
+        IntPtr parentHandlePtr = IntPtr.Zero;
+        bool listInitialized = false;
+        try
+        {
+            IntPtr size = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+            if (size == IntPtr.Zero)
+            {
+                return 0;
+            }
+            attrList = Marshal.AllocHGlobal(size);
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref size))
+            {
+                return 0;
+            }
+            listInitialized = true;
+            parentHandlePtr = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(parentHandlePtr, parentHandle);
+            if (!UpdateProcThreadAttribute(
+                attrList,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                parentHandlePtr,
+                (IntPtr)IntPtr.Size,
+                IntPtr.Zero,
+                IntPtr.Zero))
+            {
+                return 0;
+            }
+
+            STARTUPINFOEX si = new STARTUPINFOEX();
+            si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.StartupInfo.lpDesktop = DEFAULT_DESKTOP;
+            si.lpAttributeList = attrList;
+            PROCESS_INFORMATION pi;
+            uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_BREAKAWAY_FROM_JOB;
+            bool ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workingDir, ref si, out pi);
+            if (!ok)
+            {
+                flags = EXTENDED_STARTUPINFO_PRESENT;
+                ok = CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workingDir, ref si, out pi);
+            }
+            if (!ok)
+            {
+                return 0;
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return pi.dwProcessId;
+        }
+        finally
+        {
+            if (listInitialized)
+            {
+                DeleteProcThreadAttributeList(attrList);
+            }
+            if (parentHandlePtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(parentHandlePtr);
+            }
+            if (attrList != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(attrList);
+            }
+            CloseHandle(parentHandle);
+        }
+    }
+
+    private static int TryLaunchSimple(string exePath, string cmdLine, string workingDir, uint flags)
+    {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.lpDesktop = DEFAULT_DESKTOP;
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessW(exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workingDir, ref si, out pi))
+        {
+            return 0;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
+}
+'@
+}
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ([string]::IsNullOrWhiteSpace($SourceExe)) {
@@ -97,41 +373,54 @@ if ($targetHash -ne $sourceHash) {
   throw "Deployed SHA-256 mismatch: expected $sourceHash, got $targetHash"
 }
 
-# Launch detached from the caller's Job Object in the interactive user session.
-# Passing the exe path to explorer.exe delegates to the running desktop shell
-# process (outside any terminal/agent Job Object). If that does not start the
-# process (e.g., no desktop shell), fall back to a temporary interactive
-# Scheduled Task, which spawns via the Task Scheduler service.
+# Explicitly target WinSta0\Default and reparent under the current session's explorer.exe
+# so the window renders on the real interactive desktop (not an isolated runner desktop)
+# and does not inherit the caller's Job Object.
 function Start-DetachedProcess {
   param([string]$ExePath, [string]$WorkingDir)
-  $explorer = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)
-  if ($explorer.Count -gt 0) {
-    Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$ExePath`"" | Out-Null
-    $probeDeadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $probeDeadline) {
-      if ((@(Get-RunningTargetProcesses -ExePath $ExePath)).Count -gt 0) { return }
-      Start-Sleep -Milliseconds 200
-    }
-  }
-
-  $taskName = "bluearchive-aoi-launch-$([Guid]::NewGuid().ToString('N'))"
+  $currentSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+  $explorer = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $currentSession }) | Select-Object -First 1
+  $parentPid = if ($null -ne $explorer) { $explorer.Id } else { 0 }
   try {
-    $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $WorkingDir
-    $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
-    $taskDeadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $taskDeadline) {
-      if ((@(Get-RunningTargetProcesses -ExePath $ExePath)).Count -gt 0) { break }
-      Start-Sleep -Milliseconds 200
+    $launchedPid = [BlueArchiveAoiInteractiveLauncher]::Launch($ExePath, $WorkingDir, $parentPid)
+    return "interactive-default-desktop(pid=$launchedPid)"
+  } catch {
+    $taskName = "bluearchive-aoi-launch-$([Guid]::NewGuid().ToString('N'))"
+    try {
+      $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $WorkingDir
+      $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+      $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+      Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+      Start-ScheduledTask -TaskName $taskName
+      $taskDeadline = (Get-Date).AddSeconds(5)
+      while ((Get-Date) -lt $taskDeadline) {
+        if ((@(Get-RunningTargetProcesses -ExePath $ExePath)).Count -gt 0) { break }
+        Start-Sleep -Milliseconds 200
+      }
+      return 'scheduled-task'
+    } finally {
+      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     }
-  } finally {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
   }
 }
 
-Start-DetachedProcess -ExePath $targetFull -WorkingDir $targetDir
+function Wait-ForDefaultDesktopWindow {
+  param(
+    [int[]]$ProcessIds,
+    [int]$TimeoutSeconds = 5
+  )
+  $windowDeadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while ((Get-Date) -lt $windowDeadline) {
+    $hwnd = [BlueArchiveAoiInteractiveLauncher]::FindVisibleWindowOnDefaultDesktop($ProcessIds)
+    if ($hwnd -ne 0) {
+      return $hwnd
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  return [long]0
+}
+
+$launchMode = Start-DetachedProcess -ExePath $targetFull -WorkingDir $targetDir
 
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 $started = @()
@@ -143,6 +432,9 @@ while ((Get-Date) -lt $deadline) {
 if ($started.Count -eq 0) {
   throw "Deployed process did not start within ${WaitSeconds}s: $targetFull"
 }
+
+$startedIds = @($started | ForEach-Object { [int]$_.ProcessId })
+$visibleHwnd = Wait-ForDefaultDesktopWindow -ProcessIds $startedIds -TimeoutSeconds 5
 
 $mcpVersion = ''
 if (-not $SkipMcpCheck) {
@@ -164,7 +456,13 @@ if (-not $SkipMcpCheck) {
 }
 
 Write-Output "Deployed: $targetFull"
-Write-Output "PID: $(($started | ForEach-Object { $_.ProcessId }) -join ', ')"
+Write-Output "LaunchMode: $launchMode"
+Write-Output "PID: $($startedIds -join ', ')"
+if ($visibleHwnd -ne 0) {
+  Write-Output ("WinSta0\Default HWND: 0x{0:X}" -f $visibleHwnd)
+} else {
+  Write-Warning "bluearchive-aoi started ($launchMode, PID: $($startedIds -join ', ')) but no visible window was detected on WinSta0\Default within 5s."
+}
 Write-Output "SHA-256: $targetHash"
 if ($mcpVersion) {
   Write-Output "MCP serverInfo.version: $mcpVersion"
