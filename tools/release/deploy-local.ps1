@@ -97,19 +97,41 @@ if ($targetHash -ne $sourceHash) {
   throw "Deployed SHA-256 mismatch: expected $sourceHash, got $targetHash"
 }
 
-# Launch via explorer.exe (Shell.Application) so the process runs in the interactive
-# desktop session outside any caller Job Object.
-$launched = $false
-try {
-  $shell = New-Object -ComObject Shell.Application
-  $shell.ShellExecute($targetFull, '', $targetDir, 'open', 1)
-  $launched = $true
-} catch {
-  $launched = $false
+# Launch detached from the caller's Job Object in the interactive user session.
+# Passing the exe path to explorer.exe delegates to the running desktop shell
+# process (outside any terminal/agent Job Object). If that does not start the
+# process (e.g., no desktop shell), fall back to a temporary interactive
+# Scheduled Task, which spawns via the Task Scheduler service.
+function Start-DetachedProcess {
+  param([string]$ExePath, [string]$WorkingDir)
+  $explorer = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)
+  if ($explorer.Count -gt 0) {
+    Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$ExePath`"" | Out-Null
+    $probeDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $probeDeadline) {
+      if ((@(Get-RunningTargetProcesses -ExePath $ExePath)).Count -gt 0) { return }
+      Start-Sleep -Milliseconds 200
+    }
+  }
+
+  $taskName = "bluearchive-aoi-launch-$([Guid]::NewGuid().ToString('N'))"
+  try {
+    $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $WorkingDir
+    $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    $taskDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $taskDeadline) {
+      if ((@(Get-RunningTargetProcesses -ExePath $ExePath)).Count -gt 0) { break }
+      Start-Sleep -Milliseconds 200
+    }
+  } finally {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+  }
 }
-if (-not $launched) {
-  Start-Process -FilePath $targetFull -WorkingDirectory $targetDir | Out-Null
-}
+
+Start-DetachedProcess -ExePath $targetFull -WorkingDir $targetDir
 
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 $started = @()

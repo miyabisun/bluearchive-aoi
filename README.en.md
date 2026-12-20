@@ -26,7 +26,7 @@ The simplest setup is **Windows 11** alongside the **PC version of Blue Archive*
 
 ## Download and run
 
-1. **[Download Aoi here](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-x86_64-pc-windows-msvc.exe)**.
+1. **[Download Aoi here](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-x86_64-pc-windows-msvc.exe)**.
 2. Place the executable in a user-writable folder such as Desktop or Documents (avoid `Program Files`, so in-app self-updates can replace the executable).
 3. Double-click the file to launch without installation. If Windows SmartScreen shows "Windows protected your PC", click "More info" and then "Run anyway".
 
@@ -54,7 +54,7 @@ If you play on a phone or tablet, switch the capture source under `≡` → `配
 | --- | --- | --- |
 | Android | Android 11+ device and Windows 11 PC or Mac over USB or same Wi-Fi (no phone app or `adb` install needed) | [Android guide](docs/guide/android.md) |
 | iPhone | iPhone with a free RTMP streaming app (Moblin) on the same Wi-Fi as your Windows 11 PC or Mac | [Streaming guide](docs/guide/stream.md) |
-| macOS | [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-universal-apple-darwin.dmg) (allow first launch in System Settings → Privacy & Security; phone capture only) | [macOS guide](docs/guide/mac.md) |
+| macOS | [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-universal-apple-darwin.dmg) (allow first launch in System Settings → Privacy & Security; phone capture only) | [macOS guide](docs/guide/mac.md) |
 
 Running on macOS hardware, Android wireless debugging, and streaming from an iPhone have not yet been tested on physical devices.
 

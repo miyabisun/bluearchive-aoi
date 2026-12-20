@@ -28,7 +28,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 
 ## ダウンロードと起動
 
-1. **[ここを押して Aoi をダウンロード](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-x86_64-pc-windows-msvc.exe)** します。
+1. **[ここを押して Aoi をダウンロード](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-x86_64-pc-windows-msvc.exe)** します。
 2. ダウンロードしたファイルを、デスクトップや「ドキュメント」など好きなフォルダに置きます。
 3. ファイルをダブルクリックすると、インストール作業なしでそのまま起動します。
 
@@ -106,7 +106,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 | --- | --- | --- |
 | Android 版 | Android 11 以降の端末と Windows 11 PC または Mac（USB ケーブルまたは同一 Wi-Fi） | スマホへのアプリ導入や PC への `adb` 導入は不要です。USB デバッグまたはワイヤレスデバッグの QR コード読み取りで直接つながります → [Android の接続手順](docs/guide/android.md) |
 | iOS 版 | 無料配信アプリ（Moblin など）を入れた iPhone と同一 Wi-Fi 上の Windows 11 PC または Mac | Aoi に表示される QR コードを Moblin で読み取り、ローカルネットワーク内の RTMP 配信で画面を送ります → [配信アプリの接続手順](docs/guide/stream.md) |
-| macOS 本体 | Apple シリコンまたは Intel の Mac | Releases から [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-universal-apple-darwin.dmg) を入れ、初回のみ「システム設定 → プライバシーとセキュリティ」で起動を許可します。PC 版ゲームは Windows 専用のため、スマホからの画面取り込み専用です → [macOS の導入手順](docs/guide/mac.md) |
+| macOS 本体 | Apple シリコンまたは Intel の Mac | Releases から [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-universal-apple-darwin.dmg) を入れ、初回のみ「システム設定 → プライバシーとセキュリティ」で起動を許可します。PC 版ゲームは Windows 専用のため、スマホからの画面取り込み専用です → [macOS の導入手順](docs/guide/mac.md) |
 
 なお、macOS 本体での動作、Android のワイヤレスデバッグ接続、および iPhone からの配信取り込みは実機未検証です。
 
