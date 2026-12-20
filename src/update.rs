@@ -1,4 +1,4 @@
-//! Updating the app from its Forgejo releases: the latest release's exe,
+//! Updating the app from its GitHub releases: the latest release's exe,
 //! checked against the SHA-256 published beside it, takes the running exe's
 //! place, which is kept aside until the next start. On macOS the app is not
 //! replaced: the release page is opened to take its disk image by hand.
@@ -11,9 +11,9 @@ use std::{fmt::Write as _, io::Read as _, path::PathBuf};
 use sha2::{Digest, Sha256};
 
 /// The default repository web address: `/releases/latest` redirects to the latest
-/// release's tag (`/releases/tag/v0.3.63`), or returns HTTP 404 when there is none,
-/// and its files lie at `/releases/download/<tag>/<name>`.
-const REPOSITORY: &str = "https://git.sis.jp/miyabisun/bluearchive-aoi";
+/// release's tag (`/releases/tag/v0.3.64`), or to `/releases` (or HTTP 404) when
+/// there is none, and its files lie at `/releases/download/<tag>/<name>`.
+const REPOSITORY: &str = "https://github.com/miyabisun/bluearchive-aoi";
 /// Environment variable that overrides `REPOSITORY` (trailing `/` normalized).
 const UPDATE_URL_ENV: &str = "BLUEARCHIVE_AOI_UPDATE_URL";
 /// The release's file for this OS, and its SHA-256 beside it with this suffix.
@@ -119,8 +119,28 @@ fn get(url: &str) -> Result<ureq::Response, String> {
         .map_err(|e| e.to_string())
 }
 
+fn is_releases_index(repository: &str, address: &str) -> bool {
+    let Some(repo) = normalize_repository(repository) else {
+        return false;
+    };
+    address.trim_end_matches('/') == format!("{repo}/releases")
+}
+
+fn resolve_latest_url<'a>(repository: &str, url: &'a str) -> Result<Option<&'a str>, String> {
+    if let Some(tag) = tag_of_for(repository, url) {
+        return Ok(Some(tag));
+    }
+    if is_releases_index(repository, url) {
+        return Ok(None);
+    }
+    Err(format!(
+        "公開されたリリースが見つかりません（{url} へ転送）"
+    ))
+}
+
 /// The latest release's tag at `repository`, from where its `/releases/latest` page
-/// redirects to. Returns `Ok(None)` when no release is published (HTTP 404).
+/// redirects to. Returns `Ok(None)` when no release is published yet (redirect to
+/// `/releases` or HTTP 404).
 pub fn latest_from(repository: &str) -> Result<Option<String>, String> {
     let repo = normalize_repository(repository)
         .ok_or_else(|| "アップデート元の URL が空です".to_owned())?;
@@ -130,10 +150,7 @@ pub fn latest_from(repository: &str) -> Result<Option<String>, String> {
         .call()
     {
         Ok(response) => {
-            let url = response.get_url();
-            tag_of_for(repo, url)
-                .map(|tag| Some(tag.to_owned()))
-                .ok_or_else(|| format!("公開されたリリースが見つかりません（{url} へ転送）"))
+            resolve_latest_url(repo, response.get_url()).map(|tag| tag.map(str::to_owned))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -237,7 +254,7 @@ mod tests {
                 let got_path = first_line.split_whitespace().nth(1).unwrap_or("");
                 assert_eq!(
                     got_path, expected_path,
-                    "unexpected request path in mock Forgejo server"
+                    "unexpected request path in mock release server"
                 );
                 stream
                     .write_all(response.as_bytes())
@@ -251,11 +268,11 @@ mod tests {
     #[test]
     fn the_latest_tag_is_where_the_latest_release_page_sends_to() {
         let page =
-            |rest: &str| format!("https://git.sis.jp/miyabisun/bluearchive-aoi/releases{rest}");
+            |rest: &str| format!("https://github.com/miyabisun/bluearchive-aoi/releases{rest}");
         assert_eq!(
-            tag_of(&page("/tag/v0.3.63")),
-            Some("v0.3.63"),
-            "valid Forgejo release tag URL"
+            tag_of(&page("/tag/v0.3.64")),
+            Some("v0.3.64"),
+            "valid GitHub release tag URL"
         );
         // No release published: the list of releases.
         assert_eq!(tag_of(&page("")), None, "releases index has no tag");
@@ -263,37 +280,37 @@ mod tests {
         assert_eq!(tag_of(&page("/tag/")), None, "empty tag segment");
         assert_eq!(tag_of(&page("/tag/nightly")), None, "non-semver tag");
         assert_eq!(
-            tag_of(&page("/tag/v0.3.63/extra")),
+            tag_of(&page("/tag/v0.3.64/extra")),
             None,
             "extra path segment after tag"
         );
         assert_eq!(
-            tag_of("https://git.sis.jp/someone/else/releases/tag/v9.0.0"),
+            tag_of("https://github.com/someone/else/releases/tag/v9.0.0"),
             None,
-            "different repository on the same Forgejo host is rejected"
+            "different repository on GitHub is rejected"
         );
         assert_eq!(
-            tag_of("https://git.sis.jp/miyabisun/bluearchive-aoi-other/releases/tag/v9.0.0"),
+            tag_of("https://github.com/miyabisun/bluearchive-aoi-other/releases/tag/v9.0.0"),
             None,
             "repository prefix collision is rejected"
         );
         assert_eq!(
-            tag_of("https://github.com/miyabisun/bluearchive-aoi/releases/tag/v0.3.63"),
+            tag_of("https://example.com/miyabisun/bluearchive-aoi/releases/tag/v0.3.64"),
             None,
             "different host is rejected"
         );
         assert_eq!(
             tag_of_for(
                 "https://example.local/miyabisun/bluearchive-aoi///",
-                "https://example.local/miyabisun/bluearchive-aoi/releases/tag/v0.3.63",
+                "https://example.local/miyabisun/bluearchive-aoi/releases/tag/v0.3.64",
             ),
-            Some("v0.3.63"),
+            Some("v0.3.64"),
             "trailing slashes on override repository URL are normalized"
         );
         assert_eq!(
             tag_of_for(
                 "https://example.local/miyabisun/bluearchive-aoi",
-                "https://example.local/other/repo/releases/tag/v0.3.63",
+                "https://example.local/other/repo/releases/tag/v0.3.64",
             ),
             None,
             "foreign repository is rejected for override URL too"
@@ -305,7 +322,7 @@ mod tests {
         assert_eq!(
             resolve_repository(None),
             REPOSITORY,
-            "unset override uses default Forgejo repository"
+            "unset override uses default GitHub repository"
         );
         assert_eq!(
             resolve_repository(Some("")),
@@ -328,7 +345,7 @@ mod tests {
     fn a_newer_release_is_an_update_from_its_download_addresses() {
         let update = update_of_for(REPOSITORY, "v0.1.30", "0.1.29").expect("newer release");
         assert_eq!(update.version, "v0.1.30", "version matches tag");
-        let files = "https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/v0.1.30";
+        let files = "https://github.com/miyabisun/bluearchive-aoi/releases/download/v0.1.30";
         assert_eq!(update.exe, format!("{files}/{ASSET}"), "exe download URL");
         assert_eq!(
             update.sha,
@@ -337,14 +354,14 @@ mod tests {
         );
         let overridden = update_of_for(
             "http://127.0.0.1:8080/miyabisun/bluearchive-aoi/",
-            "v0.3.63",
+            "v0.3.64",
             "0.3.60",
         )
         .expect("override newer release");
         assert_eq!(
             overridden.exe,
             format!(
-                "http://127.0.0.1:8080/miyabisun/bluearchive-aoi/releases/download/v0.3.63/{ASSET}"
+                "http://127.0.0.1:8080/miyabisun/bluearchive-aoi/releases/download/v0.3.64/{ASSET}"
             ),
             "override exe URL has no double slash"
         );
@@ -383,6 +400,27 @@ mod tests {
     }
 
     #[test]
+    fn latest_from_treats_releases_index_redirect_as_no_published_release() {
+        let (repo, handle) = spawn_http_server(vec![
+            (
+                "/miyabisun/bluearchive-aoi/releases/latest",
+                "HTTP/1.1 302 Found\r\nLocation: /miyabisun/bluearchive-aoi/releases\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "/miyabisun/bluearchive-aoi/releases",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ]);
+        let result = latest_from(&format!("{repo}/"));
+        handle.join().expect("mock server thread finished cleanly");
+        assert_eq!(
+            result,
+            Ok(None),
+            "redirect from /releases/latest to /releases means no release published, not an error"
+        );
+    }
+
+    #[test]
     fn latest_from_treats_http_404_as_no_published_release() {
         let (repo, handle) = spawn_http_server(vec![(
             "/miyabisun/bluearchive-aoi/releases/latest",
@@ -398,14 +436,14 @@ mod tests {
     }
 
     #[test]
-    fn latest_from_follows_forgejo_redirect_to_release_tag() {
+    fn latest_from_follows_redirect_to_release_tag() {
         let (repo, handle) = spawn_http_server(vec![
             (
                 "/miyabisun/bluearchive-aoi/releases/latest",
-                "HTTP/1.1 303 See Other\r\nLocation: /miyabisun/bluearchive-aoi/releases/tag/v0.3.63\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 302 Found\r\nLocation: /miyabisun/bluearchive-aoi/releases/tag/v0.3.64\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
             (
-                "/miyabisun/bluearchive-aoi/releases/tag/v0.3.63",
+                "/miyabisun/bluearchive-aoi/releases/tag/v0.3.64",
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
         ]);
@@ -413,8 +451,8 @@ mod tests {
         handle.join().expect("mock server thread finished cleanly");
         assert_eq!(
             result,
-            Ok(Some("v0.3.63".to_owned())),
-            "303 redirect to Forgejo tag URL yields the tag"
+            Ok(Some("v0.3.64".to_owned())),
+            "302 redirect to release tag URL yields the tag"
         );
     }
 
@@ -423,7 +461,7 @@ mod tests {
         let (repo, handle) = spawn_http_server(vec![
             (
                 "/miyabisun/bluearchive-aoi/releases/latest",
-                "HTTP/1.1 303 See Other\r\nLocation: /someone/else/releases/tag/v9.0.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 302 Found\r\nLocation: /someone/else/releases/tag/v9.0.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
             (
                 "/someone/else/releases/tag/v9.0.0",
@@ -435,6 +473,26 @@ mod tests {
         assert!(
             result.is_err(),
             "redirect to another repository must be rejected"
+        );
+    }
+
+    #[test]
+    fn latest_from_rejects_redirect_to_another_repositorys_releases_index() {
+        let (repo, handle) = spawn_http_server(vec![
+            (
+                "/miyabisun/bluearchive-aoi/releases/latest",
+                "HTTP/1.1 302 Found\r\nLocation: /someone/else/releases\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "/someone/else/releases",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ]);
+        let result = latest_from(&repo);
+        handle.join().expect("mock server thread finished cleanly");
+        assert!(
+            result.is_err(),
+            "redirect to another repository's releases index must be rejected"
         );
     }
 

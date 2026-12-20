@@ -2,7 +2,7 @@
 
 <p align="center"><img src="docs/aoi.png" width="220" alt="Aoi, holding a monocle and a finance binder"></p>
 
-<p align="center"><a href="#download-and-run"><b>Download</b></a> ｜ <a href="docs/index.md">Usage guide (Japanese)</a> ｜ <a href="README.md">日本語</a></p>
+<p align="center"><a href="#download-and-run"><b>Download</b></a> ｜ <a href="https://miyabisun.github.io/bluearchive-aoi/">Guide with animated diagrams (Japanese)</a> ｜ <a href="README.md">日本語</a></p>
 
 Aoi is an unofficial, free desktop app that reads your Japanese Blue Archive inventory, student progress, and shop stock directly from the screen, then calculates training material needs and daily farming priorities. Just scroll through the in-game lists and Aoi records the counts without manual spreadsheet entry.
 
@@ -26,7 +26,7 @@ The simplest setup is **Windows 11** alongside the **PC version of Blue Archive*
 
 ## Download and run
 
-1. **[Download Aoi here](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-x86_64-pc-windows-msvc.exe)**.
+1. **[Download Aoi here](https://github.com/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-x86_64-pc-windows-msvc.exe)**.
 2. Place the executable in a user-writable folder such as Desktop or Documents (avoid `Program Files`, so in-app self-updates can replace the executable).
 3. Double-click the file to launch without installation. If Windows SmartScreen shows "Windows protected your PC", click "More info" and then "Run anyway".
 
@@ -44,7 +44,7 @@ To update later, click "≡" at the top right of Aoi and choose `アップデー
 
 <p align="center"><img src="docs/shots/plan.png" width="560" alt="Aoi's Plan tab showing target settings, needed vs. held counts, and shortages in red"></p>
 
-Detailed player guides (in Japanese): [reading screens](docs/guide/reading.md), [the 育成 tab](docs/guide/plan.md), [the お仕事 tab](docs/guide/work.md), and [troubleshooting](docs/guide/trouble.md).
+Detailed player guides (in Japanese): [reading screens](https://miyabisun.github.io/bluearchive-aoi/guide/reading.html), [the 育成 tab](https://miyabisun.github.io/bluearchive-aoi/guide/plan.html), [the お仕事 tab](https://miyabisun.github.io/bluearchive-aoi/guide/work.html), and [troubleshooting](https://miyabisun.github.io/bluearchive-aoi/guide/trouble.html).
 
 ## Phones and Mac
 
@@ -52,9 +52,9 @@ If you play on a phone or tablet, switch the capture source under `≡` → `配
 
 | Platform | Requirements | Guide (Japanese) |
 | --- | --- | --- |
-| Android | Android 11+ device and Windows 11 PC or Mac over USB or same Wi-Fi (no phone app or `adb` install needed) | [Android guide](docs/guide/android.md) |
-| iPhone | iPhone with a free RTMP streaming app (Moblin) on the same Wi-Fi as your Windows 11 PC or Mac | [Streaming guide](docs/guide/stream.md) |
-| macOS | [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/download/latest/bluearchive-aoi-universal-apple-darwin.dmg) (allow first launch in System Settings → Privacy & Security; phone capture only) | [macOS guide](docs/guide/mac.md) |
+| Android | Android 11+ device and Windows 11 PC or Mac over USB or same Wi-Fi (no phone app or `adb` install needed) | [Android guide](https://miyabisun.github.io/bluearchive-aoi/guide/android.html) |
+| iPhone | iPhone with a free RTMP streaming app (Moblin) on the same Wi-Fi as your Windows 11 PC or Mac | [Streaming guide](https://miyabisun.github.io/bluearchive-aoi/guide/stream.html) |
+| macOS | [`bluearchive-aoi-universal-apple-darwin.dmg`](https://github.com/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-universal-apple-darwin.dmg) (allow first launch in System Settings → Privacy & Security; phone capture only) | [macOS guide](https://miyabisun.github.io/bluearchive-aoi/guide/mac.html) |
 
 Running on macOS hardware, Android wireless debugging, and streaming from an iPhone have not yet been tested on physical devices.
 
@@ -62,7 +62,7 @@ Running on macOS hardware, Android wireless debugging, and streaming from an iPh
 
 - Aoi never clicks, sends keystrokes, or touches game memory or network traffic.
 - All read data stays local (`Documents\Aoi\aoi.yaml` and `%APPDATA%\io.github.miyabisun.bluearchive-aoi` or `~/Library/Application Support/io.github.miyabisun.bluearchive-aoi`).
-- Network access is limited to Forgejo (`git.sis.jp`) release checks when you click `アップデートを確認`, plus local USB / LAN traffic when capturing a phone screen.
+- Network access is limited to GitHub release checks when you click `アップデートを確認`, plus local USB / LAN traffic when capturing a phone screen.
 
 ## Technical documentation
 

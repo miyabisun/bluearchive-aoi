@@ -333,7 +333,7 @@ pub struct UpdateCheck {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Asks Forgejo for the latest release (see `update`); blocks on the network.
+/// Asks GitHub for the latest release (see `update`); blocks on the network.
 pub fn check_update() -> Result<UpdateCheck, String> {
     let tag = update::latest()?;
     Ok(UpdateCheck {

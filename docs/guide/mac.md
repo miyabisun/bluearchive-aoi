@@ -10,7 +10,7 @@ macOS 版の Aoi は、初めて開くときだけ許可が要ります。
 
 ## 入れる
 
-1. [最新版のリリースページ](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest) の「Assets」から、`.dmg` のファイルをダウンロードする
+1. [最新版のリリースページ](https://github.com/miyabisun/bluearchive-aoi/releases/latest) の「Assets」から、`.dmg` のファイルをダウンロードする
 2. ダウンロードしたファイルを開き、`bluearchive-aoi` を「アプリケーション」フォルダへドラッグする
 
 ## 初めて開く（macOS 13 Ventura 以降）

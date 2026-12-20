@@ -1,0 +1,100 @@
+name: SchaleDB
+
+# New students come with Wednesday's maintenance, and SchaleDB lists them some
+# days later. Each day the SchaleDB snapshot is refreshed (tools/schaledb/update.ps1);
+# where the students changed, the glyph banks are rebuilt so their names read
+# (build_glyphs); and the change is committed to the branch run on. Nothing is
+# tested here: the next release ships it through the local pre-push gate (cargo fmt, clippy, test),
+# but for new students, which main releases the same day untested (the user's choice of
+# 2026-10-30: 「Actionsだけ・テスト無し」).
+on:
+  schedule:
+    # Every day at 09:00 JST.
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  # To dispatch the release of new students.
+  actions: write
+
+env:
+  CARGO_HTTP_MULTIPLEXING: false
+  CARGO_NET_RETRY: 10
+  # Noto Sans JP as the banks are built with (notofonts/noto-cjk, 2021-04-30).
+  NOTO: https://github.com/notofonts/noto-cjk/raw/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/SubsetOTF/JP
+
+jobs:
+  refresh:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # Windows PowerShell, whose JavaScriptSerializer the script reads SchaleDB with.
+      - name: Refresh the snapshot
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/schaledb/update.ps1
+
+      - name: Tell what changed
+        id: changed
+        shell: pwsh
+        run: |
+          git add -A data
+          "data=$([bool](git diff --cached --name-only))" >> $env:GITHUB_OUTPUT
+          "students=$([bool](git diff --cached --name-only -- data/schaledb/students.json))" >> $env:GITHUB_OUTPUT
+
+      - name: Set up the Rust of rust-toolchain.toml
+        if: steps.changed.outputs.students == 'True'
+        run: rustup toolchain install
+
+      - name: Cache Rust dependencies
+        if: steps.changed.outputs.students == 'True'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Noto Sans JP
+        if: steps.changed.outputs.students == 'True'
+        shell: pwsh
+        run: |
+          $sha = @{
+            Regular = 'dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073'
+            Medium = 'f396a3b57256e4515be9cb41f7aac54766d654890082a9f1b5c2451b5c093d8a'
+            Bold = '1b0edfb500b73a4fa8a4fcaae1bbbd403994e08e73e3e0da37e70d3853f42c5f'
+          }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\fonts" | Out-Null
+          foreach ($weight in $sha.Keys) {
+            $file = "$env:RUNNER_TEMP\fonts\NotoSansJP-$weight.otf"
+            Invoke-WebRequest "$env:NOTO/NotoSansJP-$weight.otf" -OutFile $file
+            if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha[$weight]) { throw "$file is not the font the banks are built with" }
+          }
+
+      - name: Rebuild the glyph banks
+        if: steps.changed.outputs.students == 'True'
+        run: cargo run --release --example build_glyphs -- "$env:RUNNER_TEMP\fonts"
+
+      - name: Commit the refresh
+        if: steps.changed.outputs.data == 'True'
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data
+          git commit -m "chore: refresh the SchaleDB snapshot"
+          git push origin "HEAD:$env:GITHUB_REF_NAME"
+
+      # A patch release as agent-tools' bump.sh makes, without its gate. This job's
+      # pushes start no workflow, so the release (built from main's head) is dispatched.
+      - name: Release the new students
+        if: steps.changed.outputs.students == 'True' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A git or gh that fails stops the step, not only the last command.
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = ./tools/release/bump-patch.ps1
+          if (git ls-remote --tags origin "refs/tags/v$version") { throw "v$version is already tagged" }
+          git add Cargo.toml Cargo.lock
+          git commit -m "release: v$version"
+          git tag "v$version"
+          git push origin HEAD:main "v$version"
+          gh workflow run release.yml --ref main

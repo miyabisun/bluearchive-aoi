@@ -14,6 +14,7 @@ cargo build --release             # リリースビルド（target\release\bluea
 コミット前の一括検査は `sh tools/checks.sh` で実行します。内部では次のコマンドが走ります。
 
 ```sh
+bash tools/rust/follow.test.sh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
@@ -41,17 +42,23 @@ GPUI ウィンドウの UI テスト（`src/ui/tests/`）は debug ビルドで�
 
 アイテム・装備・生徒名・アイコン・スキル素材・ステージドロップ・選択ボックスのデータは、[SchaleDB](https://schaledb.com/) のスナップショット（`data/schaledb/`）とレベル経験値テーブル（`data/schaledb/growth.json`、[electricgoat/ba-data](https://github.com/electricgoat/ba-data) 由来）、およびショップ価格定義（`data/shops.yaml`）としてバイナリに組み込まれます。SchaleDB 未収録の直近実装データは `data/extra/` で補完できます。
 
-SchaleDB スナップショットを更新するときは `powershell -File tools/schaledb/update.ps1` を実行します。新生徒が追加された場合は字形バンクを更新したうえでパッチリリースを作成します。
+手動で SchaleDB スナップショットを更新するときは `powershell -File tools/schaledb/update.ps1` を実行します。GitHub Actions の日次ワークフロー（`.github/workflows/schaledb.yml`）も毎日同スクリプトを実行しており、新生徒が追加された日は字形バンクを更新したうえで自動でパッチリリースを作成します。
 
-## リリースとローカル配備
+## Rust バージョンの追従とリリース
 
-バージョン番号は `Cargo.toml` と `Cargo.lock` の 2 か所で管理し、Forgejo Releases（`https://git.sis.jp/miyabisun/bluearchive-aoi/releases`）からバイナリと SHA-256 を公開します。自己更新の接続先は既定で `https://git.sis.jp/miyabisun/bluearchive-aoi` ですが、環境変数 `BLUEARCHIVE_AOI_UPDATE_URL` で上書きできます。
+このリポジトリの Rust バージョンは固定し続けず、GitHub Actions ランナーが搭載する最新の安定版へ追従します。バージョン番号の記載箇所は `rust-toolchain.toml` の 1 か所だけです。
 
 | 目的 | コマンド | 動作 |
 | --- | --- | --- |
+| 差分確認 | `bash tools/rust/follow.sh` | リポジトリと GitHub ランナーの Rust バージョンを比較し、遅れていれば終了コード 10 を返す |
+| 自動追従 | `bash tools/rust/follow.sh --apply` | `rust-toolchain.toml` を更新し、全検査を通過したらコミットする（失敗時は変更を戻す） |
+| 修正込みで追従 | `bash tools/rust/follow.sh --mend` | `rust-toolchain.toml` のみ書き換える。新しい clippy 指摘などを修正してから `--apply` で 1 コミットにまとめる |
 | バージョン上げ | `powershell -File tools/release/bump-patch.ps1` | `Cargo.toml` と `Cargo.lock` のパッチバージョンを 1 つ上げて新しいバージョンを出力する |
-| Release 公開 | `powershell -File tools/release/publish-release.ps1` | `cargo build --release --locked` でビルドし、`bluearchive-aoi-x86_64-pc-windows-msvc.exe` と `.sha256` を Forgejo Releases へ冪等に作成・添付する |
 | ローカル配備 | `powershell -File tools/release/deploy-local.ps1` | 稼働中の `%LOCALAPPDATA%\Programs\bluearchive-aoi\bluearchive-aoi.exe` を安全に差し替えて常駐再起動し、SHA-256 と `:4731/mcp` のバージョンを確認する |
+
+`.githooks/pre-push` は `main` への push 時にランナーのバージョン（[actions/runner-images](https://github.com/actions/runner-images)）を確認し、遅れている場合は追従コミットを作成して一旦 push を止めます。再度 push すると追従コミットが送信され、GitHub Actions（`.github/workflows/release.yml`）が公開を行わずにビルドだけを実行して新しいツールチェインのキャッシュを温める仕組みです。`gh` コマンドが無い環境やオフライン時、または `FOLLOW_RUST=off` を指定したときはこの確認をスキップします。
+
+本番のリリースは `main` ブランチ先端の `release: vX.Y.Z` コミットと同一 SHA を指す `vX.Y.Z` タグが push されたときにビルド・公開されます。Windows 版（`bluearchive-aoi-x86_64-pc-windows-msvc.exe` と `.exe.sha256`）および macOS Universal 版（`bluearchive-aoi-universal-apple-darwin.dmg` と `.dmg.sha256`）が GitHub Releases（`https://github.com/miyabisun/bluearchive-aoi/releases`）に添付されます。自己更新の接続先は既定で `https://github.com/miyabisun/bluearchive-aoi` ですが、環境変数 `BLUEARCHIVE_AOI_UPDATE_URL` で上書きできます。
 
 ダウンロードしたバイナリの SHA-256 ハッシュを手元で照合する場合は次のコマンドを実行します。
 
