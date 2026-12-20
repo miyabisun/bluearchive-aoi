@@ -125,7 +125,7 @@ pub enum UpdateState {
     Failed(String),
 }
 
-/// How the window asks for the latest release and takes it: GitHub's in the app, a test's own
+/// How the window asks for the latest release and takes it: Forgejo's in the app, a test's own
 /// in the tests.
 #[derive(Clone, Copy)]
 pub struct Updates {

@@ -56,7 +56,7 @@ title: 困ったとき
 
 - 下に、Windows の返した理由が出ます。
 - ゲームと Aoi を一度閉じて、起動し直してください。
-- 直らないときは、出ている理由を添えて [GitHub の Issues](https://github.com/miyabisun/bluearchive-aoi/issues) で知らせてください。
+- 直らないときは、出ている理由を添えて [Issues](https://git.sis.jp/miyabisun/bluearchive-aoi/issues) で知らせてください。
 
 </details>
 

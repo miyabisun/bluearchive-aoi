@@ -318,6 +318,10 @@ static RESTARTS: AtomicUsize = AtomicUsize::new(0);
 #[gpui::test]
 fn what_is_saved_is_restored_once_the_user_says_so(cx: &mut TestAppContext) {
     let (aoi, core, vcx) = open(cx, &Kept::default());
+    // Windows shows extra settings groups (overlay and cursor), so give the settings page room
+    // for the export notice and restore confirmation buttons inside the viewport.
+    vcx.simulate_resize(gpui::size(gpui::px(720.), gpui::px(1000.)));
+    vcx.run_until_parked();
     answering(
         &aoi,
         vcx,

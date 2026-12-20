@@ -6,7 +6,7 @@ title: Aoi の使い方
 
 ## はじめる
 
-- [ダウンロードと起動](https://github.com/miyabisun/bluearchive-aoi#ダウンロードと起動)（Windows）
+- [ダウンロードと起動](https://git.sis.jp/miyabisun/bluearchive-aoi#ダウンロードと起動)（Windows）
 - [macOS で初めて開く](guide/mac.md)
 - スマホで遊ぶとき: [Android](guide/android.md)・[iPhone](guide/stream.md)
 - iPhone と、Mac でスマホを読む使い方は、まだ確かめていません

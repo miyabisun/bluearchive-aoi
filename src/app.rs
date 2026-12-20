@@ -333,12 +333,14 @@ pub struct UpdateCheck {
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Asks GitHub for the latest release (see `update`); blocks on the network.
+/// Asks Forgejo for the latest release (see `update`); blocks on the network.
 pub fn check_update() -> Result<UpdateCheck, String> {
     let tag = update::latest()?;
     Ok(UpdateCheck {
         current: format!("v{VERSION}"),
-        latest: update::update_of(&tag, VERSION).map(|u| u.version),
+        latest: tag
+            .and_then(|tag| update::update_of(&tag, VERSION))
+            .map(|u| u.version),
         installs: cfg!(windows),
     })
 }
@@ -348,7 +350,9 @@ pub fn check_update() -> Result<UpdateCheck, String> {
 #[cfg(windows)]
 pub fn apply_update() -> Result<(), String> {
     let tag = update::latest()?;
-    let update = update::update_of(&tag, VERSION).ok_or("最新のバージョンです")?;
+    let update = tag
+        .and_then(|tag| update::update_of(&tag, VERSION))
+        .ok_or("最新のバージョンです")?;
     update::install(&update)
 }
 

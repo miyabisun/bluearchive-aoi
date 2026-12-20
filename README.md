@@ -4,7 +4,7 @@
 
 <p align="center">「これは総決算どころではないわね……」<br>「少し集中するわ。タスクを整理するからリソースを見せてもらえるかしら？」</p>
 
-<p align="center"><a href="#ダウンロードと起動"><b>ダウンロード</b></a> ｜ <a href="https://miyabisun.github.io/bluearchive-aoi/">動く図付きの使い方ガイド</a> ｜ <a href="README.en.md">English</a></p>
+<p align="center"><a href="#ダウンロードと起動"><b>ダウンロード</b></a> ｜ <a href="docs/index.md">使い方ガイド</a> ｜ <a href="README.en.md">English</a></p>
 
 Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成状況・ショップの在庫を画面から自動で読み取り、育成計画や日課の周回先を計算する非公式の無料デスクトップアプリです。ゲームの一覧画面をスクロールするだけで所持数を記録できるため、スプレッドシートへの手入力や数式の管理が不要になります。
 
@@ -28,7 +28,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 
 ## ダウンロードと起動
 
-1. **[ここを押して Aoi をダウンロード](https://github.com/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-x86_64-pc-windows-msvc.exe)** します。
+1. **[ここを押して Aoi をダウンロード](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-x86_64-pc-windows-msvc.exe)** します。
 2. ダウンロードしたファイルを、デスクトップや「ドキュメント」など好きなフォルダに置きます。
 3. ファイルをダブルクリックすると、インストール作業なしでそのまま起動します。
 
@@ -37,7 +37,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 <details>
 <summary>置き場所の注意とアップデートの方法</summary>
 
-「Program Files」など、管理者権限が必要なフォルダには置かないでください。アプリ内からのアップデートで実行ファイルを入れ替えられなくなります。直接リンクからダウンロードできない場合は、[最新バージョンのリリースページ](https://github.com/miyabisun/bluearchive-aoi/releases/latest) の下にある「Assets」から `bluearchive-aoi-x86_64-pc-windows-msvc.exe` を選んでください。
+「Program Files」など、管理者権限が必要なフォルダには置かないでください。アプリ内からのアップデートで実行ファイルを入れ替えられなくなります。直接リンクからダウンロードできない場合は、[最新バージョンのリリースページ](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest) の下にある「Assets」から `bluearchive-aoi-x86_64-pc-windows-msvc.exe` を選んでください。
 
 新しいバージョンが出たときは、Aoi の右上にある「≡」から設定を開き、「アップデートを確認」を押します。更新があれば「更新して再起動」ボタンが出るので、押すだけで新しいバージョンに切り替わります。
 
@@ -96,7 +96,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 | 学園交流会・特別依頼 | 固有武器素材・レポート・クレジットの「生徒何人分」換算 |
 | 月末ショップ・通常アイテム | 総力戦・大決戦・合同火力演習・指名手配・熟達証書の購入予約と残りコイン計算、および通常アイテムショップ用のクレジットと強化珠の人数分比較 |
 
-各セクションの詳しい見方は [お仕事タブのガイド](https://miyabisun.github.io/bluearchive-aoi/guide/work.html) でも確認できます。
+各セクションの詳しい見方は [お仕事タブのガイド](docs/guide/work.md) でも確認できます。
 
 ## スマホ版と macOS で使うとき
 
@@ -104,9 +104,9 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 
 | 遊ぶ環境 | 用意するもの | 接続の概要と詳しい手順 |
 | --- | --- | --- |
-| Android 版 | Android 11 以降の端末と Windows 11 PC または Mac（USB ケーブルまたは同一 Wi-Fi） | スマホへのアプリ導入や PC への `adb` 導入は不要です。USB デバッグまたはワイヤレスデバッグの QR コード読み取りで直接つながります → [Android の接続手順](https://miyabisun.github.io/bluearchive-aoi/guide/android.html) |
-| iOS 版 | 無料配信アプリ（Moblin など）を入れた iPhone と同一 Wi-Fi 上の Windows 11 PC または Mac | Aoi に表示される QR コードを Moblin で読み取り、ローカルネットワーク内の RTMP 配信で画面を送ります → [配信アプリの接続手順](https://miyabisun.github.io/bluearchive-aoi/guide/stream.html) |
-| macOS 本体 | Apple シリコンまたは Intel の Mac | Releases から [`bluearchive-aoi-universal-apple-darwin.dmg`](https://github.com/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-universal-apple-darwin.dmg) を入れ、初回のみ「システム設定 → プライバシーとセキュリティ」で起動を許可します。PC 版ゲームは Windows 専用のため、スマホからの画面取り込み専用です → [macOS の導入手順](https://miyabisun.github.io/bluearchive-aoi/guide/mac.html) |
+| Android 版 | Android 11 以降の端末と Windows 11 PC または Mac（USB ケーブルまたは同一 Wi-Fi） | スマホへのアプリ導入や PC への `adb` 導入は不要です。USB デバッグまたはワイヤレスデバッグの QR コード読み取りで直接つながります → [Android の接続手順](docs/guide/android.md) |
+| iOS 版 | 無料配信アプリ（Moblin など）を入れた iPhone と同一 Wi-Fi 上の Windows 11 PC または Mac | Aoi に表示される QR コードを Moblin で読み取り、ローカルネットワーク内の RTMP 配信で画面を送ります → [配信アプリの接続手順](docs/guide/stream.md) |
+| macOS 本体 | Apple シリコンまたは Intel の Mac | Releases から [`bluearchive-aoi-universal-apple-darwin.dmg`](https://git.sis.jp/miyabisun/bluearchive-aoi/releases/latest/download/bluearchive-aoi-universal-apple-darwin.dmg) を入れ、初回のみ「システム設定 → プライバシーとセキュリティ」で起動を許可します。PC 版ゲームは Windows 専用のため、スマホからの画面取り込み専用です → [macOS の導入手順](docs/guide/mac.md) |
 
 なお、macOS 本体での動作、Android のワイヤレスデバッグ接続、および iPhone からの配信取り込みは実機未検証です。
 
@@ -124,7 +124,7 @@ Aoi はブルーアーカイブ（日本版）の所持素材・生徒の育成�
 | キャプチャ失敗 | Windows の画面取り込みに失敗しています。ゲームと Aoi を一度閉じて起動し直してください |
 | 取り込み元なし | macOS 版でスマホが接続されていない状態です。設定の「配信方法」から接続してください |
 
-実装されたばかりの新生徒は、SchaleDB 側のデータ反映後に自動でアップデートが配信されます。数日後に設定の「アップデートを確認」から最新バージョンへ更新してください。詳しい対処法は [困ったときのガイド](https://miyabisun.github.io/bluearchive-aoi/guide/trouble.html) にまとめています。
+実装されたばかりの新生徒は、SchaleDB 側のデータ反映後に新しいバージョンとして公開されます。設定の「アップデートを確認」から最新バージョンへ更新してください。詳しい対処法は [困ったときのガイド](docs/guide/trouble.md) にまとめています。
 
 ## 安全性とデータの扱い
 
@@ -132,7 +132,7 @@ Aoi はゲームの画面を横から見るだけで、クリックやキー入�
 
 読み取った所持数や設定はすべてお使いのパソコン内（自動出力の `ドキュメント\Aoi\aoi.yaml` と、`%APPDATA%\io.github.miyabisun.bluearchive-aoi` または `~/Library/Application Support/io.github.miyabisun.bluearchive-aoi`）だけに保存されます。プレイヤー情報や所持データが外部サーバーへ送信されることはありません。
 
-インターネットへ接続するのは、設定で「アップデートを確認」を押して GitHub から新しいバージョンを確認・ダウンロードするときだけです。スマートフォンとの画面転送も USB ケーブルまたは同一 LAN 内で完結します。また、Windows でゲーム内カーソル強調の写り込みを避けたい場合は、設定の「マウスカーソル変更」から Aoi 起動中だけシステムカーソルを見やすい色へ変更できます。
+インターネットへ接続するのは、設定で「アップデートを確認」を押して Forgejo（`git.sis.jp`）から新しいバージョンを確認・ダウンロードするときだけです。スマートフォンとの画面転送も USB ケーブルまたは同一 LAN 内で完結します。また、Windows でゲーム内カーソル強調の写り込みを避けたい場合は、設定の「マウスカーソル変更」から Aoi 起動中だけシステムカーソルを見やすい色へ変更できます。
 
 使うのをやめるときは、ダウンロードした実行ファイル（macOS は `bluearchive-aoi.app`）を削除するだけで完了します。記録したデータも消したい場合は、上記の `ドキュメント\Aoi` フォルダとデータ保存先フォルダを削除してください。
 

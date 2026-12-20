@@ -8,7 +8,7 @@ title: ゲームの画面を読ませる
 
 <div class="movie" data-spec="reading"></div>
 
-- 先に Aoi とブルーアーカイブを起動しておきます（[Aoi の入手](https://github.com/miyabisun/bluearchive-aoi#ダウンロードと起動)）。
+- 先に Aoi とブルーアーカイブを起動しておきます（[Aoi の入手](https://git.sis.jp/miyabisun/bluearchive-aoi#ダウンロードと起動)）。
 - 読めているかは、Aoi の右上の表示で分かります（「アイテムを集計中」など。[表示の意味](trouble.md#右上の表示の意味)）。
 - スマホで遊ぶときは、先に画面を Aoi へ送ります（[Android](android.md)・[iPhone](stream.md)）。
 

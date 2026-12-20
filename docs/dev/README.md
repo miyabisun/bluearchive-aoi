@@ -1,6 +1,6 @@
 # Aoi 技術資料
 
-利用者向けの導入手順と基本的な使い方はトップページの [README.md](../../README.md) を、動く図付きの操作ガイドは [GitHub Pages](https://miyabisun.github.io/bluearchive-aoi/)（ソースは [docs/guide/](../guide)）を参照してください。
+利用者向けの導入手順と基本的な使い方はトップページの [README.md](../../README.md) を、操作ガイドは [docs/guide/](../guide) を参照してください。
 このフォルダには Aoi の内部仕様・外部連携・開発手順をまとめています。
 
 | 文書 | 内容 |
