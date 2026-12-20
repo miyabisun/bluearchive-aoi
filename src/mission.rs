@@ -572,10 +572,10 @@ mod tests {
     use image::{Rgb, imageops};
 
     use super::*;
+    #[cfg(windows)]
+    use crate::guide::{Direction, Mark, Role, Shape};
     use crate::{
-        Recognizer,
-        guide::{self, Direction, Mark, Role, Shape},
-        screen, student,
+        Recognizer, guide, screen, student,
         work::{Farm, FarmStage, NextStage},
     };
 

@@ -803,11 +803,17 @@ impl Latest {
         }
     }
 
+    /// On-demand CPU readback of the latest captured frame (native client resolution).
+    fn latest_frame(&self) -> Option<RgbImage> {
+        self.capture_game().ok().flatten()
+    }
+}
+
+impl FrameSource for Latest {
     /// Returns whether a captured frame is currently available without triggering GPU readback.
     fn has_frame(&self) -> bool {
-        let external = self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed);
         #[cfg(windows)]
-        if !external {
+        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
             let guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
             if guard
                 .as_ref()
@@ -816,7 +822,6 @@ impl Latest {
                 return true;
             }
         }
-        let _ = external;
         self.last_cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -825,10 +830,9 @@ impl Latest {
 
     /// On-demand CPU readback of the latest captured frame (native client resolution),
     /// propagating GPU readback errors to callers such as MCP tools.
-    fn try_latest_frame(&self) -> Result<Option<RgbImage>, String> {
-        let external = self.phone.load(Ordering::Relaxed) || self.cast.load(Ordering::Relaxed);
+    fn capture_game(&self) -> Result<Option<RgbImage>, String> {
         #[cfg(windows)]
-        if !external {
+        if !self.phone.load(Ordering::Relaxed) && !self.cast.load(Ordering::Relaxed) {
             let mut guard = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(pipe) = guard.as_mut()
                 && let Some(image) = pipe.readback_full()?
@@ -836,30 +840,12 @@ impl Latest {
                 return Ok(Some(image));
             }
         }
-        let _ = external;
         Ok(self
             .last_cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
             .cloned())
-    }
-
-    /// On-demand CPU readback of the latest captured frame (native client resolution).
-    fn latest_frame(&self) -> Option<RgbImage> {
-        self.try_latest_frame().ok().flatten()
-    }
-}
-
-struct LatestFrames(Arc<Latest>);
-
-impl FrameSource for LatestFrames {
-    fn capture_game(&self) -> Result<Option<RgbImage>, String> {
-        self.0.try_latest_frame()
-    }
-
-    fn has_frame(&self) -> bool {
-        self.0.has_frame()
     }
 }
 
@@ -997,15 +983,15 @@ pub fn start_observing(
 ) -> Watcher {
     let board = Arc::new(Board {
         seen: Mutex::new((Seen::default(), None)),
-        live: live.clone(),
+        live,
         report: Box::new(report),
     });
     let latest = Arc::new(Latest::default());
-    live.set_frame_source(Some(Arc::new(LatestFrames(Arc::clone(&latest)))));
+    board.live.set_frame_source(Some(latest.clone()));
     let frames = Arc::new(AtomicU32::new(0));
     let phone = {
         let (latest, windowed, board) = (latest.clone(), latest.clone(), board.clone());
-        let (live_frame, live_link) = (live.clone(), live.clone());
+        let (live_frame, live_link) = (board.live.clone(), board.live.clone());
         Arc::new(Phone::new(
             phone_dir,
             latest.paused.clone(),
@@ -1041,7 +1027,7 @@ pub fn start_observing(
         board: board.clone(),
         latest: latest.clone(),
         phone: phone.clone(),
-        cast: receiver(&latest, &board, &live),
+        cast: receiver(&latest, &board, &board.live),
     };
 
     // The reader: the newest frame into the tally.
@@ -1086,7 +1072,7 @@ pub fn start_observing(
     phone.start();
     // The watcher: the game's window into a capture, and the frame rate.
     #[cfg(windows)]
-    thread::spawn(move || window::look(&board, &latest, &live, &frames));
+    thread::spawn(move || window::look(&board, &latest, &board.live, &frames));
     #[cfg(not(windows))]
     board.update(|seen| seen.game = Game::NoSource);
     watcher
@@ -3315,11 +3301,11 @@ mod tests {
     fn cpu_frames_are_shared_without_cloning_until_latest_frame_is_requested() {
         use std::sync::Arc;
 
-        fn unwrap_cpu(item: super::WorkItem) -> Option<Arc<image::RgbImage>> {
+        fn unwrap_cpu(item: super::WorkItem) -> Arc<image::RgbImage> {
             match item {
-                super::WorkItem::Cpu(img) => Some(img),
+                super::WorkItem::Cpu(img) => img,
                 #[cfg(windows)]
-                _ => None,
+                super::WorkItem::GpuIncoming => panic!("expected CPU work item"),
             }
         }
 
@@ -3328,7 +3314,7 @@ mod tests {
             image::RgbImage::from_fn(4, 3, |x, y| [(x * 10) as u8, (y * 20) as u8, 99].into());
         let expected = frame.clone();
         latest.put(frame);
-        let queued = unwrap_cpu(latest.take().0).expect("expected CPU work item");
+        let queued = unwrap_cpu(latest.take().0);
         let cached = latest
             .last_cpu
             .lock()
@@ -3347,13 +3333,13 @@ mod tests {
     }
 
     #[test]
-    fn latest_frames_adapter_reports_availability_and_reads_on_demand() {
+    fn latest_reports_availability_and_reads_on_demand() {
         use std::sync::Arc;
 
         use crate::live::FrameSource;
 
         let latest = Arc::new(super::Latest::default());
-        let source = super::LatestFrames(Arc::clone(&latest));
+        let source: Arc<dyn FrameSource> = latest.clone();
         assert!(!source.has_frame(), "no frame before put");
         assert_eq!(
             source.capture_game().expect("empty capture succeeds"),

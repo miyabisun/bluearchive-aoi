@@ -3,10 +3,8 @@ name: SchaleDB
 # New students come with Wednesday's maintenance, and SchaleDB lists them some
 # days later. Each day the SchaleDB snapshot is refreshed (tools/schaledb/update.ps1);
 # where the students changed, the glyph banks are rebuilt so their names read
-# (build_glyphs); and the change is committed to the branch run on. Nothing is
-# tested here: the next release ships it through the local pre-push gate (cargo fmt, clippy, test),
-# but for new students, which main releases the same day untested (the user's choice of
-# 2026-10-30: 「Actionsだけ・テスト無し」).
+# (build_glyphs); and the change is committed to the branch run on. New students
+# trigger a release on main without running the local pre-push checks.
 on:
   schedule:
     # Every day at 09:00 JST.
@@ -69,7 +67,7 @@ jobs:
 
       - name: Rebuild the glyph banks
         if: steps.changed.outputs.students == 'True'
-        run: cargo run --release --example build_glyphs -- "$env:RUNNER_TEMP\fonts"
+        run: cargo run --release --locked --example build_glyphs -- "$env:RUNNER_TEMP\fonts"
 
       - name: Commit the refresh
         if: steps.changed.outputs.data == 'True'

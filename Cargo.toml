@@ -2,8 +2,9 @@
 name = "bluearchive-aoi"
 version = "0.3.64"
 edition = "2024"
+rust-version = "1.100.1"
 license = "MIT"
-description = "Reads item kinds and counts from the Blue Archive item list"
+description = "Reads Blue Archive inventory, student progress, and shop stock from the screen to plan training and farming"
 repository = "https://github.com/miyabisun/bluearchive-aoi"
 
 [lib]
@@ -36,13 +37,12 @@ libadb = { version = "0.5", default-features = false, features = ["tokio", "tls"
 embedded-io-async = "0.6"
 mdns-sd = "0.21"
 qrcode = { version = "0.14", default-features = false }
-tokio = { version = "1", features = ["net", "time", "rt", "rt-multi-thread", "macros", "io-util"] }
+tokio = { version = "1", features = ["net", "time", "rt-multi-thread", "macros", "io-util"] }
 nusb = "0.1"
 openh264 = "0.9"
 rml_rtmp = "0.8"
 bytes = "1"
-# Scaling each frame to the width it is read at (`screen::normalize`) with SIMD: 6.x needed a
-# newer Rust than the 1.96 the gate built with when this was taken up.
+# SIMD resizing for frame normalization in `screen::normalize`.
 fast_image_resize = "5.5"
 # Batched GEMM for CPU fallback of icon NCC matching.
 matrixmultiply = "0.3"
@@ -69,9 +69,8 @@ unwrap_used = "warn"
 undocumented_unsafe_blocks = "warn"
 missing_assert_message = "warn"
 
-# Recognition tests decode and scan full screenshots; unoptimized they crawl.
-# No incremental history and no debug info for the dependencies: they piled
-# up to 109GB in target/debug (2026-10-14); panics keep their line numbers.
+# Optimize full-screen recognition tests. Keep target/debug small by disabling
+# incremental builds and dependency debug info, retaining line numbers for app panics.
 [profile.dev]
 opt-level = 2
 incremental = false

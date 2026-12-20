@@ -13,6 +13,7 @@ pub enum Backend {
 }
 
 /// Shared packed template buffers uploaded once per `IconBank` to the GPU backend.
+#[cfg(windows)]
 pub(crate) struct BankUpload<'a> {
     pub num_templates: usize,
     pub coarse_pixels: usize,
@@ -22,6 +23,7 @@ pub(crate) struct BankUpload<'a> {
 }
 
 /// Per-mask template metadata uploaded once per `IconMatcher` view sharing a `GpuBank`.
+#[cfg(windows)]
 pub(crate) struct MaskUpload<'a> {
     pub num_templates: usize,
     pub mask_bit: u32,
@@ -892,53 +894,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 }
 
-#[cfg(not(windows))]
-mod d3d11 {
-    pub struct GpuBank;
-    pub struct GpuMask;
-
-    pub fn available() -> bool {
-        false
-    }
-
-    impl GpuMask {
-        pub fn upload(_spec: &super::MaskUpload<'_>) -> Option<Self> {
-            None
-        }
-    }
-
-    impl GpuBank {
-        pub fn upload(_spec: &super::BankUpload<'_>) -> Option<Self> {
-            None
-        }
-
-        pub fn score_coarse(
-            &self,
-            _mask: &GpuMask,
-            _num_cards: usize,
-            _x_rgb: &[f32],
-            _x_px: &[[f32; 2]],
-        ) -> Result<Vec<f32>, String> {
-            Err("GPU unavailable".to_owned())
-        }
-
-        pub fn score_fine(
-            &self,
-            _mask: &GpuMask,
-            _sample_size: (u32, u32),
-            _samples_rgba: &[u32],
-            _jobs: &[[u32; 4]],
-        ) -> Result<Vec<f32>, String> {
-            Err("GPU unavailable".to_owned())
-        }
-    }
-}
-
 #[cfg(windows)]
-pub(crate) use d3d11::compile_cs;
-pub(crate) use d3d11::{GpuBank, GpuMask};
+pub(crate) use d3d11::{GpuBank, GpuMask, compile_cs};
 
 /// Whether a hardware GPU compute backend is available on this machine.
 pub fn available() -> bool {
-    d3d11::available()
+    #[cfg(windows)]
+    {
+        d3d11::available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }

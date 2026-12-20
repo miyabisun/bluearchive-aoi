@@ -24,10 +24,9 @@ use fast_image_resize as fr;
 use image::{RgbImage, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    gpu::{Backend, BankUpload, GpuBank, GpuMask, MaskUpload},
-    grid::Card,
-};
+#[cfg(windows)]
+use crate::gpu::{BankUpload, GpuBank, GpuMask, MaskUpload};
+use crate::{gpu::Backend, grid::Card};
 
 /// Icon canvas height relative to the card height.
 const ICON_HEIGHT_RATIO: f32 = 0.933;
@@ -579,6 +578,7 @@ pub(crate) struct IconBank {
     per_mask: Vec<MaskData>,
     loader: Option<IconLoader>,
     fine_cache: Mutex<FineBoxCache>,
+    #[cfg(windows)]
     gpu: OnceLock<Option<GpuBank>>,
 }
 
@@ -656,12 +656,14 @@ impl IconBank {
             per_mask,
             loader,
             fine_cache: Mutex::new(FineBoxCache::default()),
+            #[cfg(windows)]
             gpu: OnceLock::new(),
         }
     }
 
     /// Uploads shared `coarse_rgba`, `fine_bounds`, and tight-bbox `fine_pixels` to GPU VRAM once,
     /// then drops the CPU `fine_pixels` copy if an on-demand `IconLoader` is attached.
+    #[cfg(windows)]
     fn gpu_bank(&self) -> Option<&GpuBank> {
         self.gpu
             .get_or_init(|| {
@@ -813,6 +815,7 @@ fn needed_lead(score: f32) -> f32 {
 }
 
 /// Packs an `RgbImage` into `u32` RGBA8 (`R | G<<8 | B<<16`) for GPU upload.
+#[cfg(windows)]
 fn pack_rgb_u32(image: &RgbImage, out: &mut Vec<u32>) {
     for &[r, g, b] in image.as_raw().as_chunks::<3>().0 {
         out.push(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
@@ -1131,6 +1134,7 @@ pub struct IconMatcher {
     len: usize,
     /// The rarity of each icon's items, where they agree.
     rarity: Vec<Option<Rarity>>,
+    #[cfg(windows)]
     gpu_mask: OnceLock<Option<GpuMask>>,
 }
 
@@ -1156,6 +1160,7 @@ impl IconMatcher {
             mask_idx,
             len,
             rarity,
+            #[cfg(windows)]
             gpu_mask: OnceLock::new(),
         }
     }
@@ -1183,9 +1188,17 @@ impl IconMatcher {
     /// Pre-uploads coarse and fine templates to GPU memory so the first matched frame pays no
     /// upload latency. Returns `true` if the GPU backend is ready.
     pub fn warm_gpu(&self) -> bool {
-        self.gpu_handles().is_some()
+        #[cfg(windows)]
+        {
+            self.gpu_handles().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
+    #[cfg(windows)]
     fn gpu_handles(&self) -> Option<(&GpuBank, &GpuMask)> {
         let bank = self.bank.gpu_bank()?;
         let mask = self
@@ -1321,16 +1334,15 @@ impl IconMatcher {
         &self,
         looks: &[Look],
         candidates: &[usize],
-        backend: Backend,
+        #[cfg(windows)] backend: Backend,
+        #[cfg(not(windows))] _: Backend,
     ) -> Vec<Result<usize, Vec<usize>>> {
         if looks.is_empty() {
             return Vec::new();
         }
-        let gpu = match backend {
-            Backend::Cpu => None,
-            Backend::Auto | Backend::Gpu => self.gpu_handles(),
-        };
-        if let Some((gpu_bank, gpu_mask)) = gpu
+        #[cfg(windows)]
+        if backend != Backend::Cpu
+            && let Some((gpu_bank, gpu_mask)) = self.gpu_handles()
             && let Ok(found) = self.identify_all_gpu(gpu_bank, gpu_mask, looks, candidates)
         {
             return found;
@@ -1398,6 +1410,7 @@ impl IconMatcher {
     }
 
     /// Runs GPU coarse scoring across `looks` and returns each card's shortlisted template indices.
+    #[cfg(windows)]
     fn gpu_coarse_shortlists(
         &self,
         gpu_bank: &GpuBank,
@@ -1423,6 +1436,7 @@ impl IconMatcher {
 
     /// Unified GPU path across mixed `from == 0` and badged (`from > 0`) cards, running one
     /// combined 2-pass fine dispatch instead of separate batches.
+    #[cfg(windows)]
     fn identify_all_gpu(
         &self,
         gpu_bank: &GpuBank,
@@ -1467,6 +1481,7 @@ impl IconMatcher {
     }
 
     /// CPU coarse shortlisting for badged cards (`from > 0`) over the resident `coarse_rgba` buffer.
+    #[cfg(windows)]
     fn cpu_badged_shortlists(&self, looks: &[&Look], candidates: &[usize]) -> Vec<Vec<usize>> {
         let bit = self.bit();
         let shortlist_one = |look: &Look| -> Vec<usize> {
@@ -1542,6 +1557,7 @@ impl IconMatcher {
 
     /// Runs GPU fine matching (Pass 1 + Pass 2) for `looks` (supporting both `from == 0` and
     /// `from > 0`) and applies the post-ranking decision rules.
+    #[cfg(windows)]
     fn gpu_fine_and_decide(
         &self,
         gpu_bank: &GpuBank,
@@ -1649,6 +1665,7 @@ impl IconMatcher {
         Ok(self.decide_batch(ranked_per_card))
     }
 
+    #[cfg(windows)]
     fn decide_batch(
         &self,
         ranked_per_card: Vec<(Vec<Ranked<'_>>, u32)>,

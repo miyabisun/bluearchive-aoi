@@ -466,14 +466,9 @@ mod tests {
     use image::{Rgb, imageops};
 
     use super::*;
-    use crate::{
-        Recognizer,
-        guide::{self, Mark, Role},
-        kinds::SchoolMaterials,
-        quantity::Count,
-        screen,
-        work::{BountyRow, HeldCell},
-    };
+    use crate::{Recognizer, guide, quantity::Count, screen, work::BountyRow};
+    #[cfg(windows)]
+    use crate::{guide::Mark, kinds::SchoolMaterials, work::HeldCell};
 
     fn fixtures_dir() -> &'static Path {
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
@@ -623,6 +618,7 @@ mod tests {
 
     /// Builds a bounty dataset exercising unread (`None`), `0`, 4-digit (`9,999`), thousands
     /// (`125K`), and Short/Fair/Enough tones across all 5 locations.
+    #[cfg(windows)]
     fn edge_case_bounties(rec: &Recognizer) -> Vec<BountyRow> {
         let mut bounties = rec.work_rows(&[], &[], None).bounties;
         let pattern: [Option<Count>; 4] = [
@@ -987,7 +983,6 @@ mod tests {
             "edge_counts",
         );
         maybe_dump_png(&comp_edge.image, "bounty_edge_counts_1920x1080.png");
-        let _ = Role::Recommend;
     }
 
     #[cfg(windows)]

@@ -356,11 +356,7 @@ impl OverlayCompositor for SharedOverlayCompositor {
         };
 
         let kinds: Vec<&'static str> = marks.iter().map(Mark::kind_name).collect();
-        let composed = composite_marks_onto_image(base, &vp, &marks);
-        let (image, renderer_name) = match composed {
-            Ok((img, renderer)) => (img, renderer),
-            Err(_) => (base.clone(), "fallback"),
-        };
+        let (image, renderer_name) = composite_marks_onto_image(base, &vp, &marks);
 
         OverlayComposition {
             image,
@@ -379,11 +375,13 @@ fn composite_marks_onto_image(
     base: &RgbImage,
     vp: &Viewport,
     marks: &[Mark],
-) -> Result<(RgbImage, &'static str), String> {
-    let bgra = win::render_offscreen_bgra(vp, marks)?;
+) -> (RgbImage, &'static str) {
+    let Ok(bgra) = win::render_offscreen_bgra(vp, marks) else {
+        return (base.clone(), "fallback");
+    };
     let mut out = base.clone();
     blend_premultiplied_bgra(&mut out, &bgra);
-    Ok((out, "direct2d"))
+    (out, "direct2d")
 }
 
 #[cfg(not(windows))]
@@ -391,8 +389,8 @@ fn composite_marks_onto_image(
     base: &RgbImage,
     _vp: &Viewport,
     _marks: &[Mark],
-) -> Result<(RgbImage, &'static str), String> {
-    Ok((base.clone(), "stub"))
+) -> (RgbImage, &'static str) {
+    (base.clone(), "stub")
 }
 
 /// Blends a premultiplied BGRA8 buffer onto an opaque `RgbImage` in place (`source-over`).
@@ -4696,6 +4694,32 @@ mod tests {
             );
             assert!(lc.is_released(), "{label} marks buffers released");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stub_compositor_preserves_pixels_and_reports_active_marks() {
+        use crate::guide::{Role, Shape};
+
+        let state = OverlayState::new(true);
+        state.set_marks(vec![Mark::frame(
+            (100.0, 100.0, 300.0, 300.0),
+            Shape::Slanted,
+            Role::Pick,
+        )]);
+        let base = RgbImage::from_pixel(1280, 720, Rgb([12, 34, 56]));
+        let result = state
+            .compositor()
+            .composite(&base, &LiveObservation::default());
+        assert!(
+            result.overlay_active,
+            "active marks are reported without Direct2D"
+        );
+        assert_eq!(result.image, base);
+        assert_eq!(
+            result.overlay_meta,
+            Some(json!({"mark_count": 1, "kinds": ["frame"], "renderer": "stub"}))
+        );
     }
 
     #[test]
