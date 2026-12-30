@@ -1215,6 +1215,21 @@ impl Recognizer {
         )
     }
 
+    /// Reads visible cards on the overlay-only Tactical Challenge (`戦術対抗戦`) shop screen
+    /// when the top-left title and chosen menu entry have already confirmed `shop::ARENA_SCREEN`.
+    pub fn read_arena_shop_cards(&self, image: &RgbImage) -> Vec<shop::VisibleCard> {
+        self.goods.read_arena_cards(image, &self.prices)
+    }
+
+    /// Reads the overlay-only Tactical Challenge (`戦術対抗戦`) shop screen: confirms the menu
+    /// entry via `shop::told` and returns its visible cards, or `None` on any other screen.
+    pub fn read_arena_shop(&self, image: &RgbImage) -> Option<Vec<shop::VisibleCard>> {
+        if shop::told(image, &self.texts(image).glyphs) != Some(shop::ARENA_SCREEN) {
+            return None;
+        }
+        Some(self.read_arena_shop_cards(image))
+    }
+
     /// The screen whose title the top left writes (see `title`).
     pub fn read_title(&self, image: &RgbImage) -> Option<&'static str> {
         title::read(image, &self.texts(image).glyphs)

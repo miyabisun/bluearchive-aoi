@@ -58,6 +58,9 @@ fn kept(image: &image::RgbImage, only: Option<&str>) -> Vec<(f32, f32, f32, f32)
             .chain(campaign::TEXTS.iter().map(|t| campaign::text_area(t.to)))
             .chain(shop::areas())
             .collect(),
+        Some("arena-shop") => std::iter::once(title::AREA)
+            .chain(shop::arena_panel_areas())
+            .collect(),
         Some("place") => vec![title::AREA, schedule::NAME_AREA],
         Some("location") => vec![schedule::NAME_AREA],
         Some("room") => vec![schedule::ROOM_AREA],
@@ -147,6 +150,7 @@ fn main() {
                 "list",
                 "name",
                 "title",
+                "arena-shop",
                 "place",
                 "location",
                 "room",
@@ -163,7 +167,7 @@ fn main() {
             (from, to, Some(only.as_str()))
         }
         _ => panic!(
-            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|place|location|room|scrimmage|commission|mission|bounty|schedule|schedule-chosen|schedule-rooms]"
+            "usage: mask_fixture <screenshot.png> <fixture.png> [level|credit|shop|list|name|title|arena-shop|place|location|room|scrimmage|commission|mission|bounty|schedule|schedule-chosen|schedule-rooms]"
         ),
     };
     let image = image::open(from).expect("the image opens").to_rgb8();
@@ -247,6 +251,22 @@ fn verify_with_recognizer(
             let (whole, part) = (recognizer.read_shop(image), recognizer.read_shop(read));
             assert!(whole.is_some(), "{from} is no shop screen");
             assert_eq!(whole, part, "{from} reads otherwise once masked");
+        }
+        Some("arena-shop") => {
+            let (whole_title, part_title) = (title::ink(image), title::ink(read));
+            assert!(whole_title.is_some(), "{from} shows no title");
+            assert_eq!(whole_title, part_title, "{from} title reads otherwise");
+            assert_eq!(
+                shop::menu_ink(image),
+                shop::menu_ink(read),
+                "{from}'s shop menu reads otherwise once masked"
+            );
+            let (whole, part) = (
+                recognizer.read_arena_shop_cards(image),
+                recognizer.read_arena_shop_cards(read),
+            );
+            assert!(!whole.is_empty(), "{from} shows no arena shop cards");
+            assert_eq!(whole, part, "{from} arena cards read otherwise once masked");
         }
         Some("credit") => {
             let (whole, part) = (

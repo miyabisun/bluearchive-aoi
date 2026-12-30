@@ -1173,6 +1173,7 @@ enum GpuFetch {
 struct LastReading {
     shown: Option<Shown>,
     place: Option<Place>,
+    shop_view: Option<ShopView>,
     scrimmage: Option<ScrimmageSeen>,
     commission: Option<CommissionSeen>,
     mission: Option<MissionSeen>,
@@ -1186,6 +1187,7 @@ struct LastReading {
 #[derive(Default)]
 struct NonTargetReading {
     place: Option<Place>,
+    shop_view: Option<ShopView>,
     scrimmage: Option<ScrimmageSeen>,
     commission: Option<CommissionSeen>,
     mission: Option<MissionSeen>,
@@ -1455,6 +1457,10 @@ impl Read {
         let non_target = match &read {
             Some(Shown::Shop(seen)) => NonTargetReading {
                 place: Some(Place::Shop(seen.shop)),
+                shop_view: Some(ShopView {
+                    shop: seen.shop,
+                    cards: seen.cards.clone(),
+                }),
                 ..Default::default()
             },
             Some(_) => NonTargetReading::default(),
@@ -1479,6 +1485,7 @@ impl Read {
             LastReading {
                 shown: read,
                 place: non_target.place,
+                shop_view: non_target.shop_view,
                 scrimmage: non_target.scrimmage,
                 commission: non_target.commission,
                 mission: non_target.mission,
@@ -1790,6 +1797,7 @@ impl Read {
             LastReading {
                 shown: None,
                 place: non_target.place,
+                shop_view: non_target.shop_view,
                 scrimmage: non_target.scrimmage,
                 commission: non_target.commission,
                 mission: non_target.mission,
@@ -1850,6 +1858,18 @@ impl Read {
                 NonTargetReading {
                     place,
                     schedule_chosen,
+                    ..Default::default()
+                }
+            }
+            "ショップ" => {
+                let screen = recognizer.read_title_after_raw(shot, raw_title);
+                let shop_view = (screen == Some(crate::shop::ARENA_SCREEN)).then(|| ShopView {
+                    shop: crate::shop::ARENA_SCREEN,
+                    cards: recognizer.read_arena_shop_cards(shot),
+                });
+                NonTargetReading {
+                    place: screen.map(Place::Screen),
+                    shop_view,
                     ..Default::default()
                 }
             }
@@ -2193,6 +2213,7 @@ impl Read {
         let LastReading {
             shown: read,
             place,
+            shop_view,
             scrimmage,
             commission,
             mission,
@@ -2204,10 +2225,19 @@ impl Read {
         let reads = read.is_some();
         frames.fetch_add(1, Ordering::Relaxed);
         if let Some(next_place) = self.place.observe(place) {
-            if !matches!(next_place, Some(Place::Shop(_))) {
+            if !matches!(
+                next_place,
+                Some(Place::Shop(_) | Place::Screen(crate::shop::ARENA_SCREEN))
+            ) {
                 self.last_shop_view = None;
             }
             board.changed(Update::Place(next_place));
+        }
+        if let Some(shop_view) = shop_view
+            && self.last_shop_view.as_ref() != Some(&shop_view)
+        {
+            self.last_shop_view = Some(shop_view.clone());
+            board.changed(Update::ShopView(shop_view));
         }
         self.observe_scrimmage(board, scrimmage);
         self.observe_commission(board, commission);
@@ -2259,14 +2289,6 @@ impl Read {
             Some(Shown::Shop(seen)) => {
                 self.leave_list(board);
                 self.roster.clear_streak();
-                let shop_view = ShopView {
-                    shop: seen.shop,
-                    cards: seen.cards.clone(),
-                };
-                if self.last_shop_view.as_ref() != Some(&shop_view) {
-                    self.last_shop_view = Some(shop_view.clone());
-                    board.changed(Update::ShopView(shop_view));
-                }
                 let (changed, lists) = self.shop(recognizer, &seen, &now());
                 // The item list and the shops are told below, with the coins.
                 if lists.contains(&List::Equipment) {
@@ -3435,6 +3457,7 @@ mod tests {
         super::LastReading {
             shown,
             place: None,
+            shop_view: None,
             scrimmage: None,
             commission: None,
             mission: None,
@@ -3773,6 +3796,70 @@ mod tests {
         assert!(
             !read.shelves.shelves().contains_key("総力戦"),
             "resync must reset unfinished shop coin and offer streaks"
+        );
+    }
+
+    #[test]
+    fn arena_shop_frame_emits_place_and_shop_view_without_recording_shelves() {
+        use super::{Board, Seen, Update};
+        use crate::{Recognizer, keep::Kept, live::LiveState, shop::ARENA_SCREEN, tally::CONFIRM};
+        use std::sync::{Arc, Mutex, atomic::AtomicU32};
+
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/titles/shop-senjutsu.png");
+        let shot = image::open(&fixture)
+            .expect("senjutsu fixture loads")
+            .to_rgb8();
+        let updates: Arc<Mutex<Vec<Update>>> = Arc::default();
+        let sink = Arc::clone(&updates);
+        let board = Board {
+            seen: Mutex::new((Seen::default(), None)),
+            live: LiveState::new(),
+            report: Box::new(move |_status, update| {
+                if let Some(update) = update {
+                    sink.lock().unwrap().push(update);
+                }
+            }),
+        };
+        let frames = AtomicU32::new(0);
+        let mut read = super::Read::seeded(Kept::default());
+
+        for _ in 0..CONFIRM {
+            let (reads, place) = read.frame(&recognizer, &board, &frames, &shot);
+            assert!(
+                !reads,
+                "overlay-only arena shop is not a shelf-recording target"
+            );
+            assert_eq!(place, Some(Place::Screen(ARENA_SCREEN)));
+        }
+        assert!(
+            read.shelves.shelves().is_empty(),
+            "戦術対抗戦 must never write to Shelves"
+        );
+        let emitted = updates.lock().unwrap().clone();
+        assert!(
+            !emitted.iter().any(|u| matches!(u, Update::Shops(_))),
+            "戦術対抗戦 must never emit Update::Shops"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|u| matches!(u, Update::Place(Some(Place::Screen(s))) if *s == ARENA_SCREEN)),
+            "戦術対抗戦 settles Place::Screen(ARENA_SCREEN)"
+        );
+        let shop_view = emitted
+            .iter()
+            .find_map(|u| match u {
+                Update::ShopView(v) => Some(v),
+                _ => None,
+            })
+            .expect("戦術対抗戦 emits Update::ShopView");
+        assert_eq!(shop_view.shop, ARENA_SCREEN);
+        assert_eq!(
+            shop_view.cards.iter().filter(|c| c.eleph).count(),
+            2,
+            "戦術対抗戦 fixture has 2 student eleph cards"
         );
     }
 }

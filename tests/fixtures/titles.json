@@ -44,6 +44,13 @@
     "note": "2026-11-06 capture of the user's game (Windows Graphics Capture), 2370x1333, the shop screen with 通常アイテム chosen in its menu. The top left and the shop's menu and coins alone kept, with the campaign's areas (another screen's, kept by mask_fixture)."
   },
   {
+    "image": "titles/shop-senjutsu.png",
+    "role": "tune",
+    "title": "ショップ",
+    "screen": "ショップ: 戦術対抗戦",
+    "note": "2026-12-30 capture of the user's game (Windows Graphics Capture), 2370x1333, the shop screen with 戦術対抗戦 chosen in its menu: bar-less cards showing シズコ/フウカ elephs, 4 activity reports, and 2 credit offers. The top left title, left shop menu, top coin bar, and right card panel kept."
+  },
+  {
     "image": "titles/schedule.png",
     "role": "tune",
     "title": "スケジュール",

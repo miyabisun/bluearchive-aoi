@@ -870,18 +870,35 @@ fn add_to_banks(root: &Path, add: &Adds) {
     }
 }
 
-/// Adds to each bank kept the titles of the tuning screens it lacks, as the top
-/// left draws them at the bank's width (see `titles`).
+/// Adds to each bank kept the titles (and `shop::TOLD` menu words) of the tuning screens it
+/// lacks, as drawn at the bank's width (see `titles`).
 fn add_titles(root: &Path) {
     let labels: Vec<TitleLabel> = read_json(&root.join("tests/fixtures/titles.json"));
     add_to_banks(root, &|bank, open| {
-        let lacked: Vec<TitleLabel> = labels
-            .iter()
-            .filter(|l| l.role == "tune" && !bank.index.titles.iter().any(|w| w.text == l.title))
-            .cloned()
-            .collect();
-        titles(bank, &lacked, open);
-        lacked.into_iter().map(|l| l.title).collect()
+        let mut added = Vec::new();
+        for label in labels.iter().filter(|l| l.role == "tune") {
+            let need_title = !bank.index.titles.iter().any(|w| w.text == label.title);
+            let need_shop = shop::TOLD.iter().enumerate().find(|&(_, &(name, screen))| {
+                label.screen.as_deref() == Some(screen)
+                    && !bank.index.shops.iter().any(|w| w.text == name)
+            });
+            if !need_title && need_shop.is_none() {
+                continue;
+            }
+            if need_title {
+                titles(bank, std::slice::from_ref(label), open);
+                added.push(label.title.clone());
+            } else if let Some((i, &(name, _))) = need_shop {
+                let image = open(&label.image);
+                let id = (shop::SHOPS.len() + i) as i64;
+                let word = shop::menu_ink(&image)
+                    .and_then(|ink| entry(bank, id, name, &ink))
+                    .expect("the shop's menu shows its choice");
+                bank.index.shops.push(word);
+                added.push(name.to_owned());
+            }
+        }
+        added
     });
 }
 

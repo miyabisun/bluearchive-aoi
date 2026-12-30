@@ -434,11 +434,9 @@ impl Live {
         if place.is_some() {
             self.list_progress = None;
         }
-        if self
-            .shop_view
-            .as_ref()
-            .is_some_and(|view| place != Some(Place::Shop(view.shop)))
-        {
+        if self.shop_view.as_ref().is_some_and(|view| {
+            place != Some(Place::Shop(view.shop)) && place != Some(Place::Screen(view.shop))
+        }) {
             self.shop_view = None;
         }
         if place != Some(Place::Screen(crate::scrimmage::TITLE)) {
@@ -2657,6 +2655,326 @@ mod tests {
             assert!(composed.overlay_active, "{label}: overlay must be active");
             maybe_dump_kakera_png(&composed.image, label);
             assert_kakera_frame_badges(label, base, &composed.image, &seen.cards);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn maybe_dump_shop_eleph_png(img: &image::RgbImage, name: &str) {
+        if let Some(dir) = std::env::var_os("AOI_DUMP_SHOP_ELEPH_PNG_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            img.save(dir.join(name)).expect("shop eleph PNG saves");
+        }
+    }
+
+    fn sample_training(rarity: u8, weapon_stars: Option<u8>) -> crate::student::Training {
+        use crate::student::{Training, Weapon};
+        Training {
+            level: Some(90),
+            rarity: Some(rarity),
+            bond: Some(20),
+            skills: [Some(5), Some(10), Some(10), Some(10)],
+            weapon: Some(weapon_stars.map(|stars| Weapon { level: 50, stars })),
+            equipment: [None, None, None],
+            gear: Some(0),
+            ability: [Some(0), Some(0), Some(0)],
+        }
+    }
+
+    fn letterbox_4x3(raw: &image::RgbImage) -> image::RgbImage {
+        use image::{Rgb, RgbImage, imageops::FilterType};
+        let scaled = image::imageops::resize(raw, 1280, 720, FilterType::Triangle);
+        let mut frame = RgbImage::from_pixel(1280, 960, Rgb([0, 0, 0]));
+        image::imageops::overlay(&mut frame, &scaled, 0, 0);
+        frame
+    }
+
+    fn changed_pixels_in_badge_band(
+        base: &image::RgbImage,
+        composed: &image::RgbImage,
+        card: &crate::shop::VisibleCard,
+    ) -> usize {
+        let vp = crate::guide::Viewport::new(base.width(), base.height()).unwrap();
+        let (ix0, iy0, ix1, _) = vp.area(card.icon_area, crate::screen::Anchor::Top);
+        let band_top = (iy0 - 22.0 * vp.scale).max(0.0) as u32;
+        let band_bot = (iy0 + 14.0 * vp.scale).min(base.height() as f32) as u32;
+        (band_top..band_bot)
+            .flat_map(|y| ((ix0 as u32)..(ix1 as u32).min(base.width())).map(move |x| (x, y)))
+            .filter(|&(x, y)| composed.get_pixel(x, y) != base.get_pixel(x, y))
+            .count()
+    }
+
+    #[test]
+    fn jukutatsu_overlay_coexists_with_reservations_and_eleph_badges() {
+        use crate::{live::CaptureSource, shop::Shelf, strategy::Reserve, watch::Screen};
+
+        if !cfg!(windows) {
+            return;
+        }
+        let rec = Recognizer::embedded().expect("embedded data loads");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let raw_juku = image::open(fixtures.join("shops/jukutatsu.png"))
+            .unwrap()
+            .to_rgb8();
+        let seen_juku = rec
+            .read_shop(&crate::screen::normalize(&raw_juku))
+            .expect("jukutatsu reads");
+        let juku_4x3 = letterbox_4x3(&raw_juku);
+        let seen_juku_4x3 = rec.read_shop(&juku_4x3).expect("jukutatsu 4:3 reads");
+        assert_eq!((seen_juku.cards.len(), seen_juku_4x3.cards.len()), (8, 8));
+
+        let mut kept_juku = sample_kakera_kept(&seen_juku.cards);
+        kept_juku.shops.insert(
+            "熟達証書".to_owned(),
+            Shelf {
+                read_at: "2026-12-30 14:00:00".to_owned(),
+                offers: seen_juku.offers.clone(),
+                held: seen_juku.held.clone(),
+            },
+        );
+        for card in seen_juku.cards.iter().take(2) {
+            kept_juku.reserved.insert(Reserve {
+                shop: "熟達証書".to_owned(),
+                id: card.id,
+                coin: card.coin.clone(),
+            });
+        }
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 30.0,
+            dropped: 0,
+        };
+        let (core, dir, _) = shop_overlay_test_core("juku-coexist", &kept_juku);
+        let live = core.live_state();
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::Place(Some(Place::Shop("熟達証書")))),
+        );
+        for (label, base, seen) in [
+            ("jukutatsu_16x9.png", &raw_juku, &seen_juku),
+            ("jukutatsu_4x3.png", &juku_4x3, &seen_juku_4x3),
+        ] {
+            live.note_source_found(
+                CaptureSource::Window,
+                Some((0, 0)),
+                Some(base.dimensions()),
+                true,
+            );
+            core.apply_watch_update(
+                &active_shop,
+                Some(Update::ShopView(ShopView {
+                    shop: "熟達証書",
+                    cards: seen.cards.clone(),
+                })),
+            );
+            assert_eq!(core.overlay_marks().len(), 1 + 2 + 8, "{label}");
+            let composed = live.composite_overlay(base.clone(), &live.snapshot());
+            assert!(composed.overlay_active, "{label}: overlay active");
+            maybe_dump_shop_eleph_png(&composed.image, label);
+
+            let vp = crate::guide::Viewport::new(base.width(), base.height()).unwrap();
+            for card in &seen.cards {
+                assert!(
+                    changed_pixels_in_badge_band(base, &composed.image, card) > 300,
+                    "{label}: card {} badge painted",
+                    card.id
+                );
+                let (ix0, iy0, ix1, iy1) = vp.area(card.icon_area, crate::screen::Anchor::Top);
+                let lower_start = (iy0 + 20.0 * vp.scale).min(iy1) as u32;
+                let lower_end = (iy1 as u32).min(base.height());
+                for y in lower_start..lower_end {
+                    for x in (ix0 as u32 + 12)..(ix1 as u32).saturating_sub(12).min(base.width()) {
+                        assert_eq!(
+                            composed.image.get_pixel(x, y),
+                            base.get_pixel(x, y),
+                            "{label}: card {} leaked into icon face at ({x}, {y})",
+                            card.id
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_month_end_shops_paint_badges_only_on_elephs() {
+        use crate::{
+            live::CaptureSource, quantity::Count, shop::Shelf, strategy::Reserve, watch::Screen,
+        };
+
+        if !cfg!(windows) {
+            return;
+        }
+        let rec = Recognizer::embedded().expect("embedded data loads");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 30.0,
+            dropped: 0,
+        };
+        for (rel, shop_name, dump_name) in [
+            (
+                "shops/souryokusen-end.png",
+                "総力戦",
+                "souryokusen_end_16x9.png",
+            ),
+            (
+                "shops/jukutatsu-end.png",
+                "熟達証書",
+                "jukutatsu_end_16x9.png",
+            ),
+            (
+                "shops/shimeitehai-2.png",
+                "指名手配",
+                "shimeitehai2_16x9.png",
+            ),
+        ] {
+            let raw = image::open(fixtures.join(rel)).unwrap().to_rgb8();
+            let seen = rec
+                .read_shop(&crate::screen::normalize(&raw))
+                .expect("mixed shop reads");
+            let mut kept = Kept::default();
+            kept.shops.insert(
+                shop_name.to_owned(),
+                Shelf {
+                    read_at: "2026-12-30 14:00:00".to_owned(),
+                    offers: seen.offers.clone(),
+                    held: seen.held.clone(),
+                },
+            );
+            for (i, c) in seen.cards.iter().filter(|c| c.eleph).enumerate() {
+                kept.students
+                    .insert(c.id, sample_training(5, Some(((i % 4) + 1) as u8)));
+                kept.items.insert(c.id, Count::Exact(45 * (i as u32 + 1)));
+            }
+            kept.reserved.insert(Reserve {
+                shop: shop_name.to_owned(),
+                id: seen.cards[0].id,
+                coin: seen.cards[0].coin.clone(),
+            });
+            let (core, dir, _) = shop_overlay_test_core(shop_name, &kept);
+            let live = core.live_state();
+            live.note_source_found(
+                CaptureSource::Window,
+                Some((0, 0)),
+                Some(raw.dimensions()),
+                true,
+            );
+            core.apply_watch_update(
+                &active_shop,
+                Some(Update::Place(Some(Place::Shop(shop_name)))),
+            );
+            core.apply_watch_update(
+                &active_shop,
+                Some(Update::ShopView(ShopView {
+                    shop: shop_name,
+                    cards: seen.cards.clone(),
+                })),
+            );
+            let composed = live.composite_overlay(raw.clone(), &live.snapshot());
+            assert!(composed.overlay_active, "{rel}: overlay active");
+            maybe_dump_shop_eleph_png(&composed.image, dump_name);
+
+            for card in &seen.cards {
+                let changed = changed_pixels_in_badge_band(&raw, &composed.image, card);
+                if card.eleph {
+                    assert!(changed > 300, "{rel}: eleph card {} gets badge", card.id);
+                } else {
+                    assert_eq!(
+                        changed, 0,
+                        "{rel}: non-eleph card {} must receive ZERO badge pixels",
+                        card.id
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn arena_shop_overlay_paints_eleph_badges_clear_of_checkbox_and_non_elephs() {
+        use crate::{live::CaptureSource, quantity::Count, shop::ARENA_SCREEN};
+
+        if !cfg!(windows) {
+            return;
+        }
+        let rec = Recognizer::embedded().expect("embedded data loads");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let raw_arena = image::open(fixtures.join("titles/shop-senjutsu.png"))
+            .unwrap()
+            .to_rgb8();
+        let cards_16x9 = rec
+            .read_arena_shop(&crate::screen::normalize(&raw_arena))
+            .expect("arena 16:9 reads");
+        let arena_4x3 = letterbox_4x3(&raw_arena);
+        let cards_4x3 = rec.read_arena_shop(&arena_4x3).expect("arena 4:3 reads");
+        let elephs: Vec<_> = cards_16x9.iter().filter(|c| c.eleph).collect();
+        assert_eq!(elephs.len(), 2);
+
+        let mut kept = Kept::default();
+        kept.students
+            .insert(elephs[0].id, sample_training(5, Some(2)));
+        kept.items.insert(elephs[0].id, Count::Exact(1_234));
+        kept.students
+            .insert(elephs[1].id, sample_training(5, Some(4)));
+        kept.items.insert(elephs[1].id, Count::Exact(42));
+        let (core, dir, _) = shop_overlay_test_core("arena-d2d", &kept);
+        let live = core.live_state();
+        core.apply_watch_update(
+            &Status::OtherScreen,
+            Some(Update::Place(Some(Place::Screen(ARENA_SCREEN)))),
+        );
+        for (label, base, cards) in [
+            ("senjutsu_16x9.png", &raw_arena, &cards_16x9),
+            ("senjutsu_4x3.png", &arena_4x3, &cards_4x3),
+        ] {
+            live.note_source_found(
+                CaptureSource::Window,
+                Some((0, 0)),
+                Some(base.dimensions()),
+                true,
+            );
+            core.apply_watch_update(
+                &Status::OtherScreen,
+                Some(Update::ShopView(ShopView {
+                    shop: ARENA_SCREEN,
+                    cards: cards.clone(),
+                })),
+            );
+            assert_eq!(core.overlay_marks().len(), 2, "{label}: 2 eleph badges");
+            let composed = live.composite_overlay(base.clone(), &live.snapshot());
+            assert!(composed.overlay_active, "{label}: overlay active");
+            maybe_dump_shop_eleph_png(&composed.image, label);
+
+            let vp = crate::guide::Viewport::new(base.width(), base.height()).unwrap();
+            for card in cards {
+                let changed = changed_pixels_in_badge_band(base, &composed.image, card);
+                if card.eleph {
+                    assert!(changed > 300, "{label}: eleph card {} gets badge", card.id);
+                    let (ix0, iy0, _, iy1) = vp.area(card.icon_area, crate::screen::Anchor::Top);
+                    let check_left = (ix0 + 10.0 * vp.scale) as u32;
+                    let check_right = (ix0 + 50.0 * vp.scale) as u32;
+                    let check_top = (iy0 - 15.0 * vp.scale).max(0.0) as u32;
+                    let check_bottom = (iy0 + 40.0 * vp.scale).min(iy1) as u32;
+                    for y in check_top..check_bottom {
+                        for x in check_left..check_right {
+                            assert_eq!(
+                                composed.image.get_pixel(x, y),
+                                base.get_pixel(x, y),
+                                "{label}: card {} badge touched top-left checkbox at ({x}, {y})",
+                                card.id
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        changed, 0,
+                        "{label}: non-eleph card {} must receive ZERO badge pixels",
+                        card.id
+                    );
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

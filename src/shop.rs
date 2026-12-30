@@ -39,11 +39,20 @@ pub const SHOPS: [&str; 6] = [
     "熟達証書",
 ];
 
+/// Screen name reported by `title::read` / `shop::told` for the normal items shop.
+pub const NORMAL_SCREEN: &str = "ショップ: 通常アイテム";
+/// Screen name reported by `title::read` / `shop::told` for the Tactical Challenge shop
+/// (overlay-only: student eleph badges without recording shelves).
+pub const ARENA_SCREEN: &str = "ショップ: 戦術対抗戦";
+
 /// The shops told by the menu's choice alone, for where the game is (see
 /// `title`): their offers are not kept, and their cards show no bar to read
 /// them by. Each as the menu names it and the screen it is; their words follow
 /// `SHOPS`' among the bank's shops (ids from `SHOPS.len()`).
-pub const TOLD: [(&str, &str); 1] = [("通常アイテム", "ショップ: 通常アイテム")];
+pub const TOLD: [(&str, &str); 2] = [
+    ("通常アイテム", NORMAL_SCREEN),
+    ("戦術対抗戦", ARENA_SCREEN),
+];
 
 /// Where the parts of the screen lie, in units (window heights at 16:9, see
 /// `screen::unit`; measured on 2026-10-12 at 2222x1250 over the six shops).
@@ -67,6 +76,20 @@ const BAR_TALLEST: f32 = 0.032;
 /// used to split a solid border row when adjacent bought-up cards touch.
 const BAR_CARD_SPAN: f32 = 0.194;
 const BAR_CARD_GAP: f32 = 0.015;
+/// Bar-less shop cards (e.g. `戦術対抗戦`) omit the navy `"あとN回購入可能"` bar but share the
+/// exact card geometry and carry a navy price strip inside each cyan purchase button. Measured
+/// on `tests/fixtures/titles/shop-senjutsu.png` (`2370x1333`): price strips span `0.116..0.121`
+/// units wide and `0.030` units tall, `0.058` right of the card's left edge, `0.017` left of its
+/// right edge, and `0.0365` below where a regular card's bar top sits.
+const PRICE_BAR_MIN_WIDTH: f32 = 0.095;
+const PRICE_BAR_MAX_WIDTH: f32 = 0.145;
+const PRICE_BAR_SHORTEST: f32 = 0.018;
+const PRICE_BAR_TALLEST: f32 = 0.042;
+const PRICE_BAR_BRIDGE: f32 = 0.025;
+const PRICE_BAR_TO_CARD_LEFT: f32 = 0.058;
+const PRICE_BAR_TO_CARD_RIGHT: f32 = 0.017;
+const PRICE_BAR_TO_BAR_TOP: f32 = 0.0365;
+const PRICE_BAR_VIRTUAL_BAR_H: f32 = 0.021;
 /// The card's name, from the bar's top.
 const NAME: Span = (-0.215, -0.145);
 /// The price under the bar, from its bottom, and its coin's icon and its
@@ -167,14 +190,15 @@ pub struct Offer {
     pub price: Option<u32>,
 }
 
-/// A currently visible shop card with its matched offer identity, remaining count, icon slot
-/// rectangle above the bar, and clickable purchase button area in 1920x1080 reference
-/// coordinates (`Anchor::Top`).
+/// A currently visible shop card with its matched offer identity, remaining count, whether it is
+/// a student's eleph (`SecretStone`), icon slot rectangle above the bar, and clickable purchase
+/// button area in 1920x1080 reference coordinates (`Anchor::Top`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleCard {
     pub id: i64,
     pub coin: String,
     pub left: u32,
+    pub eleph: bool,
     pub icon_area: crate::guide::Area,
     pub buy_area: crate::guide::Area,
 }
@@ -214,6 +238,24 @@ pub fn areas() -> Vec<Area> {
     ]
 }
 
+/// Areas kept by `mask_fixture` for an overlay-only bar-less shop (such as `戦術対抗戦`):
+/// the left menu, top coin bar, and right card panel.
+pub fn arena_panel_areas() -> Vec<Area> {
+    let mut all = areas();
+    all.push(Area {
+        from_right: true,
+        x: (PANEL, 0.0),
+        y: VIEW,
+        anchor: Anchor::Top,
+    });
+    all.push(Area {
+        from_right: true,
+        x: (PANEL, 0.0),
+        y: VIEW,
+        anchor: Anchor::Bottom,
+    });
+    all
+}
 /// The unit the screen is drawn at (see `screen::unit`).
 fn unit(image: &RgbImage) -> f32 {
     screen::unit(image.width(), image.height())
@@ -277,6 +319,8 @@ pub struct Goods {
     /// Hash of what the last frame was read from (see `read_from_hash`) and what it read:
     /// a still screen's stays the same to the pixel, and so does its reading.
     last: Mutex<Option<(u64, Option<Seen>)>>,
+    /// Hash of the card panel for the last bar-less arena shop frame and its matched visible cards.
+    last_arena: Mutex<Option<(u64, Vec<VisibleCard>)>>,
 }
 
 impl Goods {
@@ -307,6 +351,7 @@ impl Goods {
                 })
                 .collect(),
             last: Mutex::new(None),
+            last_arena: Mutex::new(None),
         })
     }
 
@@ -335,6 +380,7 @@ impl Goods {
                 })
                 .collect(),
             last: Mutex::new(None),
+            last_arena: Mutex::new(None),
         }
     }
 
@@ -455,6 +501,7 @@ impl Goods {
                     id,
                     coin: coin_name.clone(),
                     left: p.times,
+                    eleph: prices.is_kind(id, "神名文字"),
                     icon_area,
                     buy_area,
                 });
@@ -520,8 +567,73 @@ impl Goods {
         })
     }
 
+    /// Reads visible cards on a bar-less shop screen (`戦術対抗戦`) using each card's navy price
+    /// strip to anchor its icon slot, identifying items by exact icon match without recording
+    /// shelves or offers.
+    pub fn read_arena_cards(&self, image: &RgbImage, prices: &Prices) -> Vec<VisibleCard> {
+        let from = panel_hash(image);
+        let mut last = self
+            .last_arena
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((seen_from, cards)) = last.as_ref()
+            && *seen_from == from
+        {
+            return cards.clone();
+        }
+        let pairs = price_bars(image);
+        if pairs.is_empty() {
+            *last = Some((from, Vec::new()));
+            return Vec::new();
+        }
+        let mut prepped = Vec::with_capacity(pairs.len());
+        for (price_bar, virtual_bar) in pairs {
+            let dark = darkening(image, &price_bar);
+            let Some(look) = Self::icon_look_with_darkening(image, &virtual_bar, dark) else {
+                continue;
+            };
+            let (Some(icon_area), Some(buy_area)) = (
+                icon_area(image, &virtual_bar),
+                buy_area(image, &virtual_bar),
+            ) else {
+                continue;
+            };
+            prepped.push((look, icon_area, buy_area));
+        }
+        let looks: Vec<crate::icon::Look> = prepped.iter().map(|(l, _, _)| l.clone()).collect();
+        let all: Vec<usize> = (0..self.drawn.len()).collect();
+        let matched = self.matcher.identify_looks(&looks, &all);
+        let mut cards = Vec::with_capacity(prepped.len());
+        for ((_, icon_area, buy_area), icon) in prepped.into_iter().zip(matched) {
+            let Some(id) = decide(icon, &self.drawn, |_| false) else {
+                continue;
+            };
+            cards.push(VisibleCard {
+                id,
+                coin: String::new(),
+                left: 1,
+                eleph: prices.is_kind(id, "神名文字"),
+                icon_area,
+                buy_area,
+            });
+        }
+        *last = Some((from, cards.clone()));
+        cards
+    }
+
     /// The resampled `Look` of the card over `bar`, brightened back first when it is bought up.
     fn icon_look(image: &RgbImage, bar: &Bar) -> Option<crate::icon::Look> {
+        Self::icon_look_with_darkening(image, bar, darkening(image, bar))
+    }
+
+    /// The resampled `Look` of the card over `bar`, brightened using a pre-measured `darkening`
+    /// factor (measured on `bar` itself for regular shops, or on the price strip for bar-less
+    /// shops such as `戦術対抗戦`).
+    fn icon_look_with_darkening(
+        image: &RgbImage,
+        bar: &Bar,
+        darkening: f32,
+    ) -> Option<crate::icon::Look> {
         let u = unit(image);
         let (cx, cy) = (
             (bar.left + bar.right) as f32 / 2.0,
@@ -530,8 +642,7 @@ impl Goods {
         // The slot with room for the matcher's position search.
         let reach = SLOT_HEIGHT * u;
         let mut around = crop(image, cx - reach, cy - reach, cx + reach, cy + reach)?;
-        let darkening = darkening(image, bar);
-        if darkening < DARKENED {
+        if darkening < DARKENED && darkening > 0.1 {
             for p in around.pixels_mut() {
                 p.0 = p.0.map(|v| (f32::from(v) / darkening).min(255.0) as u8);
             }
@@ -761,6 +872,24 @@ fn menu_entry(image: &RgbImage) -> Option<(u32, u32)> {
     ((0.06..0.12).contains(&((bottom - top) as f32 / u))).then_some((top, bottom))
 }
 
+/// Hash of the card panel pixels alone (used for bar-less arena shop caching).
+fn panel_hash(image: &RgbImage) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let w = image.width() as usize;
+    let stride = w * 3;
+    let u = unit(image);
+    let from = w.saturating_sub((PANEL * u) as usize) * 3;
+    let raw = image.as_raw();
+    let view_end = (rows(image, VIEW).1 as usize).min(image.height() as usize);
+    hasher.write_usize(w);
+    hasher.write_usize(view_end);
+    for y in 0..view_end {
+        hasher.write(&raw[y * stride + from..(y + 1) * stride]);
+    }
+    hasher.finish()
+}
+
 /// Hash of what a shop is read from: the card panel with the coins over it, row by
 /// row, then the chosen menu entry's rows and its letters (the pixels its name
 /// is read from, see `entry_ink`), so a sparkle over the entry or its going
@@ -880,9 +1009,28 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
             }
         }
     }
-    // A bar's rows of letters are navy for the most part: a bar found too
-    // short (a margin row a smaller screen blurred short) reaches through
-    // them.
+    finalize_navy_bars(
+        out,
+        image,
+        (min_width, max_width),
+        (BAR_SHORTEST * u, BAR_TALLEST * u),
+        bridge,
+    )
+}
+
+/// Expands raw navy bands vertically across letter rows, merges overlapping detections,
+/// trims 1-to-3 px drop-shadow border leaks, and filters by `(min_width, max_width)` and
+/// `(shortest, tallest)` pixel bounds.
+fn finalize_navy_bars(
+    mut out: Vec<Bar>,
+    image: &RgbImage,
+    (min_width, max_width): (u32, u32),
+    (shortest, tallest): (f32, f32),
+    trim_bridge: u32,
+) -> Vec<Bar> {
+    let raw = image.as_raw();
+    let stride = image.width() as usize * 3;
+    let h = image.height();
     let navy_share = |bar: &Bar, y: u32| {
         let slice = &raw[y as usize * stride + bar.left as usize * 3
             ..y as usize * stride + bar.right as usize * 3];
@@ -894,16 +1042,13 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
         }
         n as f32 / (bar.right - bar.left) as f32
     };
-    let short = |b: &Bar| ((b.bottom - b.top) as f32) < BAR_SHORTEST * u;
-    let tall = |b: &Bar| ((b.bottom - b.top) as f32) > BAR_TALLEST * u;
+    let short = |b: &Bar| ((b.bottom - b.top) as f32) < shortest;
+    let tall = |b: &Bar| ((b.bottom - b.top) as f32) > tallest;
     for bar in &mut out {
         while bar.top > 0 && !tall(bar) && navy_share(bar, bar.top - 1) >= BAR_ROW {
             bar.top -= 1;
         }
-        while bar.bottom + 1 < image.height()
-            && !tall(bar)
-            && navy_share(bar, bar.bottom + 1) >= BAR_ROW
-        {
+        while bar.bottom + 1 < h && !tall(bar) && navy_share(bar, bar.bottom + 1) >= BAR_ROW {
             bar.bottom += 1;
         }
     }
@@ -925,10 +1070,91 @@ pub fn bars(image: &RgbImage) -> Vec<Bar> {
         }
     }
     for bar in &mut deduped {
-        trim_bar_edges(bar, raw, stride, bridge);
+        trim_bar_edges(bar, raw, stride, trim_bridge);
     }
-    deduped.retain(|b| !tall(b) && b.right - b.left >= min_width);
+    deduped.retain(|b| {
+        !short(b) && !tall(b) && b.right - b.left >= min_width && b.right - b.left <= max_width
+    });
     deduped
+}
+
+/// Detects navy price strips inside bar-less shop cards (such as `戦術対抗戦`) and returns
+/// `(price_bar, virtual_bar)` pairs for every whole card inside `VIEW`, where `virtual_bar` sits
+/// at the exact coordinates a regular shop's `"あとN回購入可能"` bar would occupy so `card_area`,
+/// `icon_area`, `buy_area`, and `icon_look` reuse identical geometry.
+pub fn price_bars(image: &RgbImage) -> Vec<(Bar, Bar)> {
+    let (w, h, u) = (image.width(), image.height(), unit(image));
+    let from = w.saturating_sub((PANEL * u) as u32);
+    let min_width = (PRICE_BAR_MIN_WIDTH * u) as u32;
+    let max_width = (PRICE_BAR_MAX_WIDTH * u) as u32;
+    let (first, last) = rows(image, VIEW);
+    let raw = image.as_raw();
+    let stride = w as usize * 3;
+    let merge_gap = (0.015 * u) as u32;
+    let bridge = ((PRICE_BAR_BRIDGE * u).round() as u32).max(8);
+    let mut out: Vec<Bar> = Vec::new();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in (first as u32)..(last as u32).min(h) {
+        runs.clear();
+        let row = &raw[y as usize * stride + from as usize * 3..(y as usize + 1) * stride];
+        for (i, &px) in row.as_chunks::<3>().0.iter().enumerate() {
+            if navy(px) {
+                let x = from + i as u32;
+                match runs.last_mut() {
+                    Some(run) if x - run.1 <= bridge => run.1 = x + 1,
+                    _ => runs.push((x, x + 1)),
+                }
+            }
+        }
+        for &(left, right) in &runs {
+            let span = right - left;
+            if span < min_width || span > max_width {
+                continue;
+            }
+            match out.iter_mut().find(|b| {
+                b.bottom + merge_gap >= y
+                    && b.right.min(right) > b.left.max(left) + min_width / 2
+                    && right.max(b.right) - left.min(b.left) <= max_width
+            }) {
+                Some(bar) => {
+                    bar.bottom = y;
+                    bar.left = bar.left.min(left);
+                    bar.right = bar.right.max(right);
+                }
+                None => out.push(Bar {
+                    left,
+                    right,
+                    top: y,
+                    bottom: y,
+                }),
+            }
+        }
+    }
+    let trim_bridge = ((0.0075 * u).round() as u32).clamp(5, 8);
+    let deduped = finalize_navy_bars(
+        out,
+        image,
+        (min_width, max_width),
+        (PRICE_BAR_SHORTEST * u, PRICE_BAR_TALLEST * u),
+        trim_bridge,
+    );
+    let dx_left = (PRICE_BAR_TO_CARD_LEFT * u).round() as u32;
+    let dx_right = (PRICE_BAR_TO_CARD_RIGHT * u).round() as u32;
+    let dy_top = (PRICE_BAR_TO_BAR_TOP * u).round() as u32;
+    let bar_h = (PRICE_BAR_VIRTUAL_BAR_H * u).round() as u32;
+    deduped
+        .into_iter()
+        .filter_map(|price_bar| {
+            let top = price_bar.top.checked_sub(dy_top)?;
+            let virtual_bar = Bar {
+                left: price_bar.left.saturating_sub(dx_left),
+                right: (price_bar.right + dx_right).min(w),
+                top,
+                bottom: (top + bar_h).min(h.saturating_sub(1)),
+            };
+            card_area(image, &virtual_bar).map(|_| (price_bar, virtual_bar))
+        })
+        .collect()
 }
 
 /// Trims 1-to-3 row border leaks and detached 1-px card drop-shadow borders bridged across the
@@ -1688,6 +1914,86 @@ mod tests {
                     buy.1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn arena_shop_reads_only_eleph_cards_as_eleph_and_never_triggers_shelf_read() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        let raw = image::open(fixtures.join("titles/shop-senjutsu.png"))
+            .unwrap()
+            .to_rgb8();
+
+        // Full 16:9 normalized + 4:3 1280x960 letterboxed/top-aligned frame.
+        let norm_16x9 = screen::normalize(&raw).into_owned();
+        let scaled_1280 = imageops::resize(&raw, 1280, 720, imageops::FilterType::Triangle);
+        let mut frame_4x3 = RgbImage::from_pixel(1280, 960, image::Rgb([0, 0, 0]));
+        imageops::overlay(&mut frame_4x3, &scaled_1280, 0, 0);
+
+        for (label, frame) in [("16:9", &norm_16x9), ("4:3 1280x960", &frame_4x3)] {
+            assert_eq!(
+                rec.read_shop(frame),
+                None,
+                "{label}: 戦術対抗戦 must stay overlay-only and never populate Shelves"
+            );
+            assert_eq!(
+                rec.read_title(frame),
+                Some(ARENA_SCREEN),
+                "{label}: title + chosen menu entry must resolve to 戦術対抗戦"
+            );
+            let pairs = price_bars(frame);
+            assert_eq!(pairs.len(), 8, "{label}: all 8 bar-less cards detected");
+            let cards = rec
+                .read_arena_shop(frame)
+                .expect("read_arena_shop reads 戦術対抗戦");
+            let elephs: Vec<i64> = cards.iter().filter(|c| c.eleph).map(|c| c.id).collect();
+            let non_elephs: Vec<i64> = cards.iter().filter(|c| !c.eleph).map(|c| c.id).collect();
+            let student_id = |name: &str| {
+                rec.students()
+                    .iter()
+                    .find(|(_, n)| n == name)
+                    .unwrap_or_else(|| panic!("student {name} exists"))
+                    .0
+            };
+            assert_eq!(
+                elephs,
+                vec![student_id("シズコ"), student_id("フウカ")],
+                "{label}: only シズコ and フウカ cards are flagged as eleph"
+            );
+            assert!(
+                non_elephs.len() >= 4,
+                "{label}: non-eleph report/credit cards are recognized as eleph=false, got {non_elephs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn month_end_shop_visible_cards_flag_only_student_elephs() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        for (rel, expected_shop, expected_elephs, expected_non_elephs) in [
+            ("shops/souryokusen-end.png", "総力戦", 1usize, 2usize),
+            ("shops/daikessen.png", "大決戦", 0, 8),
+            ("shops/goudou-end.png", "合同火力演習", 0, 3),
+            ("shops/shimeitehai.png", "指名手配", 0, 8),
+            ("shops/shimeitehai-2.png", "指名手配", 4, 0),
+            ("shops/jukutatsu.png", "熟達証書", 8, 0),
+            ("shops/jukutatsu-end.png", "熟達証書", 3, 1),
+        ] {
+            let raw = image::open(fixtures.join(rel)).unwrap().to_rgb8();
+            let img = screen::normalize(&raw).into_owned();
+            let seen = rec
+                .read_shop(&img)
+                .unwrap_or_else(|| panic!("{rel} reads as shop"));
+            assert_eq!(seen.shop, expected_shop, "{rel}");
+            let elephs = seen.cards.iter().filter(|c| c.eleph).count();
+            let non_elephs = seen.cards.iter().filter(|c| !c.eleph).count();
+            assert_eq!(
+                (elephs, non_elephs),
+                (expected_elephs, expected_non_elephs),
+                "{rel}: eleph vs non-eleph split"
+            );
         }
     }
 }

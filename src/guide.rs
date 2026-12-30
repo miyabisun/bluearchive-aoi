@@ -467,7 +467,7 @@ pub enum Mark {
     },
     /// Compact dark-glass badge showing a student's star/unique-weapon badge (`StarBadge`)
     /// beside their held eleph count, centered at `at` and bounded by `max_width` in 1920x1080
-    /// reference coordinates (used above student eleph icons on the カケラ(文字) shop screen).
+    /// reference coordinates (used above student eleph icons on shop screens).
     ElephBadge {
         at: (f32, f32),
         max_width: f32,
@@ -793,7 +793,7 @@ impl Viewport {
 }
 
 /// Screen name reported by `title::read` / `shop::told` for the normal items shop.
-pub const NORMAL_SHOP_SCREEN: &str = "ショップ: 通常アイテム";
+pub const NORMAL_SHOP_SCREEN: &str = shop::NORMAL_SCREEN;
 
 /// Built-in icon name (`crate::icon`) for credits.
 pub const CREDIT_ICON: &str = "currency_icon_gold";
@@ -912,7 +912,9 @@ pub fn for_screen(snapshot: &Snapshot, place: Option<Place>, views: ScreenViews<
         return Vec::new();
     };
     match place {
-        Place::Screen(NORMAL_SHOP_SCREEN) | Place::Shop(_) => for_shop(snapshot, place, views.shop),
+        Place::Screen(NORMAL_SHOP_SCREEN | shop::ARENA_SCREEN) | Place::Shop(_) => {
+            for_shop(snapshot, place, views.shop)
+        }
         Place::Screen(_) | Place::Schedule(_) => Vec::new(),
     }
 }
@@ -943,10 +945,13 @@ pub fn for_list_progress(progress: &ListProgress) -> Vec<Mark> {
 
 /// Builds Tactical HUD overlay marks for shop screens:
 /// - `Place::Screen("ショップ: 通常アイテム")`: side-by-side credit and enhancement orb plates.
+/// - `Place::Screen("ショップ: 戦術対抗戦")`: compact star/unique-weapon + held eleph count badge
+///   above each visible student eleph icon (overlay-only; non-eleph items receive no badge).
 /// - `Place::Shop("カケラ(文字)")`: compact star/unique-weapon + held eleph count badge above
 ///   each currently visible student eleph icon.
 /// - `Place::Shop(name)` for month-end shops (`strategy::SHOPS`): left reservation list and
-///   purchase button highlight frames for currently visible purchasable reserved cards.
+///   purchase button highlight frames for currently visible purchasable reserved cards, plus
+///   compact star/unique-weapon + held eleph count badges above visible student eleph icons.
 pub fn for_shop(snapshot: &Snapshot, place: Place, shop_view: Option<&ShopView>) -> Vec<Mark> {
     match place {
         Place::Screen(NORMAL_SHOP_SCREEN) => {
@@ -957,36 +962,50 @@ pub fn for_shop(snapshot: &Snapshot, place: Place, shop_view: Option<&ShopView>)
                 .find(|row| row.category == "Exp");
             for_normal_shop(&snapshot.work.commissions, orbs)
         }
+        Place::Screen(shop::ARENA_SCREEN) => {
+            let visible = shop_view
+                .filter(|view| view.shop == shop::ARENA_SCREEN)
+                .map_or(&[][..], |view| view.cards.as_slice());
+            eleph_badges_for_cards(&snapshot.students, &snapshot.items, visible)
+        }
         Place::Shop(shop) => {
             let visible = shop_view
                 .filter(|view| view.shop == shop)
                 .map_or(&[][..], |view| view.cards.as_slice());
             if shop == shop::LASTING {
-                for_kakera_shop(&snapshot.students, &snapshot.items, visible)
+                eleph_badges_for_cards(&snapshot.students, &snapshot.items, visible)
             } else {
-                for_month_end_shop(
+                let mut marks = for_month_end_shop(
                     shop,
                     &snapshot.month_end,
                     &snapshot.shops,
                     &snapshot.reserved,
                     visible,
-                )
+                );
+                marks.extend(eleph_badges_for_cards(
+                    &snapshot.students,
+                    &snapshot.items,
+                    visible,
+                ));
+                marks
             }
         }
         Place::Screen(_) | Place::Schedule(_) => Vec::new(),
     }
 }
 
-/// Builds one compact `Mark::ElephBadge` above each visible student eleph icon on the
-/// `カケラ(文字)` shop screen, reusing `StarBadge::from_star` (yellow 1..4 / cyan 1..4 / grey `?`)
-/// and the held eleph count (`"0"` when confirmed empty, `"?"` when unread, green at 固有4).
-pub fn for_kakera_shop(
+/// Builds one compact `Mark::ElephBadge` above each visible student eleph icon (`card.eleph`),
+/// skipping non-eleph items (BDs, tech notes, ooparts, reports, credits, choice boxes, etc.),
+/// reusing `StarBadge::from_star` (yellow 1..4 / cyan 1..4 / grey `?`) and the held eleph count
+/// (`"0"` when confirmed empty, `"?"` when unread, green at 固有4).
+pub fn eleph_badges_for_cards(
     students: &[StudentRow],
     items: &[Row],
     visible_cards: &[VisibleCard],
 ) -> Vec<Mark> {
     visible_cards
         .iter()
+        .filter(|card| card.eleph)
         .map(|card| {
             let star = students
                 .iter()
@@ -1005,6 +1024,15 @@ pub fn for_kakera_shop(
                 .with_anchor(Anchor::Top)
         })
         .collect()
+}
+
+/// Builds `Mark::ElephBadge` marks for visible student eleph cards on `カケラ(文字)`.
+pub fn for_kakera_shop(
+    students: &[StudentRow],
+    items: &[Row],
+    visible_cards: &[VisibleCard],
+) -> Vec<Mark> {
+    eleph_badges_for_cards(students, items, visible_cards)
 }
 
 /// Maps `view::normal_item_rows` tone (`fewer_red = true` on the Work tab) to overlay `Role`:
@@ -2703,6 +2731,7 @@ mod tests {
             id,
             coin: coin.to_owned(),
             left,
+            eleph: false,
             icon_area: (
                 buy_area.0,
                 buy_area.1 - 160.0,
@@ -3122,6 +3151,7 @@ mod tests {
             id: 10,
             coin: "総力戦コイン".to_owned(),
             left: 0,
+            eleph: false,
             icon_area: (950.0, 297.0, 1142.0, 429.0),
             buy_area: (950.0, 457.0, 1142.0, 547.0),
         }];
@@ -3160,6 +3190,7 @@ mod tests {
             id: 101,
             coin: "神名のカケラ".to_owned(),
             left: 20,
+            eleph: true,
             icon_area: (950.0, 297.0, 1142.0, 429.0),
             buy_area: (950.0, 457.0, 1142.0, 547.0),
         }];
@@ -5482,6 +5513,7 @@ mod tests {
             id,
             coin: "神名のカケラ".to_owned(),
             left: 400,
+            eleph: true,
             icon_area: (x0, y0, x0 + 210.0, y0 + 132.0),
             buy_area: (x0 + 8.0, y0 + 160.0, x0 + 202.0, y0 + 250.0),
         };
@@ -5611,30 +5643,126 @@ mod tests {
     }
 
     #[test]
-    fn for_shop_routes_kakera_to_eleph_badges_and_leaves_month_end_unchanged() {
+    fn for_shop_emits_eleph_badges_across_all_six_shops_and_skips_non_eleph_cards() {
         let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
         let snap = Snapshot::starting(&rec, &crate::keep::Kept::default(), None);
-        let visible = vec![VisibleCard {
+        let eleph_card = VisibleCard {
             id: 10000,
-            coin: "神名のカケラ".to_owned(),
-            left: 200,
+            coin: "総力戦コイン".to_owned(),
+            left: 20,
+            eleph: true,
             icon_area: (940.0, 290.0, 1150.0, 422.0),
             buy_area: (948.0, 450.0, 1142.0, 540.0),
-        }];
-        let view = ShopView {
+        };
+        let bd_card = VisibleCard {
+            id: 3000,
+            coin: "総力戦コイン".to_owned(),
+            left: 40,
+            eleph: false,
+            icon_area: (1165.0, 290.0, 1375.0, 422.0),
+            buy_area: (1173.0, 450.0, 1367.0, 540.0),
+        };
+        let mixed = vec![eleph_card.clone(), bd_card.clone()];
+
+        // Kakera still emits badges for elephs only and requires matching ShopView.
+        let kakera_view = ShopView {
             shop: "カケラ(文字)",
-            cards: visible,
+            cards: mixed.clone(),
         };
         assert!(
             for_shop(&snap, Place::Shop("カケラ(文字)"), None).is_empty(),
             "カケラ(文字) without ShopView emits nothing"
         );
-        let marks = for_shop(&snap, Place::Shop("カケラ(文字)"), Some(&view));
-        assert_eq!(marks.len(), 1);
-        assert!(matches!(marks[0], Mark::ElephBadge { .. }));
+        let kakera_marks = for_shop(&snap, Place::Shop("カケラ(文字)"), Some(&kakera_view));
+        assert_eq!(kakera_marks.len(), 1);
+        assert!(matches!(kakera_marks[0], Mark::ElephBadge { .. }));
         assert!(
-            for_shop(&snap, Place::Shop("総力戦"), Some(&view)).is_empty(),
+            for_shop(&snap, Place::Shop("総力戦"), Some(&kakera_view)).is_empty(),
             "mismatched shop_view emits nothing on month-end shops"
+        );
+
+        // All 5 month-end shops emit ElephBadge only for `eleph: true` cards even with zero reservations.
+        for shop in strategy::SHOPS {
+            let view = ShopView {
+                shop,
+                cards: mixed.clone(),
+            };
+            let marks = for_shop(&snap, Place::Shop(shop), Some(&view));
+            assert_eq!(
+                marks.len(),
+                1,
+                "{shop}: exactly 1 ElephBadge for 1 eleph + 1 non-eleph card"
+            );
+            assert!(matches!(marks[0], Mark::ElephBadge { .. }));
+
+            let non_eleph_only = ShopView {
+                shop,
+                cards: vec![bd_card.clone()],
+            };
+            assert!(
+                for_shop(&snap, Place::Shop(shop), Some(&non_eleph_only)).is_empty(),
+                "{shop}: non-eleph cards alone emit no ElephBadge"
+            );
+        }
+
+        // 戦術対抗戦 (`Place::Screen(shop::ARENA_SCREEN)`) emits ElephBadge only for `eleph: true` cards.
+        let arena_view = ShopView {
+            shop: shop::ARENA_SCREEN,
+            cards: mixed,
+        };
+        assert!(
+            for_shop(&snap, Place::Screen(shop::ARENA_SCREEN), None).is_empty(),
+            "戦術対抗戦 without ShopView emits nothing"
+        );
+        assert!(
+            for_shop(&snap, Place::Screen(shop::ARENA_SCREEN), Some(&kakera_view)).is_empty(),
+            "戦術対抗戦 with mismatched ShopView emits nothing"
+        );
+        let arena_marks = for_shop(&snap, Place::Screen(shop::ARENA_SCREEN), Some(&arena_view));
+        assert_eq!(arena_marks.len(), 1);
+        assert!(matches!(arena_marks[0], Mark::ElephBadge { .. }));
+    }
+
+    #[test]
+    fn for_shop_coexists_month_end_reservations_and_eleph_badges() {
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        let mut snap = Snapshot::starting(&rec, &crate::keep::Kept::default(), None);
+        let (mut plan_shop, mut reserved, mut visible) = sample_month_end_inputs();
+        // Flag card 101 (reserved, left=6) and card 303 (reserved, left=0) as student elephs;
+        // card 404 (unreserved, left=40) stays non-eleph.
+        visible[0].eleph = true;
+        visible[1].eleph = true;
+        visible[2].eleph = true;
+        visible[3].eleph = false;
+        plan_shop.cards[0].eleph = true;
+        reserved.insert(Reserve {
+            shop: "総力戦".to_owned(),
+            id: 101,
+            coin: "総力戦コイン".to_owned(),
+        });
+        snap.month_end = vec![plan_shop];
+        snap.reserved = reserved;
+        let view = ShopView {
+            shop: "総力戦",
+            cards: visible,
+        };
+        let marks = for_shop(&snap, Place::Shop("総力戦"), Some(&view));
+        let lists = marks
+            .iter()
+            .filter(|m| matches!(m, Mark::List { .. }))
+            .count();
+        let frames = marks
+            .iter()
+            .filter(|m| matches!(m, Mark::Frame { .. }))
+            .count();
+        let badges = marks
+            .iter()
+            .filter(|m| matches!(m, Mark::ElephBadge { .. }))
+            .count();
+        assert_eq!(
+            (lists, frames, badges),
+            (1, 2, 3),
+            "month-end shop emits 1 reservation list, 2 purchasable buy frames, and 3 eleph badges (including sold-out eleph, skipping non-eleph)"
         );
     }
 }

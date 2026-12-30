@@ -6137,6 +6137,7 @@ mod tests {
             id: 3023,
             coin: "総力戦コイン".to_owned(),
             left: 6,
+            eleph: false,
             icon_area: crate::shop::icon_area(&canvas, &row3_bar).expect("row 3 icon_area valid"),
             buy_area: buy_area(&canvas, &row3_bar).expect("row 3 buy_area valid"),
         }];
