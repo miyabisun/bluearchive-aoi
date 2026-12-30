@@ -1471,7 +1471,7 @@ mod tests {
         );
         assert!(
             core.overlay_marks().is_empty(),
-            "unsupported shop カケラ(文字) clears marks"
+            "カケラ(文字) without visible ShopView clears marks"
         );
         core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
         assert!(core.overlay_marks().is_empty(), "leaving shop clears marks");
@@ -2389,6 +2389,274 @@ mod tests {
                     assert_eq!(composed.image.get_pixel(x, y), base.get_pixel(x, y));
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn load_kakera_fixture(rel: &str) -> (image::RgbImage, crate::shop::Seen) {
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(rel);
+        let raw = image::open(&fixture)
+            .expect("kakera fixture loads")
+            .to_rgb8();
+        let norm = crate::screen::normalize(&raw).into_owned();
+        let seen = recognizer
+            .read_shop(&norm)
+            .expect("recognizer reads kakera shop fixture");
+        assert_eq!(seen.shop, "カケラ(文字)");
+        (raw, seen)
+    }
+
+    fn maybe_dump_kakera_png(img: &image::RgbImage, name: &str) {
+        if let Some(dir) = std::env::var_os("AOI_DUMP_KAKERA_PNG_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            img.save(dir.join(name)).expect("kakera PNG saves");
+        }
+    }
+
+    fn sample_kakera_kept(cards: &[crate::shop::VisibleCard]) -> Kept {
+        use crate::{
+            quantity::Count,
+            student::{Training, Weapon},
+        };
+
+        let make_training = |rarity: u8, weapon_stars: Option<u8>| Training {
+            level: Some(90),
+            rarity: Some(rarity),
+            bond: Some(20),
+            skills: [Some(5), Some(10), Some(10), Some(10)],
+            weapon: Some(weapon_stars.map(|stars| Weapon { level: 50, stars })),
+            equipment: [None, None, None],
+            gear: Some(0),
+            ability: [Some(0), Some(0), Some(0)],
+        };
+        let mut kept = Kept::default();
+        kept.students.insert(cards[0].id, make_training(3, None));
+        kept.students.insert(cards[1].id, make_training(4, None));
+        kept.students.insert(cards[2].id, make_training(5, Some(1)));
+        kept.students.insert(cards[3].id, make_training(5, Some(2)));
+        kept.students.insert(cards[4].id, make_training(5, Some(3)));
+        kept.students.insert(cards[5].id, make_training(5, Some(4)));
+        // cards[6]: ★5 with unread weapon -> Unknown; cards[7]: unread student -> Unknown.
+        kept.students.insert(
+            cards[6].id,
+            Training {
+                weapon: None,
+                ..make_training(5, None)
+            },
+        );
+        for (idx, count) in [0, 42, 148, 1_234, 95, 320, 15].into_iter().enumerate() {
+            kept.items.insert(cards[idx].id, Count::Exact(count));
+        }
+        // cards[7]: unread item count -> "?".
+        kept
+    }
+
+    #[test]
+    fn core_kakera_shop_overlay_emits_badges_tracks_scroll_and_updates_on_purchase() {
+        use crate::{
+            guide::{Mark, StarBadge},
+            quantity::Count,
+            watch::Screen,
+        };
+
+        let (_, seen) = load_kakera_fixture("shops/kakera-2.png");
+        assert_eq!(seen.cards.len(), 8, "kakera-2 fixture has 8 visible cards");
+
+        let kept = sample_kakera_kept(&seen.cards);
+        let (core, dir, mut rx) = shop_overlay_test_core("kakera-badges", &kept);
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 30.0,
+            dropped: 0,
+        };
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::Place(Some(Place::Shop("カケラ(文字)")))),
+        );
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            core.overlay_marks(),
+            Vec::new(),
+            "no badges before ShopView arrives"
+        );
+
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::ShopView(ShopView {
+                shop: "カケラ(文字)",
+                cards: seen.cards.clone(),
+            })),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Update::ShopView must NOT trigger GPUI window repaint"
+        );
+        let marks = core.overlay_marks();
+        let expected_len = if cfg!(windows) { 8 } else { 0 };
+        assert_eq!(marks.len(), expected_len);
+
+        if cfg!(windows) {
+            let expected = [
+                (StarBadge::Student(3), "0", false, false),
+                (StarBadge::Student(4), "42", false, false),
+                (StarBadge::Weapon(1), "148", false, false),
+                (StarBadge::Weapon(2), "1,234", false, false),
+                (StarBadge::Weapon(3), "95", false, false),
+                (StarBadge::Weapon(4), "320", false, true),
+                (StarBadge::Unknown, "15", false, false),
+                (StarBadge::Unknown, "?", true, false),
+            ];
+            for (mark, exp) in marks.iter().zip(expected) {
+                let Mark::ElephBadge {
+                    star,
+                    count,
+                    count_unread,
+                    done,
+                    ..
+                } = mark
+                else {
+                    panic!("expected Mark::ElephBadge, got {mark:?}");
+                };
+                assert_eq!((*star, count.as_str(), *count_unread, *done), exp);
+            }
+
+            let mut scrolled = seen.cards.clone();
+            for c in &mut scrolled {
+                c.icon_area.1 -= 30.0;
+                c.icon_area.3 -= 30.0;
+            }
+            let Mark::ElephBadge { at: before_at, .. } = marks[0] else {
+                unreachable!()
+            };
+            core.apply_watch_update(
+                &active_shop,
+                Some(Update::ShopView(ShopView {
+                    shop: "カケラ(文字)",
+                    cards: scrolled,
+                })),
+            );
+            assert!(rx.try_recv().is_err(), "scroll ShopView skips GPUI repaint");
+            let Mark::ElephBadge { at: after_at, .. } = core.overlay_marks()[0] else {
+                unreachable!()
+            };
+            assert!((after_at.1 - (before_at.1 - 30.0)).abs() < 0.01);
+
+            core.update(|snapshot, core| {
+                let mut tally =
+                    Tally::seeded(snapshot.items.iter().map(|r| (r.id, r.count)).collect());
+                tally.take(seen.cards[0].id, Count::Exact(20));
+                snapshot.items = core.recognizer.rows(List::Items, &tally);
+                snapshot.rework(&core.recognizer);
+            });
+            let Mark::ElephBadge { count, .. } = &core.overlay_marks()[0] else {
+                unreachable!()
+            };
+            assert_eq!(count, "20", "purchase immediately refreshes badge count");
+        }
+
+        core.apply_watch_update(&Status::OtherScreen, Some(Update::Place(None)));
+        assert_eq!(core.overlay_marks(), Vec::new());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_kakera_frame_badges(
+        label: &str,
+        base: &image::RgbImage,
+        composed: &image::RgbImage,
+        cards: &[crate::shop::VisibleCard],
+    ) {
+        let vp = crate::guide::Viewport::new(base.width(), base.height()).expect("viewport");
+        for card in cards {
+            let (ix0, iy0, ix1, iy1) = vp.area(card.icon_area, crate::screen::Anchor::Top);
+            let (bx0, _by0, bx1, by1) = vp.area(card.buy_area, crate::screen::Anchor::Top);
+            let band_top = (iy0 - 22.0 * vp.scale).max(0.0) as u32;
+            let band_bot = (iy0 + 14.0 * vp.scale).min(base.height() as f32) as u32;
+            let changed_badge = (band_top..band_bot)
+                .flat_map(|y| ((ix0 as u32)..(ix1 as u32).min(base.width())).map(move |x| (x, y)))
+                .filter(|&(x, y)| composed.get_pixel(x, y) != base.get_pixel(x, y))
+                .count();
+            assert!(
+                changed_badge > 300,
+                "{label}: card {} must draw visible badge above icon, got {changed_badge}",
+                card.id
+            );
+
+            // Must never touch the lower icon (face center / x1 / bar) or buy button.
+            let lower_start = (iy0 + 20.0 * vp.scale).min(iy1) as u32;
+            let bar_and_buy_end = (by1 as u32).min(base.height());
+            for y in lower_start..bar_and_buy_end {
+                for x in (bx0 as u32)..(bx1 as u32).min(base.width()) {
+                    assert_eq!(
+                        composed.get_pixel(x, y),
+                        base.get_pixel(x, y),
+                        "{label}: card {} leaked into lower icon/bar/buy area at ({x}, {y})",
+                        card.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kakera_shop_overlay_paints_above_icons_without_overlapping_titles_bars_or_buttons() {
+        use crate::{live::CaptureSource, watch::Screen};
+        use image::{Rgb, RgbImage, imageops::FilterType};
+
+        if !cfg!(windows) {
+            return;
+        }
+        let (raw_16x9, seen_16x9) = load_kakera_fixture("shops/kakera-2.png");
+        assert_eq!(seen_16x9.cards.len(), 8);
+
+        let scaled_1280 = image::imageops::resize(&raw_16x9, 1280, 720, FilterType::Triangle);
+        let mut frame_4x3 = RgbImage::from_pixel(1280, 960, Rgb([0, 0, 0]));
+        image::imageops::overlay(&mut frame_4x3, &scaled_1280, 0, 0);
+        let recognizer = Recognizer::embedded().expect("embedded data loads");
+        let seen_4x3 = recognizer
+            .read_shop(&frame_4x3)
+            .expect("recognizer reads 4:3 1280x960 kakera frame");
+        assert_eq!(seen_4x3.shop, "カケラ(文字)");
+        assert_eq!(seen_4x3.cards.len(), 8);
+
+        let kept = sample_kakera_kept(&seen_16x9.cards);
+        let (core, dir, _) = shop_overlay_test_core("kakera-d2d", &kept);
+        let live = core.live_state();
+        let active_shop = Status::Reading {
+            list: Screen::Shops,
+            fps: 30.0,
+            dropped: 0,
+        };
+        core.apply_watch_update(
+            &active_shop,
+            Some(Update::Place(Some(Place::Shop("カケラ(文字)")))),
+        );
+
+        for (label, base, seen) in [
+            ("kakera_16x9_2222x1250.png", &raw_16x9, &seen_16x9),
+            ("kakera_4x3_1280x960.png", &frame_4x3, &seen_4x3),
+        ] {
+            live.note_source_found(
+                CaptureSource::Window,
+                Some((0, 0)),
+                Some(base.dimensions()),
+                true,
+            );
+            core.apply_watch_update(
+                &active_shop,
+                Some(Update::ShopView(ShopView {
+                    shop: "カケラ(文字)",
+                    cards: seen.cards.clone(),
+                })),
+            );
+            let composed = live.composite_overlay(base.clone(), &live.snapshot());
+            assert!(composed.overlay_active, "{label}: overlay must be active");
+            maybe_dump_kakera_png(&composed.image, label);
+            assert_kakera_frame_badges(label, base, &composed.image, &seen.cards);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

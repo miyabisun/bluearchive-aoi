@@ -8,19 +8,20 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    List,
+    List, Row,
     app::Snapshot,
     bounty::{self, BountySeen},
     commission::{CommissionScreen, CommissionSeen},
     kinds::{Enhancement, SchoolMaterials, SkillBoxes},
     mission::{self, MissionSeen, MissionTab},
+    plan,
     schedule::{self, ScheduleChosenSeen, ScheduleRoomsSeen, ScheduleSeen},
     screen::{self, Anchor},
     scrimmage::{ScrimmageScreen, ScrimmageSeen},
-    shop::{ShopRow, VisibleCard},
+    shop::{self, ShopRow, VisibleCard},
     strategy::{self, PlanShop, Reserve},
     view::{self, Tone},
-    watch::{ListProgress, Place},
+    watch::{ListProgress, Place, StudentRow},
     work::{BountyRow, CommissionRow, Farm, HardCard, HeldCell, SchoolRow, SlotRow},
 };
 
@@ -363,6 +364,16 @@ pub fn student_grid_ref_size(columns: usize, tile_count: usize, has_header: bool
     (width, height)
 }
 
+/// Reference height of a `Mark::ElephBadge` pill in 1920x1080 coordinates (shared between
+/// `guide` placement and `overlay` Direct2D layout).
+pub const ELEPH_BADGE_HEIGHT: f32 = 28.0;
+/// Vertical offset from a shop card's `icon_area.1` to the center of its `Mark::ElephBadge`,
+/// placing the 28 px pill at `[icon_area.1 - 18, icon_area.1 + 10]` below 2-line card titles
+/// and above the student's portrait face, `x1`, and navy purchase bar.
+const ELEPH_BADGE_CENTER_Y_OFFSET: f32 = -4.0;
+/// Horizontal inset keeping each `Mark::ElephBadge` strictly inside its shop card's edges.
+const ELEPH_BADGE_MARGIN_X: f32 = 8.0;
+
 /// Pure data description of one Tactical HUD overlay mark in 1920x1080 reference coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mark {
@@ -452,6 +463,18 @@ pub enum Mark {
         /// Number of tile columns per row (`1..=7`).
         columns: usize,
         tiles: Vec<StudentTile>,
+        anchor: Anchor,
+    },
+    /// Compact dark-glass badge showing a student's star/unique-weapon badge (`StarBadge`)
+    /// beside their held eleph count, centered at `at` and bounded by `max_width` in 1920x1080
+    /// reference coordinates (used above student eleph icons on the カケラ(文字) shop screen).
+    ElephBadge {
+        at: (f32, f32),
+        max_width: f32,
+        star: StarBadge,
+        count: String,
+        count_unread: bool,
+        done: bool,
         anchor: Anchor,
     },
 }
@@ -643,6 +666,26 @@ impl Mark {
         }
     }
 
+    /// Creates a compact centered `Mark::ElephBadge` anchored to `Anchor::Middle`.
+    pub fn eleph_badge(
+        at: (f32, f32),
+        max_width: f32,
+        star: StarBadge,
+        count: impl Into<String>,
+        count_unread: bool,
+        done: bool,
+    ) -> Self {
+        Self::ElephBadge {
+            at,
+            max_width,
+            star,
+            count: count.into(),
+            count_unread,
+            done,
+            anchor: Anchor::Middle,
+        }
+    }
+
     /// Sets the vertical aspect-ratio anchor (`Top`, `Middle`, or `Bottom`) on this mark.
     #[must_use]
     pub fn with_anchor(mut self, target: Anchor) -> Self {
@@ -654,7 +697,8 @@ impl Mark {
             | Self::Seek { anchor, .. }
             | Self::StockTable { anchor, .. }
             | Self::CountGrid { anchor, .. }
-            | Self::StudentGrid { anchor, .. } => *anchor = target,
+            | Self::StudentGrid { anchor, .. }
+            | Self::ElephBadge { anchor, .. } => *anchor = target,
         }
         self
     }
@@ -670,6 +714,7 @@ impl Mark {
             Self::StockTable { .. } => "stock_table",
             Self::CountGrid { .. } => "count_grid",
             Self::StudentGrid { .. } => "student_grid",
+            Self::ElephBadge { .. } => "eleph_badge",
         }
     }
 }
@@ -898,6 +943,8 @@ pub fn for_list_progress(progress: &ListProgress) -> Vec<Mark> {
 
 /// Builds Tactical HUD overlay marks for shop screens:
 /// - `Place::Screen("ショップ: 通常アイテム")`: side-by-side credit and enhancement orb plates.
+/// - `Place::Shop("カケラ(文字)")`: compact star/unique-weapon + held eleph count badge above
+///   each currently visible student eleph icon.
 /// - `Place::Shop(name)` for month-end shops (`strategy::SHOPS`): left reservation list and
 ///   purchase button highlight frames for currently visible purchasable reserved cards.
 pub fn for_shop(snapshot: &Snapshot, place: Place, shop_view: Option<&ShopView>) -> Vec<Mark> {
@@ -914,16 +961,50 @@ pub fn for_shop(snapshot: &Snapshot, place: Place, shop_view: Option<&ShopView>)
             let visible = shop_view
                 .filter(|view| view.shop == shop)
                 .map_or(&[][..], |view| view.cards.as_slice());
-            for_month_end_shop(
-                shop,
-                &snapshot.month_end,
-                &snapshot.shops,
-                &snapshot.reserved,
-                visible,
-            )
+            if shop == shop::LASTING {
+                for_kakera_shop(&snapshot.students, &snapshot.items, visible)
+            } else {
+                for_month_end_shop(
+                    shop,
+                    &snapshot.month_end,
+                    &snapshot.shops,
+                    &snapshot.reserved,
+                    visible,
+                )
+            }
         }
         Place::Screen(_) | Place::Schedule(_) => Vec::new(),
     }
+}
+
+/// Builds one compact `Mark::ElephBadge` above each visible student eleph icon on the
+/// `カケラ(文字)` shop screen, reusing `StarBadge::from_star` (yellow 1..4 / cyan 1..4 / grey `?`)
+/// and the held eleph count (`"0"` when confirmed empty, `"?"` when unread, green at 固有4).
+pub fn for_kakera_shop(
+    students: &[StudentRow],
+    items: &[Row],
+    visible_cards: &[VisibleCard],
+) -> Vec<Mark> {
+    visible_cards
+        .iter()
+        .map(|card| {
+            let star = students
+                .iter()
+                .find(|s| s.id == card.id)
+                .and_then(|s| plan::star_of(&s.training));
+            let badge = StarBadge::from_star(star);
+            let done = star == Some(plan::TOP_STAR);
+            let (count, count_unread) = match items.iter().find(|r| r.id == card.id) {
+                Some(row) => (view::format_count(row.count), false),
+                None => ("?".to_owned(), true),
+            };
+            let cx = f32::midpoint(card.icon_area.0, card.icon_area.2);
+            let cy = card.icon_area.1 + ELEPH_BADGE_CENTER_Y_OFFSET;
+            let max_width = (card.icon_area.2 - card.icon_area.0 - ELEPH_BADGE_MARGIN_X).max(48.0);
+            Mark::eleph_badge((cx, cy), max_width, badge, count, count_unread, done)
+                .with_anchor(Anchor::Top)
+        })
+        .collect()
 }
 
 /// Maps `view::normal_item_rows` tone (`fewer_red = true` on the Work tab) to overlay `Role`:
@@ -2622,6 +2703,12 @@ mod tests {
             id,
             coin: coin.to_owned(),
             left,
+            icon_area: (
+                buy_area.0,
+                buy_area.1 - 160.0,
+                buy_area.2,
+                buy_area.1 - 28.0,
+            ),
             buy_area,
         };
         let visible = vec![
@@ -3035,6 +3122,7 @@ mod tests {
             id: 10,
             coin: "総力戦コイン".to_owned(),
             left: 0,
+            icon_area: (950.0, 297.0, 1142.0, 429.0),
             buy_area: (950.0, 457.0, 1142.0, 547.0),
         }];
 
@@ -3072,6 +3160,7 @@ mod tests {
             id: 101,
             coin: "神名のカケラ".to_owned(),
             left: 20,
+            icon_area: (950.0, 297.0, 1142.0, 429.0),
             buy_area: (950.0, 457.0, 1142.0, 547.0),
         }];
         let reserved = BTreeSet::from([Reserve {
@@ -5358,5 +5447,194 @@ mod tests {
             },
         );
         assert_eq!(routed, equip_marks);
+    }
+
+    fn sample_kakera_inputs() -> (Vec<StudentRow>, Vec<Row>, Vec<VisibleCard>) {
+        use crate::{
+            quantity::Count,
+            student::{Training, Weapon},
+        };
+
+        let student = |id: i64, rarity: Option<u8>, weapon: Option<Option<Weapon>>| StudentRow {
+            id,
+            name: format!("生徒{id}"),
+            training: Training {
+                level: Some(90),
+                rarity,
+                bond: Some(20),
+                skills: [Some(5), Some(10), Some(10), Some(10)],
+                weapon,
+                equipment: [None, None, None],
+                gear: Some(0),
+                ability: [Some(0), Some(0), Some(0)],
+            },
+        };
+        let eleph = |id: i64, count: Count| Row {
+            id,
+            name: format!("生徒{id}の神名文字"),
+            icon: format!("item_icon_secretstone_{id}"),
+            tier: None,
+            count,
+            rarity: None,
+            eleph: true,
+        };
+        let card = |id: i64, x0: f32, y0: f32| VisibleCard {
+            id,
+            coin: "神名のカケラ".to_owned(),
+            left: 400,
+            icon_area: (x0, y0, x0 + 210.0, y0 + 132.0),
+            buy_area: (x0 + 8.0, y0 + 160.0, x0 + 202.0, y0 + 250.0),
+        };
+        let students = vec![
+            student(1, Some(3), Some(None)),
+            student(
+                2,
+                Some(5),
+                Some(Some(Weapon {
+                    level: 40,
+                    stars: 2,
+                })),
+            ),
+            student(
+                3,
+                Some(5),
+                Some(Some(Weapon {
+                    level: 60,
+                    stars: 4,
+                })),
+            ),
+            student(4, Some(5), None),
+        ];
+        let items = vec![
+            eleph(1, Count::Exact(0)),
+            eleph(2, Count::Exact(1_234)),
+            eleph(3, Count::Thousands(10)),
+        ];
+        let visible = vec![
+            card(1, 940.0, 290.0),
+            card(2, 1165.0, 290.0),
+            card(3, 1390.0, 290.0),
+            card(4, 1615.0, 290.0),
+            card(5, 940.0, 620.0),
+        ];
+        (students, items, visible)
+    }
+
+    #[test]
+    fn for_kakera_shop_formats_star_badges_counts_and_boundary_states() {
+        let (students, items, visible) = sample_kakera_inputs();
+        assert_eq!(
+            for_kakera_shop(&students, &items, &[]),
+            Vec::new(),
+            "empty visible cards emit no marks"
+        );
+
+        let marks = for_kakera_shop(&students, &items, &visible);
+        assert_eq!(marks.len(), 5);
+        assert_eq!(marks[0].kind_name(), "eleph_badge");
+
+        let summary: Vec<_> = marks
+            .iter()
+            .map(|m| match m {
+                Mark::ElephBadge {
+                    at,
+                    max_width,
+                    star,
+                    count,
+                    count_unread,
+                    done,
+                    anchor,
+                } => (
+                    *at,
+                    *max_width,
+                    *star,
+                    count.as_str(),
+                    *count_unread,
+                    *done,
+                    *anchor,
+                ),
+                other => panic!("expected Mark::ElephBadge, got {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    (1045.0, 286.0),
+                    202.0,
+                    StarBadge::Student(3),
+                    "0",
+                    false,
+                    false,
+                    Anchor::Top,
+                ),
+                (
+                    (1270.0, 286.0),
+                    202.0,
+                    StarBadge::Weapon(2),
+                    "1,234",
+                    false,
+                    false,
+                    Anchor::Top,
+                ),
+                (
+                    (1495.0, 286.0),
+                    202.0,
+                    StarBadge::Weapon(4),
+                    "10K",
+                    false,
+                    true,
+                    Anchor::Top,
+                ),
+                (
+                    (1720.0, 286.0),
+                    202.0,
+                    StarBadge::Unknown,
+                    "?",
+                    true,
+                    false,
+                    Anchor::Top,
+                ),
+                (
+                    (1045.0, 616.0),
+                    202.0,
+                    StarBadge::Unknown,
+                    "?",
+                    true,
+                    false,
+                    Anchor::Top,
+                ),
+            ],
+            "yellow/cyan/grey star badges, confirmed 0 vs unread '?', 10K, and 固有4 done flag"
+        );
+    }
+
+    #[test]
+    fn for_shop_routes_kakera_to_eleph_badges_and_leaves_month_end_unchanged() {
+        let rec = crate::Recognizer::embedded().expect("embedded recognizer loads");
+        let snap = Snapshot::starting(&rec, &crate::keep::Kept::default(), None);
+        let visible = vec![VisibleCard {
+            id: 10000,
+            coin: "神名のカケラ".to_owned(),
+            left: 200,
+            icon_area: (940.0, 290.0, 1150.0, 422.0),
+            buy_area: (948.0, 450.0, 1142.0, 540.0),
+        }];
+        let view = ShopView {
+            shop: "カケラ(文字)",
+            cards: visible,
+        };
+        assert!(
+            for_shop(&snap, Place::Shop("カケラ(文字)"), None).is_empty(),
+            "カケラ(文字) without ShopView emits nothing"
+        );
+        let marks = for_shop(&snap, Place::Shop("カケラ(文字)"), Some(&view));
+        assert_eq!(marks.len(), 1);
+        assert!(matches!(marks[0], Mark::ElephBadge { .. }));
+        assert!(
+            for_shop(&snap, Place::Shop("総力戦"), Some(&view)).is_empty(),
+            "mismatched shop_view emits nothing on month-end shops"
+        );
     }
 }

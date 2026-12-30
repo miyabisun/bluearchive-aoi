@@ -167,13 +167,15 @@ pub struct Offer {
     pub price: Option<u32>,
 }
 
-/// A currently visible shop card with its matched offer identity, remaining count, and clickable
-/// purchase button area in 1920x1080 reference coordinates (`Anchor::Top`).
+/// A currently visible shop card with its matched offer identity, remaining count, icon slot
+/// rectangle above the bar, and clickable purchase button area in 1920x1080 reference
+/// coordinates (`Anchor::Top`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleCard {
     pub id: i64,
     pub coin: String,
     pub left: u32,
+    pub icon_area: crate::guide::Area,
     pub buy_area: crate::guide::Area,
 }
 
@@ -446,13 +448,14 @@ impl Goods {
                 left: p.times,
                 price: p.price,
             });
-            if let (Some(coin_name), Some(buy_area)) =
-                (coin_names.get(usize::from(p.coin)), p.buy_area)
+            if let (Some(coin_name), Some(icon_area), Some(buy_area)) =
+                (coin_names.get(usize::from(p.coin)), p.icon_area, p.buy_area)
             {
                 cards.push(VisibleCard {
                     id,
                     coin: coin_name.clone(),
                     left: p.times,
+                    icon_area,
                     buy_area,
                 });
             }
@@ -504,6 +507,7 @@ impl Goods {
         };
         let shown = price.or_else(shown);
         let look = Self::icon_look(image, bar)?;
+        let icon_area = icon_area(image, bar);
         let buy_area = buy_area(image, bar);
         Some(PreppedOffer {
             times,
@@ -511,6 +515,7 @@ impl Goods {
             shown,
             coin,
             look,
+            icon_area,
             buy_area,
         })
     }
@@ -548,6 +553,7 @@ struct PreppedOffer {
     shown: Option<u32>,
     coin: u8,
     look: crate::icon::Look,
+    icon_area: Option<crate::guide::Area>,
     buy_area: Option<crate::guide::Area>,
 }
 
@@ -559,6 +565,23 @@ pub fn card_area(image: &RgbImage, bar: &Bar) -> Option<(f32, f32, f32, f32)> {
     let bottom = bar.bottom as f32 + PRICE.1 * u;
     let (first, last) = rows(image, VIEW);
     (top >= first && bottom <= last).then_some((bar.left as f32, top, bar.right as f32, bottom))
+}
+
+/// The icon slot rectangle above `bar` spanning the card width, projected into 1920x1080
+/// reference coordinates (`Anchor::Top`).
+pub fn icon_area(image: &RgbImage, bar: &Bar) -> Option<crate::guide::Area> {
+    let vp = crate::guide::Viewport::new(image.width(), image.height())?;
+    let u = unit(image);
+    let left = bar.left as f32;
+    let right = bar.right as f32;
+    let top = bar.top as f32 + (SLOT_CENTRE - SLOT_HEIGHT * 0.5) * u;
+    let bottom = bar.top as f32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let (x0, y0) = vp.unproject((left, top), Anchor::Top);
+    let (x1, y1) = vp.unproject((right, bottom), Anchor::Top);
+    Some((x0, y0, x1, y1))
 }
 
 /// The clickable purchase button rectangle below `bar` (price strip and "購入" label),
@@ -1624,5 +1647,47 @@ mod tests {
         )
         .into_owned();
         assert!(bars(&ninmu).is_empty(), "{:?}", bars(&ninmu));
+    }
+
+    #[test]
+    fn icon_area_places_each_kakera_card_between_title_and_bar() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (rel, expected) in [
+            ("shops/kakera-1.png", 4usize),
+            ("shops/kakera-2.png", 8usize),
+            ("shops/kakera-3.png", 8usize),
+        ] {
+            let raw = image::open(fixtures.join(rel)).unwrap().to_rgb8();
+            let img = screen::normalize(&raw).into_owned();
+            let u = unit(&img);
+            let vp = crate::guide::Viewport::new(img.width(), img.height()).unwrap();
+            let cards: Vec<Bar> = bars(&img)
+                .into_iter()
+                .filter(|b| card_area(&img, b).is_some())
+                .collect();
+            assert_eq!(cards.len(), expected, "{rel}");
+            for bar in cards {
+                let area = icon_area(&img, &bar).expect("icon_area valid");
+                let buy = buy_area(&img, &bar).expect("buy_area valid");
+                let (_, name_bottom_ref) =
+                    vp.unproject((bar.left as f32, bar.top as f32 + NAME.1 * u), Anchor::Top);
+                assert!(
+                    area.2 > area.0 && area.3 > area.1,
+                    "{rel}: non-empty icon_area {area:?}"
+                );
+                assert!(
+                    area.1 > name_bottom_ref,
+                    "{rel}: icon top {} must lie below card title bottom {}",
+                    area.1,
+                    name_bottom_ref
+                );
+                assert!(
+                    area.3 < buy.1,
+                    "{rel}: icon bottom {} must lie above purchase button {}",
+                    area.3,
+                    buy.1
+                );
+            }
+        }
     }
 }

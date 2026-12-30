@@ -24,10 +24,11 @@ use serde_json::json;
 use crate::guide::{
     Align, COUNT_GRID_COL_GAP, COUNT_GRID_COL_W, COUNT_GRID_GROUP_GAP, COUNT_GRID_HEADER_GAP,
     COUNT_GRID_HEADER_H, COUNT_GRID_LEFT_CHROME, COUNT_GRID_PAD_RIGHT, COUNT_GRID_PAD_Y,
-    COUNT_GRID_ROW_GAP, COUNT_GRID_ROW_H, Direction, STOCK_TABLE_PAD_Y, STOCK_TABLE_ROW_GAP,
-    STOCK_TABLE_ROW_H, STUDENT_GRID_COL_GAP, STUDENT_GRID_HEADER_GAP, STUDENT_GRID_HEADER_H,
-    STUDENT_GRID_LEFT_CHROME, STUDENT_GRID_MIN_TITLE_W, STUDENT_GRID_PAD_RIGHT, STUDENT_GRID_PAD_Y,
-    STUDENT_GRID_ROW_GAP, STUDENT_GRID_TILE_H, STUDENT_GRID_TILE_W,
+    COUNT_GRID_ROW_GAP, COUNT_GRID_ROW_H, Direction, ELEPH_BADGE_HEIGHT, STOCK_TABLE_PAD_Y,
+    STOCK_TABLE_ROW_GAP, STOCK_TABLE_ROW_H, STUDENT_GRID_COL_GAP, STUDENT_GRID_HEADER_GAP,
+    STUDENT_GRID_HEADER_H, STUDENT_GRID_LEFT_CHROME, STUDENT_GRID_MIN_TITLE_W,
+    STUDENT_GRID_PAD_RIGHT, STUDENT_GRID_PAD_Y, STUDENT_GRID_ROW_GAP, STUDENT_GRID_TILE_H,
+    STUDENT_GRID_TILE_W,
 };
 use crate::{
     guide::{Mark, Viewport},
@@ -1351,6 +1352,68 @@ fn compute_student_grid_layout(m: StudentGridMetrics) -> Option<StudentGridLayou
     })
 }
 
+/// Inputs describing a centered `Mark::ElephBadge` pill for pure pixel-space layout computation.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+struct ElephBadgeMetrics {
+    cx: f32,
+    cy: f32,
+    max_width: f32,
+    text_w: f32,
+    scale: f32,
+}
+
+/// Computed pill, star badge, and held-count slot coordinates for a `Mark::ElephBadge`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ElephBadgeLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    star_center: (f32, f32),
+    star_size: f32,
+    count_rect: (f32, f32, f32, f32),
+}
+
+#[cfg(any(windows, test))]
+fn compute_eleph_badge_layout(m: ElephBadgeMetrics) -> Option<ElephBadgeLayout> {
+    if !m.cx.is_finite()
+        || !m.cy.is_finite()
+        || !m.max_width.is_finite()
+        || !m.scale.is_finite()
+        || m.max_width <= 0.0
+        || m.scale <= 0.0
+    {
+        return None;
+    }
+    let scale = m.scale;
+    let height = (ELEPH_BADGE_HEIGHT * scale).max(16.0);
+    let pad_x = (7.0 * scale).max(4.0);
+    let gap = (4.0 * scale).max(2.0);
+    let star_size = (22.0 * scale).min(height - 3.0).max(11.0);
+    let text_w = m.text_w.max(0.0);
+    let min_w = (star_size + pad_x * 2.0 + gap + (8.0 * scale).max(6.0)).min(m.max_width);
+    let width = (pad_x + star_size + gap + text_w + pad_x)
+        .max(min_w)
+        .min(m.max_width);
+    let left = m.cx - width * 0.5;
+    let top = m.cy - height * 0.5;
+    let star_center = (left + pad_x + star_size * 0.5, m.cy + 0.4 * scale);
+    let count_x = left + pad_x + star_size + gap;
+    let count_w = (left + width - pad_x - count_x).max(6.0);
+
+    Some(ElephBadgeLayout {
+        left,
+        top,
+        width,
+        height,
+        star_center,
+        star_size,
+        count_rect: (count_x, top, count_x + count_w, top + height),
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use std::{
@@ -1442,16 +1505,18 @@ mod win {
     };
 
     use super::{
-        BufferAction, BufferLifecycle, CountGridMetrics, ListRowMetrics, OverlayPlacement,
-        OverlayState, PlateMetrics, SeekMetrics, StockTableMetrics, StudentGridMetrics, TAN_10_DEG,
-        TargetPlatform, VisibilityInput, WindowPresence, compute_count_grid_layout,
-        compute_list_row_layout, compute_plate_layout, compute_seek_layout,
-        compute_stock_table_layout, compute_student_grid_layout, fit_aspect_rect, host_poll_delay,
+        BufferAction, BufferLifecycle, CountGridMetrics, ElephBadgeMetrics, ListRowMetrics,
+        OverlayPlacement, OverlayState, PlateMetrics, SeekMetrics, StockTableMetrics,
+        StudentGridMetrics, TAN_10_DEG, TargetPlatform, VisibilityInput, WindowPresence,
+        compute_count_grid_layout, compute_eleph_badge_layout, compute_list_row_layout,
+        compute_plate_layout, compute_seek_layout, compute_stock_table_layout,
+        compute_student_grid_layout, fit_aspect_rect, host_poll_delay,
     };
     use crate::{
         guide::{
-            Align, CountColumn, Direction, LIST_HEADER_H, LIST_PAD_BOTTOM, LIST_ROW_H, ListItem,
-            Mark, Role, Shape, StarBadge, StockCell, StockRow, StockValue, StudentTile, Viewport,
+            Align, CountColumn, Direction, ELEPH_BADGE_HEIGHT, LIST_HEADER_H, LIST_PAD_BOTTOM,
+            LIST_ROW_H, ListItem, Mark, Role, Shape, StarBadge, StockCell, StockRow, StockValue,
+            StudentTile, Viewport,
         },
         live::{CaptureSource, LiveState},
         watch::window as game_window,
@@ -1726,6 +1791,16 @@ mod win {
         role: Role,
         columns: usize,
         tiles: &'a [StudentTile],
+    }
+
+    #[derive(Clone, Copy)]
+    struct ElephBadgeSpec<'a> {
+        center: (f32, f32),
+        max_width: f32,
+        star: StarBadge,
+        count: &'a str,
+        count_unread: bool,
+        done: bool,
     }
 
     /// Shared GPU Direct2D + DirectWrite Tactical HUD renderer used by both the live
@@ -2042,6 +2117,25 @@ mod win {
                     };
                     self.draw_seek(spec, vp);
                 }
+                Mark::ElephBadge {
+                    at,
+                    max_width,
+                    star,
+                    count,
+                    count_unread,
+                    done,
+                    anchor,
+                } => {
+                    let spec = ElephBadgeSpec {
+                        center: vp.point(*at, *anchor),
+                        max_width: *max_width * vp.scale,
+                        star: *star,
+                        count,
+                        count_unread: *count_unread,
+                        done: *done,
+                    };
+                    self.draw_eleph_badge(spec, vp.scale);
+                }
                 Mark::List { .. }
                 | Mark::StockTable { .. }
                 | Mark::CountGrid { .. }
@@ -2114,7 +2208,8 @@ mod win {
                 Mark::Frame { .. }
                 | Mark::Plate { .. }
                 | Mark::Arrow { .. }
-                | Mark::Seek { .. } => {}
+                | Mark::Seek { .. }
+                | Mark::ElephBadge { .. } => {}
             }
         }
 
@@ -3288,6 +3383,92 @@ mod win {
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
+            }
+        }
+
+        fn draw_eleph_badge(&mut self, spec: ElephBadgeSpec<'_>, scale: f32) {
+            let font_size = (15.0 * scale).clamp(9.5, 36.0);
+            let measure_h = (ELEPH_BADGE_HEIGHT * scale).max(16.0);
+            // Add 2 px ceiling slack so DirectWrite trimming never turns short counts into "...".
+            let text_w = self
+                .create_layout(
+                    spec.count,
+                    font_size,
+                    !spec.count_unread,
+                    0,
+                    spec.max_width.max(32.0),
+                    measure_h,
+                )
+                .map_or(font_size * 2.0, |(_, m)| {
+                    m.width.max(m.widthIncludingTrailingWhitespace).ceil() + 2.0
+                });
+            let Some(layout) = compute_eleph_badge_layout(ElephBadgeMetrics {
+                cx: spec.center.0,
+                cy: spec.center.1,
+                max_width: spec.max_width,
+                text_w,
+                scale,
+            }) else {
+                return;
+            };
+
+            let radius = (layout.height * 0.36).clamp(4.0, 12.0);
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.left,
+                    top: layout.top,
+                    right: layout.left + layout.width,
+                    bottom: layout.top + layout.height,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let border_rgb = if spec.done {
+                role_rgb(Role::Good)
+            } else {
+                role_rgb(Role::Recommend)
+            };
+            // SAFETY: Drawing compact dark-glass pill backing on active D2D1 context.
+            unsafe {
+                self.d2d_context.SetTransform(&Matrix3x2::identity());
+                self.brush.SetColor(&rgba(CONTRAST_RIM_RGB, 0.72));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const pill,
+                    &self.brush,
+                    (3.4 * scale).max(2.0),
+                    None,
+                );
+                self.brush.SetColor(&rgba(DARK_GLASS_RGB, 0.90));
+                self.d2d_context
+                    .FillRoundedRectangle(&raw const pill, &self.brush);
+                self.brush.SetColor(&rgba(border_rgb, 0.72));
+                self.d2d_context.DrawRoundedRectangle(
+                    &raw const pill,
+                    &self.brush,
+                    (1.3 * scale).max(1.0),
+                    None,
+                );
+            }
+
+            self.draw_star_badge(layout.star_center, layout.star_size, spec.star, scale);
+
+            let (cx0, cy0, cx1, cy1) = layout.count_rect;
+            let count_color = if spec.count_unread {
+                STOCK_UNREAD_COLOR
+            } else if spec.done {
+                stock_role_color(Role::Good)
+            } else {
+                TEXT_WHITE
+            };
+            if let Ok((cl, _)) = self.create_layout(
+                spec.count,
+                font_size,
+                !spec.count_unread,
+                0,
+                (cx1 - cx0).max(8.0),
+                (cy1 - cy0).max(10.0),
+            ) {
+                self.draw_text_with_shadow(&cl, cx0, cy0, count_color, scale);
             }
         }
 
@@ -5956,6 +6137,7 @@ mod tests {
             id: 3023,
             coin: "総力戦コイン".to_owned(),
             left: 6,
+            icon_area: crate::shop::icon_area(&canvas, &row3_bar).expect("row 3 icon_area valid"),
             buy_area: buy_area(&canvas, &row3_bar).expect("row 3 buy_area valid"),
         }];
         let plan_shop = PlanShop {
@@ -6741,5 +6923,104 @@ mod tests {
                 "left={left}: StudentGrid must never bleed into Area 31 2-col equipment grid (x >= 806)"
             );
         }
+    }
+
+    #[test]
+    fn compute_eleph_badge_layout_centers_pill_separates_star_and_count_and_clamps_to_card() {
+        assert!(
+            compute_eleph_badge_layout(ElephBadgeMetrics {
+                cx: 1000.0,
+                cy: 300.0,
+                max_width: 0.0,
+                text_w: 30.0,
+                scale: 1.0,
+            })
+            .is_none()
+        );
+        let normal = compute_eleph_badge_layout(ElephBadgeMetrics {
+            cx: 1045.0,
+            cy: 286.0,
+            max_width: 202.0,
+            text_w: 36.0,
+            scale: 1.0,
+        })
+        .expect("valid layout");
+        assert!((normal.left + normal.width * 0.5 - 1045.0).abs() < 0.01);
+        assert!((normal.top + normal.height * 0.5 - 286.0).abs() < 0.01);
+        assert!(normal.width <= 202.0);
+        assert!(
+            normal.star_center.0 + normal.star_size * 0.5 < normal.count_rect.0,
+            "star badge and count text must never overlap"
+        );
+        assert!(normal.count_rect.2 <= normal.left + normal.width);
+
+        // Extremely long count clamps strictly inside `max_width`.
+        let clamped = compute_eleph_badge_layout(ElephBadgeMetrics {
+            cx: 700.0,
+            cy: 200.0,
+            max_width: 110.0,
+            text_w: 180.0,
+            scale: 0.667,
+        })
+        .expect("clamped layout");
+        assert!((clamped.width - 110.0).abs() < 0.01);
+        assert!(clamped.star_center.0 + clamped.star_size * 0.5 < clamped.count_rect.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offscreen_eleph_badge_renders_inside_bounds_for_all_star_variants() {
+        use crate::guide::StarBadge;
+
+        let vp = Viewport::new(1920, 1080).expect("1080p viewport");
+        let marks = vec![
+            Mark::eleph_badge(
+                (1045.0, 286.0),
+                200.0,
+                StarBadge::Student(3),
+                "0",
+                false,
+                false,
+            )
+            .with_anchor(crate::screen::Anchor::Top),
+            Mark::eleph_badge(
+                (1270.0, 286.0),
+                200.0,
+                StarBadge::Weapon(2),
+                "1,234",
+                false,
+                false,
+            )
+            .with_anchor(crate::screen::Anchor::Top),
+            Mark::eleph_badge(
+                (1495.0, 286.0),
+                200.0,
+                StarBadge::Weapon(4),
+                "148",
+                false,
+                true,
+            )
+            .with_anchor(crate::screen::Anchor::Top),
+            Mark::eleph_badge((1720.0, 286.0), 200.0, StarBadge::Unknown, "?", true, false)
+                .with_anchor(crate::screen::Anchor::Top),
+        ];
+        let bgra = win::render_offscreen_bgra(&vp, &marks).expect("ElephBadge renders offscreen");
+        for cx in [1045u32, 1270, 1495, 1720] {
+            let lit = (268u32..=304)
+                .flat_map(|y| ((cx - 95)..=(cx + 95)).map(move |x| (x, y)))
+                .filter(|&(x, y)| bgra[((y * 1920 + x) * 4 + 3) as usize] > 16)
+                .count();
+            assert!(
+                lit > 800,
+                "ElephBadge centered at x={cx} must draw visible pixels, got {lit}"
+            );
+        }
+        // Nothing leaks above y = 264 or below y = 308.
+        let leaked = (0..1080u32)
+            .filter(|&y| !(264..=308).contains(&y))
+            .flat_map(|y| (900..1900u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| bgra[((y * 1920 + x) * 4 + 3) as usize] > 16)
+            .count();
+        assert_eq!(leaked, 0, "ElephBadge must stay strictly inside its band");
     }
 }
